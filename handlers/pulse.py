@@ -14,9 +14,10 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from services import context_builder, karma_service, pulse_service
+from services import context_builder, fitness_nutrition, karma_service, kitchen_ai, pulse_service
 from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
+from utils.rows import rows_to_dicts
 from utils.sender import safe_delete_or_clear_markup, safe_edit
 from utils.time import local_date_str, parse_hhmm
 from utils.user import ensure_user
@@ -329,13 +330,152 @@ async def cb_pulse_done(callback: types.CallbackQuery, db) -> None:
         f"Карма: <b>{sign}</b> → {mode['emoji']} <b>{score}/100</b> ({html.escape(mode['label'])})"
     )
     kb_rows = []
-    if slot_key in {"breakfast", "lunch", "dinner"}:
-        kb_rows.append([InlineKeyboardButton(text="➕ Записать в КБЖУ (фото / текст)", callback_data="kbju:add")])
+    if slot_key in {"breakfast", "lunch", "dinner"} and not is_student_mode(user):
+        local_d = str(
+            (res.get("checkin") or {}).get("local_date")
+            or local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+        )
+        logs = rows_to_dicts(await repo.list_meal_logs(db, int(user["id"]), local_d))
+        already_logged = any(str(lg.get("meal_slot") or "") == slot_key for lg in logs)
+        if already_logged:
+            text += "\n\n✅ Приём пищи за этот слот уже учтён в КБЖУ."
+        else:
+            plan_rows = await repo.get_meal_plan_for_date(db, int(user["id"]), local_d)
+            plan_match = next(
+                (
+                    p
+                    for p in plan_rows
+                    if str(p.get("meal_slot") or "") == slot_key
+                    and str(p.get("status") or "") != "cooked"
+                    and p.get("id") is not None
+                ),
+                None,
+            )
+            if plan_match is not None:
+                p_title = str(plan_match.get("title") or "Блюдо по плану").strip()
+                kb_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"🍽 По плану: {p_title[:26]}",
+                            callback_data=f"pulse:log_plan:{int(plan_match['id'])}",
+                        )
+                    ]
+                )
+                kb_rows.append([InlineKeyboardButton(text="➕ Записать другое в КБЖУ", callback_data="kbju:add")])
+            else:
+                kb_rows.append([InlineKeyboardButton(text="➕ Записать в КБЖУ (фото / текст)", callback_data="kbju:add")])
     kb_rows.append([InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub")])
     kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     await safe_edit(callback.message, text, reply_markup=kb)
     await _rebind_closed_card_reference(db, callback, res, keep_current=False)
     await callback.answer("Отмечено!")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("pulse:log_plan:"))
+async def cb_pulse_log_plan(callback: types.CallbackQuery, db) -> None:
+    """В 1 тап записать запланированный приём пищи из Пульса в КБЖУ."""
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Недоступно в текущем режиме.", show_alert=True)
+        return
+    try:
+        plan_id = int((callback.data or "").split(":")[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный слот меню.", show_alert=True)
+        return
+
+    plan = await repo.get_meal_plan_by_id(db, int(user["id"]), plan_id)
+    if not plan:
+        await callback.answer("Слот меню не найден.", show_alert=True)
+        return
+
+    plan_date = str(plan.get("plan_date") or local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC"))
+    slot_key = str(plan.get("meal_slot") or "lunch")
+    plan_title = str(plan.get("title") or "Блюдо по плану").strip()
+    recipe_id = str(plan.get("recipe_id") or "").strip()
+
+    now_utc = datetime.datetime.utcnow()
+    recent_logs = rows_to_dicts(await repo.list_meal_logs(db, int(user["id"]), plan_date))
+    for prev in recent_logs:
+        if str(prev.get("meal_slot") or "") == slot_key and (
+            (recipe_id and str(prev.get("recipe_id") or "") == recipe_id)
+            or str(prev.get("title") or "").strip().casefold() == plan_title.casefold()
+        ):
+            await callback.answer("Уже учтено в КБЖУ 👌")
+            return
+        if str(prev.get("meal_slot") or "") == slot_key and prev.get("created_at"):
+            try:
+                created_dt = datetime.datetime.fromisoformat(str(prev["created_at"]).replace("Z", ""))
+                if abs((now_utc - created_dt).total_seconds()) <= 300:
+                    await callback.answer("Этот приём пищи уже записан 👌")
+                    return
+            except Exception:
+                pass
+
+    kcal = 0.0
+    protein_g = 0.0
+    fat_g = 0.0
+    carbs_g = 0.0
+    recipe = await kitchen_ai.get_recipe_for_user(db, int(user["id"]), recipe_id) if recipe_id else None
+    if recipe:
+        nutr = fitness_nutrition.estimate_recipe_nutrition(recipe)
+        kcal = float(nutr.get("kcal") or 0)
+        protein_g = float(nutr.get("protein_g") or 0)
+        fat_g = float(nutr.get("fat_g") or 0)
+        carbs_g = float(nutr.get("carbs_g") or 0)
+    else:
+        parsed = await fitness_nutrition.parse_meal_input(
+            raw_text=plan_title,
+            db=db,
+            user_id=int(user["id"]),
+            allow_clarification=False,
+            allow_web_lookup=False,
+            meal_slot_hint=slot_key,
+        )
+        kcal = float(parsed.get("kcal") or 350)
+        protein_g = float(parsed.get("protein_g") or 12.0)
+        fat_g = float(parsed.get("fat_g") or 10.0)
+        carbs_g = float(parsed.get("carbs_g") or 45.0)
+
+    await repo.add_meal_log(
+        db,
+        int(user["id"]),
+        plan_date,
+        plan_title,
+        meal_slot=slot_key,
+        recipe_id=recipe_id,
+        servings=1.0,
+        kcal=round(kcal),
+        protein_g=round(protein_g, 1),
+        fat_g=round(fat_g, 1),
+        carbs_g=round(carbs_g, 1),
+        source="meal_plan",
+    )
+    await repo.mark_meal_plan_status(db, int(plan["user_id"]), plan_date, slot_key, "cooked")
+
+    advice = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now_utc)
+    rem_line = ""
+    if not advice["targets"].get("mindful_mode"):
+        rem = advice["remaining"]
+        rem_line = f"\nОстаток дня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+                InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub"),
+            ]
+        ]
+    )
+    await safe_edit(
+        callback.message,
+        (
+            f"✅ <b>Записала в КБЖУ по плану:</b> {html.escape(plan_title)}\n"
+            f"🔥 <b>{round(kcal)} ккал</b> (Б {protein_g:g}/Ж {fat_g:g}/У {carbs_g:g}){rem_line}"
+        ),
+        reply_markup=kb,
+    )
+    await callback.answer("Записано в КБЖУ!")
 
 
 @router.callback_query(lambda c: c.data and (c.data.startswith("pulse:bedtime_ok:") or c.data == "pulse:manual_bedtime"))

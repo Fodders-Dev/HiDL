@@ -178,14 +178,19 @@ class TasksPlansIdeasLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Похудеть к лету", today_tasks)
 
     async def test_4_wake_confirm_and_afternoon_pulse_surface_tasks(self) -> None:
-        await repo.add_day_plan_item(self.db, self.u_id, "2026-11-24", "Убрать бардак дома")
-        await repo.add_day_plan_item(self.db, self.u_id, "2026-11-24", "Заказать продукты")
+        today_msk = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).date()
+        d_prev2 = (today_msk - datetime.timedelta(days=2)).isoformat()
+        d_prev1 = (today_msk - datetime.timedelta(days=1)).isoformat()
+        d_today = today_msk.isoformat()
 
-        now_nov25 = datetime.datetime(2026, 11, 25, 6, 30, 0)  # 09:30 MSK
+        await repo.add_day_plan_item(self.db, self.u_id, d_prev2, "Убрать бардак дома")
+        await repo.add_day_plan_item(self.db, self.u_id, d_prev2, "Заказать продукты")
+
+        now_wake = datetime.datetime.combine(today_msk - datetime.timedelta(days=1), datetime.time(6, 30))
         chk = await repo.upsert_pulse_checkin(
-            self.db, self.u_id, "2026-11-25", "wake", "sleep", now_nov25.isoformat(), now_nov25.isoformat()
+            self.db, self.u_id, d_prev1, "wake", "sleep", now_wake.isoformat(), now_wake.isoformat()
         )
-        res = await pulse_service.complete_checkin(self.db, self.user, int(chk["id"]), now_utc=now_nov25)
+        res = await pulse_service.complete_checkin(self.db, self.user, int(chk["id"]), now_utc=now_wake)
         self.assertEqual(res["pending_tasks"], ["Убрать бардак дома", "Заказать продукты"])
 
         cb_wake = SimpleNamespace(
@@ -197,7 +202,7 @@ class TasksPlansIdeasLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         # Re-open a fresh pending wake to verify handler message renders pending_tasks too
         chk2 = await repo.upsert_pulse_checkin(
-            self.db, self.u_id, "2026-11-26", "wake", "sleep", now_nov25.isoformat(), now_nov25.isoformat()
+            self.db, self.u_id, d_today, "wake", "sleep", now_wake.isoformat(), now_wake.isoformat()
         )
         cb_wake.data = f"pulse:done:{chk2['id']}"
         await pulse.cb_pulse_done(cb_wake, self.db)
@@ -206,9 +211,9 @@ class TasksPlansIdeasLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Убрать бардак дома", wake_text)
 
         # Afternoon pulse card lists up to 3 open tasks + dplan:list button
-        ctx = await pulse_service._gather_slot_context(self.db, self.user, "2026-11-26", "afternoon")
+        ctx = await pulse_service._gather_slot_context(self.db, self.user, d_today, "afternoon")
         aft_chk = await repo.upsert_pulse_checkin(
-            self.db, self.u_id, "2026-11-26", "afternoon", "tasks", now_nov25.isoformat(), now_nov25.isoformat()
+            self.db, self.u_id, d_today, "afternoon", "tasks", now_wake.isoformat(), now_wake.isoformat()
         )
         karma_state = await repo.get_or_create_karma_state(self.db, self.u_id)
         aft_txt, aft_kb = pulse_service.build_pulse_message(
@@ -220,7 +225,7 @@ class TasksPlansIdeasLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dplan:list", aft_cbs)
 
         # /today also reflects auto-synced overdue tasks
-        with patch("utils.today.local_date_str", return_value="2026-11-26"):
+        with patch("utils.today.local_date_str", return_value=d_today):
             today_txt, _ = await render_today(self.db, self.user)
         self.assertIn("Убрать бардак дома", today_txt)
 

@@ -333,36 +333,84 @@ def scale_qty(qty: float, factor: float, unit: str) -> float:
 
 
 def unit_kind(unit: str) -> str:
-    u = (unit or "").strip().lower()
-    if u in {"г", "гр", "g", "kg", "кг"}:
+    u = (unit or "").strip().lower().rstrip(".")
+    if u in {"г", "гр", "g", "грамм", "грамма", "граммов", "грам", "kg", "кг", "килограмм", "килограмма", "килограммов", "кило"}:
         return "weight"
-    if u in {"мл", "ml", "л", "l"}:
+    if u in {"мл", "ml", "миллилитр", "миллилитра", "миллилитров", "л", "l", "литр", "литра", "литров"}:
         return "volume"
-    if u in {"шт", "piece", "pieces"}:
+    if u in {"шт", "штука", "штуки", "штук", "штучки", "штучек", "piece", "pieces", "pcs"}:
         return "count"
     return "other"
 
 
 def to_base(amount: float, unit: str) -> Tuple[float, str]:
     kind = unit_kind(unit)
-    u = (unit or "").strip().lower()
+    u = (unit or "").strip().lower().rstrip(".")
     val = float(amount or 0)
     if kind == "weight":
-        return (val * 1000.0 if u in {"kg", "кг"} else val), kind
+        return (val * 1000.0 if u in {"kg", "кг", "килограмм", "килограмма", "килограммов", "кило"} else val), kind
     if kind == "volume":
-        return (val * 1000.0 if u in {"л", "l"} else val), kind
+        return (val * 1000.0 if u in {"л", "l", "литр", "литра", "литров"} else val), kind
     return val, kind
 
 
 def from_base(amount_base: float, unit: str) -> float:
     kind = unit_kind(unit)
-    u = (unit or "").strip().lower()
+    u = (unit or "").strip().lower().rstrip(".")
     val = float(amount_base or 0)
-    if kind == "weight" and u in {"kg", "кг"}:
+    if kind == "weight" and u in {"kg", "кг", "килограмм", "килограмма", "килограммов", "кило"}:
         return val / 1000.0
-    if kind == "volume" and u in {"л", "l"}:
+    if kind == "volume" and u in {"л", "l", "литр", "литра", "литров"}:
         return val / 1000.0
     return val
+
+
+def _estimate_recipe_qty_in_base(
+    ing_name: str, qty: float, unit: str, target_kind: str
+) -> Optional[float]:
+    """Оценить бытовую меру ингредиента в граммах или мл для списания."""
+    if target_kind not in {"weight", "volume"}:
+        return None
+    q = max(0.0, float(qty or 0))
+    if q <= 0:
+        q = 1.0
+    u = (unit or "").strip().casefold().replace("ё", "е")
+    n_low = (ing_name or "").strip().casefold().replace("ё", "е")
+
+    if "ч.л" in u or "ч. л" in u or u in {"tsp", "чл"}:
+        is_spice = any(
+            k in n_low
+            for k in ("соль", "куркум", "карри", "паприк", "перец", "кориц", "кориандр", "орегано", "базилик", "спец", "сушен")
+        )
+        return round((3.0 if is_spice else 5.0) * q, 2)
+    if "ст.л" in u or "ст. л" in u or u in {"tbsp", "стл"}:
+        is_dense = any(k in n_low for k in ("хумус", "паст", "тахини", "томатн"))
+        return round((25.0 if is_dense else 15.0) * q, 2)
+    if "щеп" in u:
+        return round(1.0 * q, 2)
+    if "зуб" in u:
+        return round(5.0 * q, 2)
+    if "стакан" in u or "cup" in u:
+        return round((200.0 if target_kind == "volume" else 160.0) * q, 2)
+    if "банк" in u:
+        return round(400.0 * q, 2)
+    if "порц" in u:
+        return round(120.0 * q, 2)
+    if unit_kind(u) == "count" or any(tok in u for tok in ("ломт", "лист", "кусоч")):
+        if any(k in n_low for k in ("хлеб", "ломт", "тост", "батон")):
+            return round(35.0 * q, 2)
+        if any(k in n_low for k in ("лаваш", "тортиль", "лепеш")):
+            return round(100.0 * q, 2)
+        if any(k in n_low for k in ("лимон", "лайм")):
+            return round(80.0 * q, 2)
+        if any(k in n_low for k in ("помидор", "томат", "огур", "авокадо", "банан", "яблок", "перец", "хурм")):
+            return round(130.0 * q, 2)
+        if any(k in n_low for k in ("лук", "морков", "карто", "свекл")):
+            return round(100.0 * q, 2)
+        if "чеснок" in n_low:
+            return round(50.0 * q, 2)
+        return round(100.0 * q, 2)
+    return None
 
 
 @lru_cache(maxsize=4096)
@@ -1001,8 +1049,20 @@ async def commit_cooked_recipe(
                 ) or (kind_n in {"weight", "volume"} and need_base <= 60.0)
                 step_deduct = 0.15 if is_condiment else (0.5 if (kind_n in {"weight", "volume"} and need_base >= 400.0) else 0.35)
                 new_amt = max(0.0, round(cur_amt - step_deduct, 2))
+        elif kind_h in {"weight", "volume"}:
+            est_base = _estimate_recipe_qty_in_base(
+                str(item.get("name") or item.get("pantry_name") or ""),
+                n_qty,
+                n_unit,
+                kind_h,
+            )
+            if est_base is not None:
+                need_in_pantry = from_base(est_base, p_unit)
+            else:
+                need_in_pantry = from_base(50.0, p_unit)
+            new_amt = max(0.0, round(cur_amt - min(cur_amt, need_in_pantry), 2))
         else:
-            # Разные единицы (например, ложки/банка vs граммы) — аккуратно списываем долю
+            # Разные штучные/упаковочные единицы (пачка/банка) — аккуратно списываем долю
             new_amt = max(0.0, round(cur_amt - 0.25, 2))
 
         balances[pid] = new_amt
@@ -1262,6 +1322,22 @@ def _strip_qty_words_for_match(segment: str) -> str:
     return txt
 
 
+_MILK_COFFEE_DRINK_RE = re.compile(
+    r"(?iu)\b(?:капучино|латте|раф|флэт|матча|какао)\b"
+)
+_PLANT_OR_MILK_PANTRY_KW = (
+    "молок",
+    "nemoloko",
+    "немолоко",
+    "напиток овсян",
+    "овсяный напиток",
+    "напиток соев",
+    "напиток миндал",
+    "напиток кокос",
+)
+_NON_LIQUID_MILK_KW = ("йогурт", "сыр", "творог", "масл", "шоколад", "сгущ")
+
+
 def find_pantry_matches_for_meal_text(
     pantry_items: List[Dict[str, Any]],
     meal_text: str,
@@ -1287,6 +1363,7 @@ def find_pantry_matches_for_meal_text(
         req_qty, req_unit = parse_requested_deduct_qty(seg)
         seg_clean = _strip_qty_words_for_match(seg) or seg
         seg_low = seg_clean.casefold().replace("ё", "е")
+        is_milk_drink = bool(_MILK_COFFEE_DRINK_RE.search(seg_low))
         for p in pantry_items:
             pid = int(p.get("id") or 0)
             cur_amt = float(p.get("amount") or 0)
@@ -1298,14 +1375,33 @@ def find_pantry_matches_for_meal_text(
             p_low = p_name.casefold().replace("ё", "е")
             if "сгущ" in seg_low and "сгущ" not in p_low:
                 continue
-            if "молок" in p_low and "кофе" in seg_low and "молок" not in seg_low:
+            if "молок" in p_low and "кофе" in seg_low and "молок" not in seg_low and not is_milk_drink:
                 continue
-            if not ingredients_match(seg_clean, p_name):
+
+            milk_drink_match = (
+                is_milk_drink
+                and not any(bad in p_low for bad in _NON_LIQUID_MILK_KW)
+                and any(kw in p_low for kw in _PLANT_OR_MILK_PANTRY_KW)
+            )
+            if not ingredients_match(seg_clean, p_name) and not milk_drink_match:
                 continue
-            deduct_qty = compute_pantry_deduct_amount(p, req_qty, req_unit, default_single=True)
+
+            p_unit = str(p.get("unit") or "шт").strip()
+            if milk_drink_match and not ingredients_match(seg_clean, p_name):
+                if req_qty is not None and unit_kind(req_unit) == "volume":
+                    drink_ml, _ = to_base(float(req_qty), req_unit)
+                    milk_ml = min(300.0, max(100.0, round(drink_ml * 0.6)))
+                else:
+                    milk_ml = 200.0
+                if unit_kind(p_unit) == "volume":
+                    deduct_qty = min(cur_amt, round(from_base(milk_ml, p_unit), 2))
+                else:
+                    deduct_qty = compute_pantry_deduct_amount(p, milk_ml, "ml", default_single=True)
+            else:
+                deduct_qty = compute_pantry_deduct_amount(p, req_qty, req_unit, default_single=True)
+
             if deduct_qty is None or deduct_qty <= 0:
                 continue
-            p_unit = str(p.get("unit") or "шт").strip()
             matches.append(
                 {
                     "pantry_id": pid,
@@ -1395,6 +1491,27 @@ _PANTRY_BOOSTER_CATALOG: Tuple[Tuple[str, Tuple[str, ...], str, int, float, floa
 )
 
 
+_SAVORY_BREAKFAST_MARKERS = (
+    "несладк",
+    "гриб",
+    "шампиньон",
+    "соевый соус",
+    "лук",
+    "чеснок",
+    "шпинат",
+    "томат",
+    "помидор",
+    "хумус",
+    "авокадо",
+    "карри",
+    "фасол",
+    "нут",
+    "чечевиц",
+    "тофу",
+    "перец черн",
+)
+
+
 def _is_sweet_breakfast(recipe: Dict[str, Any]) -> bool:
     blob = " ".join(
         [
@@ -1402,6 +1519,8 @@ def _is_sweet_breakfast(recipe: Dict[str, Any]) -> bool:
             " ".join(str(i.get("name") or "") for i in (recipe.get("ingredients") or []) if isinstance(i, dict)),
         ]
     ).casefold().replace("ё", "е")
+    if any(m in blob for m in _SAVORY_BREAKFAST_MARKERS):
+        return False
     return any(k in blob for k in ("оладь", "блин", "овсян", "каша", "смузи", "банан", "ягод", "гранол", "сырник", "тост с арах"))
 
 
@@ -1442,6 +1561,9 @@ def _pick_pantry_protein_booster(
         if isinstance(i, dict)
     ]
     title_low = str(recipe.get("title") or "").casefold().replace("ё", "е")
+    recipe_blob = title_low + " " + " ".join(ing_names)
+    has_legumes = any(tok in recipe_blob for tok in ("фасол", "нут", "чечевиц"))
+    is_wrap_or_toast = any(tok in title_low for tok in ("ролл", "шаверм", "тако", "wrap", "тост", "сэндвич", "бутер"))
 
     candidates: List[Tuple[float, Dict[str, Any]]] = []
     for item in pantry:
@@ -1457,13 +1579,19 @@ def _pick_pantry_protein_booster(
         key, _, fallback_lbl, kcal, p_g, f_g, c_g, _v_ok, sweet_ok, savory_ok = spec
         if is_sweet and not sweet_ok:
             continue
-        if not is_sweet and meal_slot in {"lunch", "dinner"} and not savory_ok:
+        if not is_sweet and not savory_ok:
             continue
         if max_kcal > 0 and kcal > max_kcal:
             continue
         score = float(p_g) * 3.0 - (35.0 if key in used_boosters else 0.0)
         if meal_slot in {"lunch", "dinner"} and key in {"cutlets", "hiballs", "tofu", "seitan", "lentils", "poultry", "fish"}:
             score += 12.0
+        if meal_slot == "breakfast" and key in {"cutlets", "hiballs", "nuggets"}:
+            score -= 25.0
+        if has_legumes and key in {"beans", "lentils"}:
+            score -= 40.0
+        if is_wrap_or_toast and key in {"hiballs", "cutlets"}:
+            score -= 20.0
         candidates.append(
             (
                 score,
@@ -2005,6 +2133,11 @@ def _consume_virtual_pool(
                 step = 0.15 if ck in {"oil_veg", "soy_sauce", "sweet_chili", "sweet_sour", "teriyaki", "ketchup"} else 0.35
                 p[qty_key] = max(0.0, round(cur_amt - step, 2))
                 break
+            elif kind_h in {"weight", "volume"}:
+                est_base = _estimate_recipe_qty_in_base(ing_name, need_qty, need_unit, kind_h)
+                take_in_p = from_base(est_base, p_unit) if est_base is not None else from_base(50.0, p_unit)
+                p[qty_key] = max(0.0, round(cur_amt - min(cur_amt, take_in_p), 2))
+                break
             else:
                 p[qty_key] = max(0.0, round(cur_amt - 0.25, 2))
                 break
@@ -2501,19 +2634,26 @@ async def adapt_recipe_to_pantry(
 
 def _guess_pantry_category(name: str) -> str:
     low = (name or "").casefold().replace("ё", "е")
-    if any(k in low for k in ("огур", "помидор", "томат", "морков", "лук", "чеснок", "капуст", "броккол", "перец", "кабач", "цукин", "карто", "зелен", "шпинат", "салат")):
+    if any(k in low for k in ("масл", "соус", "тахини", "кетчуп", "майонез", "горчиц", "песто", "уксус", "сироп", "аджик", "арахисовая паста", "томатная паста")):
+        return "соусы/масла"
+    if any(k in low for k in ("тоф", "нут", "чечевиц", "фасол", "горох", "хумус", "соев", "котлет", "наггетс", "фрикадел", "блинчик", "сырник", "сейтан", "темпе", "протеин", "фарш", "эдамаме", "маш")):
+        return "белок"
+    if any(k in low for k in ("молок", "кефир", "йогурт", "творог", "сыр", "сливк", "сметан", "nemoloko", "немолоко", "напиток овсян", "напиток соев", "напиток миндал", "напиток кокос")):
+        return "молочка"
+    if any(k in low for k in ("огур", "помидор", "томат", "морков", "лук", "чеснок", "капуст", "броккол", "перец", "кабач", "цукин", "карто", "зелен", "шпинат", "салат", "батат", "свекл", "укроп", "петрушк", "кинз", "шампиньон", "гриб", "тыкв", "баклаж", "редис", "сельдерей")):
         return "овощи"
-    if any(k in low for k in ("яблок", "банан", "лимон", "апельсин", "груш", "ягод", "авокадо")):
+    if any(k in low for k in ("яблок", "банан", "лимон", "апельсин", "груш", "ягод", "авокадо", "хурм", "манго", "киви", "виноград", "мандарин", "гранат", "персик", "слив", "ананас", "арбуз", "дыня")):
         return "фрукты"
     if any(k in low for k in ("греч", "рис", "овсян", "хлоп", "макарон", "спагет", "пшен", "киноа", "кускус", "мука", "хлеб", "лаваш")):
         return "крупы"
-    if any(k in low for k in ("тоф", "нут", "чечевиц", "фасол", "горох", "хумус", "соев")):
-        return "белок"
-    if any(k in low for k in ("молок", "кефир", "йогурт", "творог", "сыр", "сливк", "сметан")):
-        return "молочка"
-    if any(k in low for k in ("масл", "соус", "паста", "тахини")):
+    if any(k in low for k in ("паст",)):
         return "соусы/масла"
+    if any(k in low for k in ("паприк", "куркум", "карри", "кориц", "кунжут", "приправ", "специ", "орегано", "базилик", "кориандр", "имбир")):
+        return "специи"
     return "продукты"
+
+
+guess_pantry_category = _guess_pantry_category
 
 
 SHOPPING_EXPORT_CATEGORIES: List[Tuple[str, str]] = [
@@ -3318,7 +3458,7 @@ def _parse_iso_duration_minutes(val: Any) -> Optional[int]:
 
 
 def _parse_fraction_number(raw_num: str) -> Optional[float]:
-    s = (raw_num or "").strip().replace(",", ".")
+    s = (raw_num or "").strip().replace(",", ".").replace("–", "-").replace("—", "-")
     if not s:
         return None
     if "-" in s and not s.startswith("-"):
@@ -3564,15 +3704,52 @@ def _html_to_plain_text(html_text: str, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
+def _clean_captured_recipe_text(raw_text: str) -> str:
+    txt = (raw_text or "").strip()
+    txt = re.sub(
+        r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\s*:?\s*",
+        "",
+        txt,
+        flags=re.IGNORECASE,
+    ).strip()
+    if len(txt) >= 2 and (
+        (txt[0] == '"' and txt[-1] == '"')
+        or (txt[0] == "«" and txt[-1] == "»")
+        or (txt[0] == "'" and txt[-1] == "'")
+    ):
+        txt = txt[1:-1].strip()
+    else:
+        txt = txt.lstrip('"«').rstrip('"»').strip()
+    return txt
+
+
+def _normalize_offline_recipe_title(raw_title: str) -> tuple[str, str]:
+    clean = re.sub(r"^(?:рецепт|название)\s*:\s*", "", raw_title, flags=re.IGNORECASE).strip(" «»\"")
+    extra_desc = ""
+    if ":" in clean and len(clean) > 45:
+        head, tail = [p.strip() for p in clean.split(":", 1)]
+        if len(head) >= 8 and tail:
+            clean = head
+            extra_desc = tail[:1].upper() + tail[1:]
+    letters = [ch for ch in clean if ch.isalpha()]
+    if letters and sum(1 for ch in letters if ch.isupper()) >= max(4, int(len(letters) * 0.75)):
+        clean = clean[:1].upper() + clean[1:].lower()
+    return clean, extra_desc
+
+
 def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
     """Разобрать структурированный или полуструктурированный текст рецепта без LLM."""
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    cleaned_raw = _clean_captured_recipe_text(raw_text)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned_raw.splitlines() if ln.strip()]
     if len(lines) < 3:
         return None
 
     title = ""
+    desc_parts: List[str] = []
     time_minutes = 20
+    time_found = False
     servings = 2
+    servings_found = False
     ingredients_raw: List[str] = []
     steps_raw: List[str] = []
 
@@ -3581,6 +3758,10 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
         low = ln.casefold().rstrip(":").strip()
         if re.match(r"^(?:ингредиент\w*|понадобится|состав|продукты|ingredients?)\b", low):
             section = "ingredients"
+            m_serv = re.search(r"(\d+)\s*(?:порц|servings?)", low)
+            if m_serv:
+                servings = max(1, min(8, int(m_serv.group(1))))
+                servings_found = True
             tail = ln.split(":", 1)[1].strip() if ":" in ln else ""
             if tail:
                 ingredients_raw.extend(p.strip() for p in re.split(r"[,;]+", tail) if p.strip())
@@ -3593,21 +3774,27 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
             continue
 
         if section == "head":
-            if not title and not re.match(r"^(?:время|порц|кбжу|калор)", low):
-                title = re.sub(r"^(?:рецепт|название)\s*:\s*", "", ln, flags=re.IGNORECASE).strip(" «»\"")
-                continue
             m_time = re.search(r"(\d+)\s*(?:мин|мин\.|м\b|minutes?|min\b)", low)
-            if m_time:
+            if m_time and not time_found:
                 time_minutes = max(5, min(180, int(m_time.group(1))))
+                time_found = True
             m_serv = re.search(r"(\d+)\s*(?:порц|servings?)", low)
-            if m_serv:
+            if m_serv and not servings_found:
                 servings = max(1, min(8, int(m_serv.group(1))))
+                servings_found = True
+            if not title and not re.match(r"^(?:время|порц|кбжу|калор)", low):
+                title, sub_desc = _normalize_offline_recipe_title(ln)
+                if sub_desc:
+                    desc_parts.append(sub_desc)
+                continue
             if re.match(r"^[•\-\*]", ln):
                 section = "ingredients"
                 ingredients_raw.append(ln)
             elif re.match(r"^\d+[.)]\s+", ln):
                 section = "steps"
-                steps_raw.append(ln)
+                steps_raw.append(re.sub(r"^\d+[.)]\s+", "", ln).strip())
+            elif not re.match(r"^(?:время|порц|кбжу|калор)", low):
+                desc_parts.append(ln)
         elif section == "ingredients":
             if re.match(r"^\d+[.)]\s+", ln) and len(ln) > 25:
                 section = "steps"
@@ -3629,7 +3816,7 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
     return {
         "title": title,
-        "desc": "",
+        "desc": " ".join(desc_parts)[:240],
         "time_minutes": time_minutes,
         "base_servings": servings,
         "tags": [],

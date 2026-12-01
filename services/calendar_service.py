@@ -1261,16 +1261,20 @@ def _event_utc_bounds(
     return st_utc, en_utc
 
 
-async def get_active_busy_event(
+async def get_upcoming_or_active_busy_event(
     db,
     user: Dict[str, Any],
     now_utc: Optional[datetime.datetime] = None,
+    *,
+    lookahead_minutes: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    """Проверить, идёт ли у пользователя прямо сейчас занятое событие в календаре."""
+    """Вернуть занятое событие календаря, идущее сейчас или начинающееся в ближайшие N минут."""
     now = _naive_utc(now_utc)
     tz = str(user.get("timezone") or "UTC")
     local_date = local_date_str(now, tz)
     events = await get_unified_events_for_date(db, int(user["id"]), local_date)
+    lookahead = max(0, int(lookahead_minutes or 0))
+    window_end = now + datetime.timedelta(minutes=lookahead)
     for ev in events:
         if not ev.get("is_busy", 1) or ev.get("is_all_day"):
             continue
@@ -1278,9 +1282,40 @@ async def get_active_busy_event(
         if not bounds:
             continue
         st_utc, en_utc = bounds
-        if st_utc <= now < en_utc:
+        if st_utc <= window_end and now < en_utc:
             return {**ev, "start_utc": st_utc, "end_utc": en_utc}
     return None
+
+
+async def has_past_event_on_date(
+    db,
+    user: Dict[str, Any],
+    local_date: str,
+    now_utc: Optional[datetime.datetime] = None,
+) -> bool:
+    """Проверить, было ли уже сегодня у пользователя событие календаря, начавшееся раньше now."""
+    now = _naive_utc(now_utc)
+    tz = str(user.get("timezone") or "UTC")
+    events = await get_unified_events_for_date(db, int(user["id"]), local_date)
+    for ev in events:
+        if ev.get("is_all_day"):
+            continue
+        bounds = _event_utc_bounds(ev, tz)
+        if not bounds:
+            continue
+        st_utc, _ = bounds
+        if st_utc <= now:
+            return True
+    return False
+
+
+async def get_active_busy_event(
+    db,
+    user: Dict[str, Any],
+    now_utc: Optional[datetime.datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Проверить, идёт ли у пользователя прямо сейчас занятое событие в календаре."""
+    return await get_upcoming_or_active_busy_event(db, user, now_utc=now_utc, lookahead_minutes=0)
 
 
 def _effective_user_schedule(user: Dict[str, Any], local_date: str) -> Tuple[str, str]:

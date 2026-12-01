@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import html
 import io
@@ -56,6 +57,39 @@ async def _existing_menu_user(db, telegram_id: int) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+@asynccontextmanager
+async def _typing_action(bot: Any, chat_id: int):
+    """Показывать статус «печатает...» в Telegram на время обработки Инбокса."""
+    send_action = getattr(bot, "send_chat_action", None)
+    if bot is None or not callable(send_action):
+        yield
+        return
+
+    stop_event = asyncio.Event()
+
+    async def _pulse_typing() -> None:
+        while not stop_event.is_set():
+            try:
+                await send_action(chat_id=chat_id, action="typing")
+            except Exception:
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                continue
+
+    task = asyncio.create_task(_pulse_typing())
+    try:
+        yield
+    finally:
+        stop_event.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
 async def handle_free_text_inbox(message: types.Message, db) -> None:
     """Единая точка входа для произвольного текста из natural_handler."""
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
@@ -64,14 +98,15 @@ async def handle_free_text_inbox(message: types.Message, db) -> None:
     reply_context = str(
         getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or ""
     ).strip()[:400]
-    outcome = await inbox_service.capture_and_process_text(
-        db,
-        user,
-        chat_id=message.chat.id,
-        message_id=message.message_id,
-        text=message.text or "",
-        reply_context=reply_context,
-    )
+    async with _typing_action(getattr(message, "bot", None), message.chat.id):
+        outcome = await inbox_service.capture_and_process_text(
+            db,
+            user,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            text=message.text or "",
+            reply_context=reply_context,
+        )
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
         reply_text,
@@ -97,15 +132,16 @@ async def handle_voice_inbox(message: types.Message, state: FSMContext, db) -> N
     reply_context = str(
         getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or ""
     ).strip()[:400]
-    outcome = await inbox_service.capture_and_process_voice(
-        db,
-        message.bot,
-        user,
-        chat_id=message.chat.id,
-        message_id=message.message_id,
-        voice=message.voice,
-        reply_context=reply_context,
-    )
+    async with _typing_action(getattr(message, "bot", None), message.chat.id):
+        outcome = await inbox_service.capture_and_process_voice(
+            db,
+            message.bot,
+            user,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            voice=message.voice,
+            reply_context=reply_context,
+        )
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
         reply_text,
@@ -629,6 +665,7 @@ async def _refresh_summary_message(message: types.Message, db, user: dict[str, A
         actions,
         llm_error=row.get("llm_error") or None,
         intent=row_intent,
+        user=user,
     )
     await safe_edit(message, text, reply_markup=kb)
 
@@ -966,7 +1003,7 @@ async def inbox_clarify_when_input(message: types.Message, state: FSMContext, db
     row = await repo.get_inbox_message(db, user["id"], inbox_id)
     actions = await repo.list_inbox_actions(db, user["id"], inbox_id, include_undone=False)
     if row:
-        text, kb = inbox_service.render_inbox_summary(row, actions, llm_error=row.get("llm_error") or None)
+        text, kb = inbox_service.render_inbox_summary(row, actions, llm_error=row.get("llm_error") or None, user=user)
         await message.answer(text, reply_markup=kb or main_menu_keyboard(user))
     else:
         await message.answer(

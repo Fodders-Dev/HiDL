@@ -30,6 +30,8 @@ from services.inbox_parser import (
     ParsedInboxItem,
     analyze_inbox_text,
     compute_one_time_last_sent,
+    is_explicit_recipe_capture,
+    is_sick_signal,
     resolve_temporal_expression,
 )
 from utils.pantry import format_quantity
@@ -45,6 +47,7 @@ KIND_LABELS = {
     "shopping_remove": ("🗑", "Убрано из покупок"),
     "pantry_add": ("🧊", "В холодильник"),
     "pantry_remove": ("🍽", "Убрано из холодильника"),
+    "recipe_add": ("📖", "Рецепт"),
     "pulse_log": ("💓", "Режим и карма"),
     "rollover_tasks": ("➡️", "Перенос хвостов"),
     "shift_bedtime": ("🌙", "Сдвиг отбоя"),
@@ -139,7 +142,20 @@ def _format_action_line(action: dict[str, Any]) -> str:
         qty = payload.get("quantity", 1)
         unit = payload.get("unit", "шт")
         synced = " (и вычеркнула из покупок)" if payload.get("synced_shopping_item") else ""
+        if payload.get("merged") and payload.get("total_amount") is not None:
+            tot_u = str(payload.get("total_unit") or unit)
+            return (
+                f"🧊 В холодильник: {title} (+{_esc(format_quantity(qty, unit))} → "
+                f"всего {_esc(format_quantity(payload['total_amount'], tot_u))}){synced}"
+            )
         return f"🧊 В холодильник: {title} ({_esc(format_quantity(qty, unit))}){synced}"
+    if kind == "recipe_add":
+        ing_cnt = int(payload.get("ingredients_count") or 0)
+        t_min = int(payload.get("time_minutes") or 0)
+        details = [f"{ing_cnt} ингр." if ing_cnt else "", f"{t_min} мин" if t_min else ""]
+        details_txt = ", ".join(d for d in details if d)
+        suffix = f" ({details_txt})" if details_txt else ""
+        return f"📖 Рецепт сохранён: {title}{suffix}"
     if kind == "pantry_remove":
         if action.get("status") == "skipped" or payload.get("not_found"):
             return f"ℹ️ Не нашла «{title}» в холодильнике"
@@ -158,6 +174,11 @@ def _format_action_line(action: dict[str, Any]) -> str:
         local_time = str(payload.get("local_time") or "").strip()
 
         if already_resolved and prev_status in {"missed", "ignored"}:
+            if payload.get("had_early_calendar_event"):
+                return (
+                    f"💓 Режим: судя по календарю, занятия уже начались — "
+                    f"отметила подъём и сняла ночной режим (карма за старый слот не трогала)."
+                )
             if late_wake_recorded:
                 t_part = f" в {_esc(local_time)}" if local_time else ""
                 return (
@@ -238,6 +259,8 @@ def build_inbox_keyboard(
     *,
     llm_error: Optional[str] = None,
     intent: str = "capture",
+    raw_text: str = "",
+    user: Optional[dict[str, Any]] = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     clarifying = [a for a in actions if a.get("status") == "clarifying"]
@@ -307,6 +330,16 @@ def build_inbox_keyboard(
             ]
         )
 
+    sick_hit = is_sick_signal(raw_text)
+    if (
+        sick_hit
+        and not (user and is_student_mode(user))
+        and not (user and karma_service.is_sick_freeze_active(user))
+    ):
+        rows.append(
+            [InlineKeyboardButton(text="🤒 Заморозить штрафы на 24ч", callback_data="pulse:sick:confirm")]
+        )
+
     if intent == "support":
         rows.append(
             [
@@ -325,6 +358,19 @@ def build_inbox_keyboard(
                 callback_data=f"inbox:reclass:{int(active_or_clar[0]['id'])}:diary",
             )
         )
+    elif len(active_or_clar) == 1 and active_or_clar[0].get("item_kind") == "recipe_add" and not awaiting:
+        rec_payload = _load_payload(active_or_clar[0])
+        recipe_key = str(rec_payload.get("recipe_key") or "").strip()
+        if recipe_key:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📖 Открыть рецепт",
+                        callback_data=f"kitchen:cook_view:{recipe_key}:2:all:0",
+                    )
+                ]
+            )
+        ctrl_row.append(InlineKeyboardButton(text="↩️ Отменить", callback_data=f"inbox:undo:{inbox_id}"))
     elif len(active_or_clar) == 1 and active_or_clar[0].get("item_kind") == "meal_log" and not awaiting:
         act_payload = _load_payload(active_or_clar[0])
         for pm in act_payload.get("pantry_matches") or []:
@@ -369,8 +415,10 @@ def render_inbox_summary(
     llm_error: Optional[str] = None,
     intent: str = "capture",
     support_reply: str = "",
+    user: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[InlineKeyboardMarkup]]:
     lines: list[str] = []
+    raw_text = str(inbox_row.get("raw_text") or "")
     voice_line = _voice_prefix_line(inbox_row)
     if voice_line:
         lines.append(voice_line)
@@ -426,6 +474,24 @@ def render_inbox_summary(
     if llm_error:
         lines.append("⚠️ Модель не ответила — разобрала по простым правилам, исходный текст сохранила.")
 
+    if is_sick_signal(raw_text) and not (user and is_student_mode(user)):
+        if user and karma_service.is_sick_freeze_active(user):
+            lines.append("🤒 Заморозка «Болею» уже активна — штрафы на паузе.")
+        else:
+            lines.append("Если нужно отключить строгие пинги и штрафы на сутки — нажми «🤒 Заморозить штрафы на 24ч» ниже.")
+
+    if (
+        inbox_row.get("source") == "voice"
+        and any(
+            any(
+                marker in str(_load_payload(act).get("model_note") or "").casefold()
+                for marker in ("возможно", "имелось в виду", "вероятно опечатка", "неточно", "неясно")
+            )
+            for act in active
+        )
+    ):
+        lines.append("⚠️ Проверь формулировку (если голос распознался неточно — жми «✏️ Исправить»).")
+
     if clarifying:
         first_c = clarifying[0]
         first_payload = _load_payload(first_c)
@@ -455,8 +521,53 @@ def render_inbox_summary(
         actions,
         llm_error=llm_error,
         intent=intent,
+        raw_text=raw_text,
+        user=user,
     )
     return "\n".join(lines), (kb if kb.inline_keyboard else None)
+
+
+_PANTRY_KG_G_RE = re.compile(
+    r"(?iu)(\d+)\s*(?:кг|килограмм\w*)\s+(\d+)\s*(?:г|гр|грамм\w*)\b"
+)
+_PANTRY_PER_PACK_WEIGHT_RE = re.compile(
+    r"(?iu)\bпо\s+(\d+(?:[.,]\d+)?)\s*(кг|килограмм\w*|г|гр|грамм\w*|мл|миллилитр\w*|л|литр\w*)\b"
+)
+_PANTRY_TOTAL_WEIGHT_RE = re.compile(
+    r"(?iu)\b(?:по\s+массе|массой|весом|всего|итого|это)\s*(?:около\s*)?"
+    r"(\d+(?:[.,]\d+)?)\s*(кг|килограмм\w*|г|гр|грамм\w*|мл|миллилитр\w*|л|литр\w*)\b"
+)
+
+
+def _resolve_pantry_qty_unit(qty: float, unit: str, source_quote: str) -> tuple[float, str]:
+    """Отдавать приоритет весу/объёму над штуками/банками и нормализовать единицу."""
+    cur_qty = max(0.01, float(qty or 1.0))
+    _, cur_kind, cur_canon = repo._pantry_unit_base(cur_qty, str(unit or "шт"))  # noqa: SLF001
+    quote = (source_quote or "").strip()
+
+    if cur_kind not in {"weight", "volume"} and quote:
+        m_kgg = _PANTRY_KG_G_RE.search(quote)
+        if m_kgg:
+            total_kg = round(int(m_kgg.group(1)) + int(m_kgg.group(2)) / 1000.0, 3)
+            if total_kg > 0:
+                return total_kg, "kg"
+
+        m_pack = _PANTRY_PER_PACK_WEIGHT_RE.search(quote)
+        if m_pack and cur_qty > 1.0:
+            per_val = float(m_pack.group(1).replace(",", "."))
+            _, _, pack_canon = repo._pantry_unit_base(per_val, m_pack.group(2))  # noqa: SLF001
+            total_val = round(cur_qty * per_val, 3)
+            if total_val > 0:
+                return total_val, pack_canon
+
+        m_tot = _PANTRY_TOTAL_WEIGHT_RE.search(quote)
+        if m_tot:
+            tot_val = float(m_tot.group(1).replace(",", "."))
+            _, _, tot_canon = repo._pantry_unit_base(tot_val, m_tot.group(2))  # noqa: SLF001
+            if tot_val > 0:
+                return round(tot_val, 3), tot_canon
+
+    return round(cur_qty, 3), cur_canon
 
 
 def _compute_end_hhmm(start_hhmm: str, duration_minutes: int) -> str:
@@ -924,17 +1035,24 @@ async def _persist_parsed_items(
                     status="skipped",
                 )
         elif kind == "pantry_add":
-            qty = float(item.quantity or 1.0)
-            unit = str(item.unit or "шт")
-            pantry_id = await repo.create_pantry_item(
+            qty, unit = _resolve_pantry_qty_unit(
+                float(item.quantity or 1.0),
+                str(item.unit or "шт"),
+                item.source_quote or "",
+            )
+            cat = (item.category or "").strip()
+            if not cat or cat.lower() in {"продукты", "прочее", "misc", "food"}:
+                cat = kitchen_ai.guess_pantry_category(item.title)
+            up_res = await repo.upsert_pantry_item_with_meta(
                 db,
                 user["id"],
                 item.title,
                 amount=qty,
                 unit=unit,
                 expires_at=None,
-                category="продукты",
+                category=cat,
             )
+            pantry_id = int(up_res["id"])
             synced_shop = await repo.find_and_delete_shopping_item_by_name(
                 db, user["id"], item.title, scope="household"
             )
@@ -950,6 +1068,11 @@ async def _persist_parsed_items(
                 payload={
                     "quantity": qty,
                     "unit": unit,
+                    "merged": bool(up_res.get("merged")),
+                    "prev_amount": up_res.get("prev_amount"),
+                    "prev_unit": up_res.get("prev_unit"),
+                    "total_amount": up_res.get("new_amount"),
+                    "total_unit": up_res.get("new_unit"),
                     "synced_shopping_item": dict(synced_shop) if synced_shop else None,
                     "model_note": item.model_note,
                 },
@@ -1017,6 +1140,92 @@ async def _persist_parsed_items(
                     source_quote=item.source_quote,
                     payload={"not_found": True, "model_note": item.model_note},
                     status="skipped",
+                )
+        elif kind == "recipe_add":
+            raw_for_recipe = (item.source_quote or inbox_row.get("raw_text") or item.title or "").strip()
+            wellness_row = await repo.get_wellness(db, int(user["id"]))
+            raw_prof = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "omnivore").strip().lower()
+            meal_profile = raw_prof if raw_prof in {"omnivore", "vegetarian", "vegan"} else "omnivore"
+            offline_raw = kitchen_ai._parse_recipe_text_offline(raw_for_recipe)  # noqa: SLF001
+            parsed_rec: Optional[dict[str, Any]] = None
+            if (
+                offline_raw
+                and len(offline_raw.get("ingredients") or []) >= 2
+                and len(offline_raw.get("steps") or []) >= 1
+            ):
+                parsed_rec = kitchen_ai._normalize_ai_recipe(  # noqa: SLF001
+                    offline_raw,
+                    profile=meal_profile,
+                    eff_slot="lunch",
+                    source="chat_capture",
+                )
+            if parsed_rec is None:
+                imp = await kitchen_ai.parse_recipe_from_input(
+                    raw_text=raw_for_recipe,
+                    profile=meal_profile,
+                    llm_client_instance=llm_client_instance,
+                )
+                if imp.get("ok") and isinstance(imp.get("recipe"), dict):
+                    parsed_rec = imp["recipe"]
+
+            if parsed_rec:
+                saved = await repo.upsert_user_recipe(
+                    db,
+                    int(user["id"]),
+                    title=str(parsed_rec.get("title") or item.title or "Рецепт"),
+                    desc=str(parsed_rec.get("desc") or ""),
+                    tags=list(parsed_rec.get("tags") or item.tags or []),
+                    base_servings=int(parsed_rec.get("base_servings") or 2),
+                    time_minutes=int(parsed_rec.get("time_minutes") or 20),
+                    ingredients=list(parsed_rec.get("ingredients") or []),
+                    steps=list(parsed_rec.get("steps") or []),
+                    nutrition=parsed_rec.get("nutrition") if isinstance(parsed_rec.get("nutrition"), dict) else None,
+                    source="chat_capture",
+                    source_label="Из чата",
+                )
+                recipe_key = str(saved.get("id") or saved.get("recipe_key") or "").strip()
+                action_id = await repo.create_inbox_action(
+                    db,
+                    user_id=user["id"],
+                    inbox_message_id=inbox_id,
+                    item_kind="recipe_add",
+                    target_table="user_recipes",
+                    target_id=int(saved.get("db_id") or 0) or None,
+                    title=str(saved.get("title") or item.title or "Рецепт"),
+                    source_quote=item.source_quote[:500],
+                    payload={
+                        "recipe_key": recipe_key,
+                        "servings": saved.get("base_servings"),
+                        "time_minutes": saved.get("time_minutes"),
+                        "ingredients_count": len(saved.get("ingredients") or []),
+                        "model_note": item.model_note,
+                    },
+                    status="active",
+                )
+            else:
+                entry_id = await repo.create_journal_entry(
+                    db,
+                    user_id=user["id"],
+                    entry_type="diary",
+                    entry_date=local_date,
+                    source=source,
+                    user_text=item.source_quote,
+                    title=item.title or "Рецепт",
+                    model_note=item.model_note or "Не удалось структурировать рецепт; сохранено заметкой.",
+                    tags=item.tags or ["рецепт"],
+                    inbox_message_id=inbox_id,
+                )
+                action_id = await repo.create_inbox_action(
+                    db,
+                    user_id=user["id"],
+                    inbox_message_id=inbox_id,
+                    item_kind="diary",
+                    target_table="journal_entries",
+                    target_id=entry_id,
+                    title=item.title or "Рецепт",
+                    source_quote=item.source_quote[:500],
+                    payload={"model_note": item.model_note},
+                    status="active",
                 )
         elif kind == "meal_log":
             action_id = await _persist_meal_item(
@@ -1198,6 +1407,7 @@ async def _persist_parsed_items(
                     "already_resolved": already_resolved,
                     "prev_status": prev_status,
                     "late_wake_recorded": late_wake_recorded,
+                    "had_early_calendar_event": bool(p_res.get("had_early_calendar_event")),
                     "local_time": local_hhmm,
                     "model_note": item.model_note,
                 },
@@ -2440,15 +2650,28 @@ async def _analyze_and_persist(
             {"role": "assistant", "text": str(reply_context).strip()[:400], "is_reply_context": True}
         )
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now_utc)
-    ctx_for_llm = context_builder.format_context_for_llm(snapshot)
-    parsed = await analyze_inbox_text(
-        raw_text,
-        now_utc=now_utc,
-        tz_str=tz,
-        llm_client_instance=llm_client_instance,
-        recent_context=ctx_for_parser,
-        user_context_block=ctx_for_llm,
-    )
+    if is_explicit_recipe_capture(raw_text):
+        parsed = InboxParseResult(
+            items=[
+                ParsedInboxItem(
+                    kind="recipe_add",
+                    title="Рецепт",
+                    source_quote=raw_text,
+                )
+            ],
+            used_llm=False,
+            intent="capture",
+        )
+    else:
+        ctx_for_llm = context_builder.format_context_for_llm(snapshot)
+        parsed = await analyze_inbox_text(
+            raw_text,
+            now_utc=now_utc,
+            tz_str=tz,
+            llm_client_instance=llm_client_instance,
+            recent_context=ctx_for_parser,
+            user_context_block=ctx_for_llm,
+        )
 
     if parsed.intent == "query":
         await repo.update_inbox_message(
@@ -2557,6 +2780,7 @@ async def _analyze_and_persist(
         llm_error=parsed.llm_error,
         intent=parsed.intent,
         support_reply=support_reply,
+        user=user,
     )
     if preface_note:
         reply_text = preface_note + reply_text
@@ -2858,10 +3082,24 @@ async def _delete_action_target(db, user_id: int, action: dict[str, Any]) -> Non
             return
         await repo.set_user_day_off(db, user_id, str(payload.get("previous_day_off") or ""))
         return
+    if table == "user_recipes":
+        recipe_key = str(payload.get("recipe_key") or "").strip()
+        if recipe_key:
+            await repo.delete_user_recipe_by_key(db, user_id, recipe_key)
+        return
     tid = action.get("target_id")
     if table == "pantry_items":
         if tid:
-            await repo.delete_pantry_item(db, user_id, int(tid))
+            if payload.get("merged") and payload.get("prev_amount") is not None:
+                await repo.update_pantry_item(
+                    db,
+                    user_id,
+                    int(tid),
+                    amount=float(payload["prev_amount"]),
+                    unit=str(payload.get("prev_unit") or "шт"),
+                )
+            else:
+                await repo.delete_pantry_item(db, user_id, int(tid))
         synced_shop = payload.get("synced_shopping_item")
         if isinstance(synced_shop, dict) and synced_shop.get("item_name"):
             await repo.create_shopping_item(

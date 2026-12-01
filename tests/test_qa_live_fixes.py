@@ -161,7 +161,7 @@ class QALiveFixesTests(unittest.IsolatedAsyncioTestCase):
 
         # kitchen:main answers callback
         cb_home, _ = self._make_callback("kitchen:main")
-        await kitchen.kitchen_home(cb_home)
+        await kitchen.kitchen_home(cb_home, self.db)
         cb_home.answer.assert_awaited_once()
 
         # mealplan_callbacks answers callback BEFORE get_meal_plan_view runs

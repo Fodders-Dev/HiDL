@@ -2175,9 +2175,9 @@ async def fridge_expiring_view(callback: types.CallbackQuery, db):
         return
 
     if exp_d:
-        lines.append("\n❗️ <b>Уже истёк срок:</b>")
+        lines.append("\n❌ <b>Просрочено:</b>")
         for it in exp_d[:10]:
-            lines.append(f"• {_h(it.get('name'))} — {format_quantity(it.get('amount'), it.get('unit'))} (до {it.get('expires_at')})")
+            lines.append(f"• ❌ просрочено: {_h(it.get('name'))} — {format_quantity(it.get('amount'), it.get('unit'))} (до {it.get('expires_at')})")
     if soon_d:
         lines.append("\n⏳ <b>Скоро испортится:</b>")
         for it in soon_d[:10]:
@@ -2185,6 +2185,13 @@ async def fridge_expiring_view(callback: types.CallbackQuery, db):
 
     sug = await kitchen_ai.suggest_meals_now(db, user, limit=3)
     rows: list[list[InlineKeyboardButton]] = []
+    if exp_d:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🧹 Убрать просроченное ({len(exp_d)})",
+                callback_data="pantry:clean_expired",
+            )
+        ])
     if sug.get("items"):
         lines.append("\n🍳 <b>Что приготовить в первую очередь:</b>")
         for idx, item in enumerate(sug["items"][:3], 1):
@@ -2198,6 +2205,27 @@ async def fridge_expiring_view(callback: types.CallbackQuery, db):
             ])
     rows.append([InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge")])
     await safe_edit(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "pantry:clean_expired")
+async def fridge_clean_expired(callback: types.CallbackQuery, db):
+    """Удалить из холодильника только уже просроченные позиции."""
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    tz = user.get("timezone") or "UTC"
+    local_today = local_date_str(datetime.datetime.utcnow(), tz)
+    _, expired = await repo.pantry_expiring(db, int(user["id"]), local_today, window_days=5)
+    exp_d = rows_to_dicts(expired)
+    removed = 0
+    for it in exp_d:
+        if it.get("id") is not None:
+            await repo.delete_pantry_item(db, int(user["id"]), int(it["id"]))
+            removed += 1
+    await _safe_answer_callback(
+        callback,
+        f"🧹 Убрала просроченное ({removed} шт.)" if removed else "Просроченных продуктов не найдено.",
+    )
+    text, kb = await _build_fridge_payload(db, callback.from_user.id, callback.from_user.full_name)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(lambda c: c.data == "kitchen:fridge_del_view")

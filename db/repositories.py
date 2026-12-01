@@ -885,22 +885,26 @@ def _pantry_unit_base(amount: float, unit: str) -> Tuple[float, str, str]:
     """Преобразовать вес/объём в базовые граммы/мл; вернуть (value, kind, canonical_unit)."""
     u = (unit or "шт").strip().lower().rstrip(".")
     val = float(amount or 0)
-    if u in {"кг", "kg"}:
+    if u in {"кг", "kg", "килограмм", "килограмма", "килограммов", "кило"}:
         return val * 1000.0, "weight", "kg"
-    if u in {"г", "гр", "g"}:
+    if u in {"г", "гр", "g", "грамм", "грамма", "граммов", "грам"}:
         return val, "weight", "g"
-    if u in {"л", "l"}:
+    if u in {"л", "l", "литр", "литра", "литров"}:
         return val * 1000.0, "volume", "l"
-    if u in {"мл", "ml"}:
+    if u in {"мл", "ml", "миллилитр", "миллилитра", "миллилитров"}:
         return val, "volume", "ml"
-    if u in {"шт", "piece", "pieces"}:
+    if u in {"шт", "штука", "штуки", "штук", "штучки", "штучек", "piece", "pieces", "pcs"}:
         return val, "count", "шт"
+    if u in {"уп", "упак", "упаковка", "упаковки", "упаковок", "пачка", "пачки", "пачек"}:
+        return val, "other", "уп"
+    if u in {"банка", "банки", "банок", "бан"}:
+        return val, "other", "банка"
     return val, "other", u or "шт"
 
 
 def _pantry_from_base(amount_base: float, target_unit: str) -> float:
     u = (target_unit or "").strip().lower().rstrip(".")
-    if u in {"кг", "kg", "л", "l"}:
+    if u in {"кг", "kg", "килограмм", "килограмма", "килограммов", "кило", "л", "l", "литр", "литра", "литров"}:
         return round(amount_base / 1000.0, 2)
     return round(amount_base, 2)
 
@@ -914,18 +918,38 @@ _OAT_MILK_INCLUDE_WORDS = (
     "nemoloko",
     "немолоко",
 )
+_PANTRY_EXACT_SYNONYMS = {
+    "carrot": {"морковь", "морковка", "морковь свежая", "морковь мытая"},
+    "potato": {"картофель", "картошка", "картофель молодой", "картофель мытый"},
+    "cucumber": {"огурец", "огурцы", "огурцы свежие", "огурчик", "огурчики"},
+    "tomato_fresh": {"помидор", "помидоры", "томаты", "томаты красные", "помидоры красные"},
+    "onion_yellow": {"лук", "лук репчатый", "репчатый лук"},
+}
+
+
+def _pantry_token_signature(name: str) -> Optional[Tuple[str, ...]]:
+    norm = re.sub(r"\s+", " ", (name or "").strip()).casefold().replace("ё", "е")
+    tokens = [w for w in re.findall(r"[a-zа-я0-9]+", norm) if w]
+    if len(tokens) < 2:
+        return None
+    return tuple(sorted(tokens))
 
 
 def _pantry_canonical_merge_group(name: str) -> Optional[str]:
     low = re.sub(r"\s+", " ", (name or "").strip()).casefold().replace("ё", "е")
-    if not low or any(w in low for w in _OAT_MILK_EXCLUDE_WORDS):
+    if not low:
         return None
-    if any(w in low for w in _OAT_MILK_INCLUDE_WORDS):
+    if not any(w in low for w in _OAT_MILK_EXCLUDE_WORDS) and any(
+        w in low for w in _OAT_MILK_INCLUDE_WORDS
+    ):
         return "milk_oat"
+    for group_key, forms in _PANTRY_EXACT_SYNONYMS.items():
+        if low in forms:
+            return group_key
     return None
 
 
-async def upsert_pantry_item_merged(
+async def upsert_pantry_item_with_meta(
     conn: aiosqlite.Connection,
     user_id: int,
     name: str,
@@ -934,15 +958,24 @@ async def upsert_pantry_item_merged(
     expires_at: Optional[str] = None,
     category: str = "прочее",
     low_threshold: Optional[float] = None,
-) -> int:
-    """Добавить или объединить продукт в холодильнике без дублей (с конвертацией g↔kg, ml↔l)."""
+) -> Dict[str, Any]:
+    """Добавить или объединить продукт в холодильнике без дублей и вернуть метаданные операции."""
     clean_name = re.sub(r"\s+", " ", (name or "").strip())
     if not clean_name:
-        return 0
+        return {
+            "id": 0,
+            "merged": False,
+            "prev_amount": None,
+            "prev_unit": None,
+            "new_amount": 0.0,
+            "new_unit": "шт",
+            "name": "",
+            "category": "прочее",
+        }
     norm_key = clean_name.casefold().replace("ё", "е")
     add_amt = float(amount or 0)
     _, add_kind, canon_u = _pantry_unit_base(add_amt, unit or "шт")
-    store_unit = canon_u if add_kind != "other" else (unit or "шт").strip() or "шт"
+    store_unit = canon_u or (unit or "шт").strip() or "шт"
     store_cat = (category or "").strip() or "прочее"
     if store_cat.lower() in {"misc", "food"}:
         store_cat = "прочее"
@@ -964,6 +997,16 @@ async def upsert_pantry_item_merged(
         ),
         None,
     )
+    if match_row is None:
+        cand_sig = _pantry_token_signature(clean_name)
+        if cand_sig is not None:
+            match_row = next(
+                (
+                    r for r in existing_rows
+                    if _pantry_token_signature(str(r["name"] or "")) == cand_sig
+                ),
+                None,
+            )
     if match_row is None:
         cand_group = _pantry_canonical_merge_group(clean_name)
         if cand_group is not None:
@@ -992,7 +1035,11 @@ async def upsert_pantry_item_merged(
 
         next_exp = expires_at or match_row["expires_at"]
         cur_cat = str(match_row["category"] or "прочее")
-        next_cat = store_cat if (cur_cat in {"", "прочее", "misc"} and store_cat not in {"", "прочее"}) else cur_cat
+        next_cat = (
+            store_cat
+            if (cur_cat in {"", "прочее", "продукты", "misc"} and store_cat not in {"", "прочее", "продукты"})
+            else cur_cat
+        )
         await conn.execute(
             """
             UPDATE pantry_items
@@ -1002,9 +1049,18 @@ async def upsert_pantry_item_merged(
             (new_amt, new_unit, next_exp, next_cat, now, int(match_row["id"])),
         )
         await conn.commit()
-        return int(match_row["id"])
+        return {
+            "id": int(match_row["id"]),
+            "merged": True,
+            "prev_amount": cur_amt,
+            "prev_unit": cur_unit,
+            "new_amount": new_amt,
+            "new_unit": new_unit,
+            "name": str(match_row["name"] or clean_name),
+            "category": next_cat,
+        }
 
-    return await create_pantry_item(
+    new_id = await create_pantry_item(
         conn,
         user_id,
         clean_name,
@@ -1014,6 +1070,40 @@ async def upsert_pantry_item_merged(
         store_cat,
         low_threshold=low_threshold,
     )
+    return {
+        "id": int(new_id),
+        "merged": False,
+        "prev_amount": None,
+        "prev_unit": None,
+        "new_amount": round(add_amt, 2),
+        "new_unit": store_unit,
+        "name": clean_name,
+        "category": store_cat,
+    }
+
+
+async def upsert_pantry_item_merged(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    name: str,
+    amount: float,
+    unit: str,
+    expires_at: Optional[str] = None,
+    category: str = "прочее",
+    low_threshold: Optional[float] = None,
+) -> int:
+    """Добавить или объединить продукт в холодильнике без дублей (с конвертацией g↔kg, ml↔l)."""
+    res = await upsert_pantry_item_with_meta(
+        conn,
+        user_id,
+        name,
+        amount,
+        unit,
+        expires_at=expires_at,
+        category=category,
+        low_threshold=low_threshold,
+    )
+    return int(res["id"])
 
 
 async def list_pantry_items(conn: aiosqlite.Connection, user_id: int) -> List[aiosqlite.Row]:
@@ -1038,13 +1128,17 @@ async def update_pantry_item(
     expires_at: Optional[str] = None,
     low_threshold: Optional[float] = None,
     is_active: Optional[bool] = None,
+    unit: Optional[str] = None,
 ) -> None:
-    """Обновить количество, срок годности и дополнительные поля продукта."""
+    """Обновить количество, единицу, срок годности и дополнительные поля продукта."""
     fields: List[str] = []
     params: List[Any] = []
     if amount is not None:
         fields.append("amount = ?")
         params.append(float(amount))
+    if unit is not None:
+        fields.append("unit = ?")
+        params.append(str(unit).strip())
     if expires_at is not None:
         fields.append("expires_at = ?")
         params.append(expires_at)
@@ -5524,6 +5618,29 @@ async def get_meal_plan_for_date(
 ) -> List[Dict[str, Any]]:
     """Получить меню на конкретную дату."""
     return await list_meal_plans_range(conn, user_id, plan_date, plan_date)
+
+
+async def get_meal_plan_by_id(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    plan_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Получить слот меню по ID с проверкой принадлежности пользователю/домохозяйству."""
+    hid = await get_or_create_household(conn, user_id)
+    house = await get_household(conn, hid)
+    share_plan = bool((house or {}).get("settings", {}).get("share_meal_plan", True))
+    if share_plan:
+        cur = await conn.execute(
+            "SELECT * FROM meal_plans WHERE id = ? AND (household_id = ? OR user_id = ?)",
+            (int(plan_id), hid, int(user_id)),
+        )
+    else:
+        cur = await conn.execute(
+            "SELECT * FROM meal_plans WHERE id = ? AND user_id = ?",
+            (int(plan_id), int(user_id)),
+        )
+    row = await cur.fetchone()
+    return _decode_meal_plan_row(row) if row else None
 
 
 async def mark_meal_plan_status(

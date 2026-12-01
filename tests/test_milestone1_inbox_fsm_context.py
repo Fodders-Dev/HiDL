@@ -11,6 +11,7 @@ from llm_client import LLMResult
 from services import advice_service, context_builder, fitness_nutrition, inbox_parser, inbox_service
 from utils.menu_match import is_single_clause_reminder, looks_like_expense
 from utils.nl_parser import parse_command
+from utils.time import local_date_str
 
 
 class _MemFSM:
@@ -144,6 +145,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
         await nutrition.kbju_confirm_text(msg_yes, fsm_yes, self.db)
         self.assertIsNone(await fsm_yes.get_state())
         self.assertIn("Записала в КБЖУ", msg_yes.answer.await_args.args[0])
+        today_msk = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
 
         fsm_no = _MemFSM(nutrition.MealAddState.confirm.state, {"meal_preview": {"ok": True}})
         msg_no = SimpleNamespace(
@@ -195,7 +197,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("не записываю", out.reply_text.lower())
             self.assertIsNone(await repo.get_active_pending_meal(self.db, self.u_id, now_utc=now))
-            self.assertEqual(len(await repo.list_meal_logs(self.db, self.u_id, "2026-11-25")), 1)
+            self.assertEqual(len(await repo.list_meal_logs(self.db, self.u_id, today_msk)), 1)
             self.assertTrue(pm_id > 0)
 
         self.assertFalse(fitness_nutrition.looks_like_meal_clarification("я проснулся"))
@@ -289,8 +291,10 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Потому что", adv_html)
 
         # context_builder renders meals, reminders, full tomorrow calendar, finance, today's diary
+        snap_now = datetime.datetime.utcnow().replace(hour=9, minute=0, second=0, microsecond=0)
+        snap_date = local_date_str(snap_now, "Europe/Moscow")
         await repo.add_meal_log(
-            self.db, self.u_id, "2026-11-25", "Тофу-скрэмбл", meal_slot="breakfast", kcal=420
+            self.db, self.u_id, snap_date, "Тофу-скрэмбл", meal_slot="breakfast", kcal=420
         )
         await repo.create_custom_reminder(self.db, self.u_id, "Выпить витамин D", "09:30", 1)
         await repo.add_expense(self.db, self.u_id, 1250, "продукты")
@@ -298,7 +302,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
             self.db,
             user_id=self.u_id,
             entry_type="diary",
-            entry_date="2026-11-25",
+            entry_date=snap_date,
             source="text",
             user_text="Спал крепко 7 часов",
             title="Спал крепко 7 часов",
@@ -320,7 +324,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             snap = await context_builder.build_user_day_snapshot(
-                self.db, self.user, now_utc=datetime.datetime(2026, 11, 25, 9, 0, 0)
+                self.db, self.user, now_utc=snap_now
             )
         ctx_txt = context_builder.format_context_for_llm(snap)
         self.assertIn("Съедено сегодня: Тофу-скрэмбл (~420 ккал)", ctx_txt)

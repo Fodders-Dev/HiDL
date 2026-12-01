@@ -36,6 +36,7 @@ VALID_KINDS = {
     "meal_log",
     "weight_log",
     "workout_log",
+    "recipe_add",
 }
 VALID_INTENTS = {"capture", "query", "chat", "support"}
 VALID_QUERY_TYPES = {
@@ -143,6 +144,38 @@ _SUPPORT_TRIGGER_RE = re.compile(
     r"\bвыгорел[аи]?\b|\bтяжело\b|\bгрустн\w*|\bпережива\w*|\bбоюсь\b|\bстрашно\b|\bодиноко\b)"
 )
 
+_SICK_SIGNAL_RE = re.compile(
+    r"(?iu)(?:\bзаболел[аи]?\b|\bприболел[аи]?\b|\bпростыл[аи]?\b|\bболею\b|"
+    r"\bтемператур\w*|\bподхватил[аи]?\s+вирус\b|\bломит\s+тело\b|\bозноб\b|\bплохо\s+себя\s+чувствую\b)"
+)
+_SICK_NEGATED_RE = re.compile(
+    r"(?iu)\bне\s+(?:заболел[аи]?|приболел[аи]?|болею|простыл[аи]?)\b"
+)
+
+
+def is_sick_signal(text: str) -> bool:
+    """Проверить, сообщает ли пользователь о болезни (без отрицания «не заболел»)."""
+    clean = (text or "").strip()
+    if not clean or _SICK_NEGATED_RE.search(clean):
+        return False
+    return bool(_SICK_SIGNAL_RE.search(clean))
+
+
+def is_explicit_recipe_capture(text: str) -> bool:
+    """Проверить, просит ли пользователь сохранить структурированный рецепт."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    low = clean.casefold()
+    if re.match(r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\b", low) and len(clean) >= 60:
+        return True
+    if len(clean) >= 150 and not clean.rstrip().endswith("?"):
+        has_ing = bool(re.search(r"(?im)^\s*(?:ингредиент\w*|понадобится|состав|продукты)\b", clean))
+        has_steps = bool(re.search(r"(?im)^\s*(?:приготовлен\w*|шаг[иа]?|инструкц\w*|способ(?:\s+приготовления)?)\b", clean))
+        if has_ing and has_steps:
+            return True
+    return False
+
 _DONE_TRIGGER_RE = re.compile(
     r"(?iu)(?:\bуже\s+(?:сделал|купил|оплатил|помыл|убрал|приготовил|позвонил|отправил)[аи]?\b|"
     r"^(?:сделал|выполнил|закрыл|доделал|помыл|убрал|оплатил|приготовил|вынес|позвонил|"
@@ -223,8 +256,9 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
 - "calendar_event": встреча/событие для записи в Google Calendar ("запиши в календарь завтра в 15:00 стоматолог на час", "поставь встречу..."). Передай "date_hint", "time_hint", "duration_minutes" (по умолчанию 60) и "location".
 - "shopping": что нужно купить или что закончилось дома.
 - "shopping_remove": убрать товар из списка покупок ("гречка нашлась, убери из покупок" -> title="Гречка").
-- "pantry_add": купленный или имеющийся дома продукт в холодильник ("купил тофу" -> title="Тофу"). Не используй для будущих покупок ("надо купить") или трат с суммой.
+- "pantry_add": купленный или имеющийся дома продукт в холодильник ("купил тофу" -> title="Тофу"). Не используй для будущих покупок ("надо купить") или трат с суммой. Если пользователь назвал и штуки/банки/пачки, и вес или объём («4 штуки хурмы, 1 кг 150 г», «2 банки соуса по 260 г», «2 пачки по 500 г») — ВСЕГДА указывай суммарный вес/объём в г/кг/мл/л (1150 г, 520 г, 1 кг), а не штуки/банки.
 - "pantry_remove": явная просьба убрать/вычеркнуть/выкинуть продукт из холодильника ("убери молоко из холодильника" -> title="Молоко"). Для съеденных блюд используй meal_log!
+- "recipe_add": пользователь просит сохранить/записать рецепт блюда ("запиши рецепт: ...", текст с ингредиентами и шагами приготовления). НЕ сохраняй рецепты в "diary"!
 - "meal_log": пользователь сообщает, что КОНКРЕТНО съел, выпил или поел на приём пищи ("поел суп", "съел овсянку с бананом", "выпил капучино на овсяном в Surf Coffee", "на обед был борщ", "пообедал борщом", "позавтракал сырниками"). В title укажи полное описание еды с граммами/местом.
 - "weight_log": замеры веса или умных весов ("взвесился 84.8, жир 22.1, мышцы 61").
 - "workout_log": выполненная тренировка/активность ("сделал 15 минут с гантелями", "пробежал 20 мин", "позанимался на турнике").
@@ -257,7 +291,7 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
   "query_term": "",
   "items": [
     {
-      "kind": "task|reminder|calendar_event|shopping|shopping_remove|pantry_add|pantry_remove|meal_log|weight_log|workout_log|pulse_log|rollover_tasks|shift_bedtime|shift_wake|task_delete|reminder_delete|expense|diary|idea|done",
+      "kind": "task|reminder|calendar_event|shopping|shopping_remove|pantry_add|pantry_remove|recipe_add|meal_log|weight_log|workout_log|pulse_log|rollover_tasks|shift_bedtime|shift_wake|task_delete|reminder_delete|expense|diary|idea|done",
       "title": "...",
       "source_quote": "...",
       "model_note": "",
@@ -1744,7 +1778,7 @@ def parse_inbox_offline(
     if (
         items
         and all(it.kind == "diary" for it in items)
-        and _SUPPORT_TRIGGER_RE.search(clean_text)
+        and (_SUPPORT_TRIGGER_RE.search(clean_text) or is_sick_signal(clean_text))
         and not _EXPLICIT_OBLIGATION_RE.search(clean_text)
     ):
         return InboxParseResult(
@@ -1778,6 +1812,8 @@ _KIND_ALIASES = {
     "холодильник": "pantry_add",
     "кладовка": "pantry_add",
     "убрать из холодильника": "pantry_remove",
+    "рецепт": "recipe_add",
+    "recipe": "recipe_add",
     "съел": "meal_log",
     "еда": "meal_log",
     "кбжу": "meal_log",

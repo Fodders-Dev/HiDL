@@ -68,7 +68,7 @@ class ReminderScheduler:
         self.conn = db_conn
         self.scheduler = AsyncIOScheduler(
             timezone="UTC",
-            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 30},
+            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120},
         )
         self._db_file_path: Optional[str] = None
         self._day_plan_sent_today: set[tuple[int, str]] = set()
@@ -137,10 +137,8 @@ class ReminderScheduler:
 
     @staticmethod
     def _legacy_pings_active(user: dict) -> bool:
-        """Legacy-кроны активны только если включены явно или отключён единый Пульс."""
-        return bool(user.get("legacy_pings_enabled", 0)) or not bool(
-            user.get("pulse_enabled", 1)
-        )
+        """Legacy-кроны активны только при явном включении legacy_pings_enabled."""
+        return bool(user.get("legacy_pings_enabled", 0))
 
     async def _tick_pulse(self) -> None:
         await pulse_service.process_pulse_tick(self.conn, self.bot)
@@ -200,6 +198,15 @@ class ReminderScheduler:
         """Drain a bounded set of due Desk batches on an isolated DB connection."""
         now_value = now_utc or datetime.datetime.utcnow()
         now = now_value.astimezone(datetime.timezone.utc).replace(tzinfo=None) if now_value.tzinfo else now_value
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        lease_before = (now - datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pre = await self.conn.execute(
+            "SELECT 1 FROM desk_outbox WHERE (status='pending' AND deliver_after_utc<=?) "
+            "OR (status='sending' AND last_error LIKE 'lease:%' AND substr(last_error,7)<=?) LIMIT 1",
+            (stamp, lease_before),
+        )
+        if not await pre.fetchone():
+            return 0
         from db.database import independent_connection
         async with independent_connection(self.conn) as writer:
             delivered = 0
@@ -210,7 +217,7 @@ class ReminderScheduler:
                 cur = await writer.execute(
                     "SELECT 1 FROM desk_outbox WHERE (status='pending' AND deliver_after_utc<=?) "
                     "OR (status='sending' AND last_error LIKE 'lease:%' AND substr(last_error,7)<=?) LIMIT 1",
-                    (now.strftime("%Y-%m-%dT%H:%M:%SZ"), (now - datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                    (stamp, lease_before),
                 )
                 if not await cur.fetchone():
                     break

@@ -186,15 +186,24 @@ class KitchenV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(plan["shopping_export_text"])
 
         # Add the first missing item + an explicit household shopping item
-        deducted_name = plan["missing_shopping"][0]["name"]
-        await repo.create_shopping_item(self.db, self.user_id, deducted_name, 1, "шт", scope="household")
+        first_miss = plan["missing_shopping"][0]
+        deducted_name = first_miss["name"]
+        await repo.create_shopping_item(
+            self.db,
+            self.user_id,
+            deducted_name,
+            float(first_miss.get("qty") or 1),
+            str(first_miss.get("unit") or "шт"),
+            scope="household",
+        )
         await repo.create_shopping_item(self.db, self.user_id, "Кофе молотый", 250, "g", scope="household")
 
         plan_rows = plan["items"]
         exp_plan_only = await kitchen_ai.build_meal_plan_shopping_export(
             self.db, self.user, plan_rows, include_active_shopping=False
         )
-        self.assertNotIn(deducted_name.lower(), exp_plan_only["plain_text"].lower())
+        plan_item_lines = [ln.lower() for ln in exp_plan_only["plain_text"].splitlines() if ln.startswith("- ")]
+        self.assertFalse(any(deducted_name.lower() in ln for ln in plan_item_lines))
 
         exp_with_shop = await kitchen_ai.build_meal_plan_shopping_export(
             self.db, self.user, plan_rows, include_active_shopping=True

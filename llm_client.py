@@ -11,7 +11,11 @@ import asyncio
 import contextvars
 import datetime as dt
 import json
+import logging
 import re
+import time
+import weakref
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -19,6 +23,46 @@ import aiohttp
 
 from config import LLMRouteSettings, LLMSettings, get_llm_daily_limit, get_llm_settings, get_owner_telegram_id
 from utils.logger import log_error, log_info
+
+logger = logging.getLogger(__name__)
+_REAL_CLIENT_SESSION = aiohttp.ClientSession
+_SHARED_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def get_shared_session() -> Optional[aiohttp.ClientSession]:
+    """Вернуть переиспользуемую aiohttp.ClientSession для текущего event loop (если aiohttp не замокан)."""
+    if aiohttp.ClientSession is not _REAL_CLIENT_SESSION:
+        return None
+    loop = asyncio.get_running_loop()
+    sess = _SHARED_SESSIONS.get(loop)
+    if sess is None or sess.closed:
+        sess = _REAL_CLIENT_SESSION()
+        _SHARED_SESSIONS[loop] = sess
+    return sess
+
+
+async def close_shared_sessions() -> None:
+    """Корректно закрыть все кэшированные aiohttp-сессии при остановке бота."""
+    sessions = list(_SHARED_SESSIONS.values())
+    _SHARED_SESSIONS.clear()
+    for sess in sessions:
+        if sess is not None and not sess.closed:
+            try:
+                await sess.close()
+            except Exception:
+                pass
+
+
+@asynccontextmanager
+async def _http_session_scope(timeout: aiohttp.ClientTimeout):
+    shared = await get_shared_session()
+    if shared is not None:
+        yield shared, True
+        return
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        yield session, False
 
 ATTEMPTS = 3
 RETRY_BACKOFF_SEC = (0.3, 0.8)
@@ -273,15 +317,25 @@ async def _attempt_completion(
     max_attempts = max(1, int(attempts))
 
     for attempt in range(max_attempts):
+        t0 = time.monotonic()
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, headers=headers, json=body, **request_options) as resp:
+            async with _http_session_scope(timeout) as (session, pass_timeout):
+                post_opts = dict(request_options)
+                if pass_timeout:
+                    post_opts["timeout"] = timeout
+                async with session.post(url, headers=headers, json=body, **post_opts) as resp:
                     status = resp.status
                     try:
                         payload = await resp.json(content_type=None)
                     except Exception:
                         payload = None
                         if status == 200:
+                            logger.info(
+                                "[llm] provider=%s model=%s ok=False err=bad_response ms=%d",
+                                route.provider,
+                                route.model,
+                                int((time.monotonic() - t0) * 1000),
+                            )
                             return LLMResult(
                                 ok=False,
                                 provider=route.provider,
@@ -289,9 +343,25 @@ async def _attempt_completion(
                                 error="bad_response",
                             )
                     if status == 200:
-                        return _parse_success_payload(route, payload)
+                        parsed_res = _parse_success_payload(route, payload)
+                        logger.info(
+                            "[llm] provider=%s model=%s ok=%s err=%s ms=%d",
+                            route.provider,
+                            route.model,
+                            parsed_res.ok,
+                            parsed_res.error or "-",
+                            int((time.monotonic() - t0) * 1000),
+                        )
+                        return parsed_res
                     last_error = f"http_{status}"
                     if not _retryable_status(status):
+                        logger.info(
+                            "[llm] provider=%s model=%s ok=False err=%s ms=%d",
+                            route.provider,
+                            route.model,
+                            last_error,
+                            int((time.monotonic() - t0) * 1000),
+                        )
                         return LLMResult(
                             ok=False,
                             provider=route.provider,
@@ -299,6 +369,12 @@ async def _attempt_completion(
                             error=last_error,
                         )
         except asyncio.TimeoutError:
+            logger.info(
+                "[llm] provider=%s model=%s ok=False err=timeout ms=%d",
+                route.provider,
+                route.model,
+                int((time.monotonic() - t0) * 1000),
+            )
             return LLMResult(
                 ok=False,
                 provider=route.provider,
@@ -308,6 +384,13 @@ async def _attempt_completion(
         except aiohttp.ClientError as exc:
             last_error = exc.__class__.__name__
         except Exception as exc:  # noqa: BLE001
+            logger.info(
+                "[llm] provider=%s model=%s ok=False err=%s ms=%d",
+                route.provider,
+                route.model,
+                exc.__class__.__name__,
+                int((time.monotonic() - t0) * 1000),
+            )
             return LLMResult(
                 ok=False,
                 provider=route.provider,
@@ -316,6 +399,13 @@ async def _attempt_completion(
             )
 
         if attempt + 1 >= max_attempts:
+            logger.info(
+                "[llm] provider=%s model=%s ok=False err=%s ms=%d",
+                route.provider,
+                route.model,
+                last_error,
+                int((time.monotonic() - t0) * 1000),
+            )
             return LLMResult(
                 ok=False,
                 provider=route.provider,
@@ -555,11 +645,14 @@ class LLMClient:
             {"proxy": openai_route.proxy_url} if openai_route.proxy_url else {}
         )
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with _http_session_scope(timeout) as (session, pass_timeout):
+                post_opts = dict(request_options)
+                if pass_timeout:
+                    post_opts["timeout"] = timeout
                 status = 0
                 payload: Any = None
                 for attempt in range(2):
-                    async with session.post(url, headers=headers, json=body, **request_options) as resp:
+                    async with session.post(url, headers=headers, json=body, **post_opts) as resp:
                         status = resp.status
                         try:
                             payload = await resp.json(content_type=None)

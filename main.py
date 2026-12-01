@@ -5,6 +5,7 @@ from aiogram.types import BotCommand
 
 from config import get_llm_settings, get_settings, get_stt_settings
 from hidl.app import create_app
+from llm_client import close_shared_sessions
 from scheduler.reminder import ReminderScheduler
 
 logging.basicConfig(level=logging.INFO)
@@ -95,6 +96,10 @@ async def main() -> None:
             pass
         try:
             await asyncio.wait_for(ctx.bot.session.close(), timeout=4.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(close_shared_sessions(), timeout=3.0)
         except Exception:
             pass
         logger.info("HiDL shutdown complete.")

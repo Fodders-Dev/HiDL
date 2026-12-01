@@ -218,11 +218,12 @@ async def record_karma_event(
     delta: int,
     reason: str,
     now_utc: Optional[datetime.datetime] = None,
+    local_date_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Применить событие дисциплины к карме 0–100 и долгам/сериям по сфере."""
     now = _naive_utc(now_utc)
     tz = user.get("timezone") or "UTC"
-    local_date = local_date_str(now, tz)
+    local_date = (local_date_override or "").strip() or local_date_str(now, tz)
     user_id = int(user["id"])
 
     norm_domain = domain if domain in TRACKED_DOMAINS else "tasks"
@@ -242,7 +243,8 @@ async def record_karma_event(
 
     if actual_delta > 0:
         new_streak = old_streak + 1
-        new_debt = max(0, old_debt - 1)
+        debt_step = 2 if old_score < 35 else 1
+        new_debt = max(0, old_debt - debt_step)
     elif actual_delta < 0:
         new_streak = 0
         debt_inc = 2 if event_type in {"checkin_ignored", "night_catch"} else 1

@@ -779,6 +779,9 @@ async def complete_checkin(
             current_meta = _load_meta(current_chk)
             current_meta["late_wake_at_local"] = local_hhmm
             current_meta["late_wake_at_utc"] = now.isoformat()
+            had_early = await calendar_service.has_past_event_on_date(db, user, local_d, now)
+            if had_early:
+                current_meta["had_early_calendar_event"] = True
             await repo.update_pulse_checkin(
                 db,
                 checkin_id,
@@ -788,6 +791,8 @@ async def complete_checkin(
             bf_hhmm = await _maybe_schedule_breakfast_after_wake(db, user, now)
             res = await _already_resolved_result(db, user, current_chk, is_wake=True)
             res["late_wake_recorded"] = True
+            if had_early:
+                res["had_early_calendar_event"] = True
             res["local_time"] = local_hhmm
             if wake_items:
                 res["pending_tasks"] = wake_items
@@ -812,14 +817,18 @@ async def complete_checkin(
         ][:4]
         bf_hhmm = await _maybe_schedule_breakfast_after_wake(db, user, now)
 
+    karma_state_now = await repo.get_or_create_karma_state(db, int(user["id"]))
+    score_now = int(karma_state_now.get("score") if karma_state_now.get("score") is not None else 70)
+    eff_delta = delta + 3 if score_now < 35 else delta
     karma_res = await karma_service.record_karma_event(
         db,
         user,
         domain=domain,
         event_type="checkin_done",
-        delta=delta,
+        delta=eff_delta,
         reason=f"Закрыт чек-ин «{title}»",
         now_utc=now,
+        local_date_override=str(winning.get("local_date") or "") or None,
     )
     out: Dict[str, Any] = {
         "ok": True,
@@ -930,14 +939,18 @@ async def confirm_bedtime(
     await repo.update_user_sleep_confirmed(db, user_id, local_date, now.isoformat())
     await repo.update_sleep_ping(db, user_id, "evening", local_date)
 
+    karma_state_now = await repo.get_or_create_karma_state(db, user_id)
+    score_now = int(karma_state_now.get("score") if karma_state_now.get("score") is not None else 70)
+    eff_bedtime_delta = 8 if score_now < 35 else 5
     karma_res = await karma_service.record_karma_event(
         db,
         user,
         domain="sleep",
         event_type="bedtime_confirmed",
-        delta=5,
+        delta=eff_bedtime_delta,
         reason="Вовремя убрал телефон и лёг спать",
         now_utc=now,
+        local_date_override=str(winning.get("local_date") or target_date or local_date),
     )
 
     return {
@@ -1514,8 +1527,13 @@ async def process_pulse_tick(
         if _confirmed_sleep_active(user, now) and slot_key != "wake":
             continue
 
-        if slot_key in {"breakfast", "lunch", "afternoon", "dinner", "winddown"}:
-            busy_ev = await calendar_service.get_active_busy_event(db, user, now)
+        if slot_key in {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown"}:
+            busy_ev = await calendar_service.get_upcoming_or_active_busy_event(
+                db,
+                user,
+                now,
+                lookahead_minutes=15 if slot_key == "wake" else 0,
+            )
             if busy_ev and busy_ev.get("end_utc"):
                 end_utc = busy_ev["end_utc"]
                 defer_utc = end_utc + datetime.timedelta(minutes=5)
@@ -1568,6 +1586,23 @@ async def process_pulse_tick(
             meta = _load_meta(checkin)
             title = meta.get("title") or SLOT_TITLES.get(slot_key, slot_key)
             old_card = _card_ref(checkin)
+            eff_local_date = chk_local_date or local_date
+            cur_ign = await db.execute(
+                "SELECT COUNT(*) FROM pulse_checkins WHERE user_id = ? AND local_date = ? AND status = 'ignored'",
+                (uid, eff_local_date),
+            )
+            ign_row = await cur_ign.fetchone()
+            ignored_today = int(ign_row[0] or 0) if ign_row else 0
+            if ignored_today >= 2:
+                changed, _ = await repo.transition_pulse_checkin(
+                    db, cid, user_id=uid, allowed_statuses=("pending",),
+                    expected_fields=_transition_snapshot(checkin), status="skipped",
+                    resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+                )
+                if changed:
+                    await _clear_saved_card(bot, old_card)
+                continue
+
             changed, transitioned = await repo.transition_pulse_checkin(
                 db, cid, user_id=uid, allowed_statuses=("pending",),
                 expected_fields=_transition_snapshot(checkin), status="ignored",
@@ -1584,13 +1619,18 @@ async def process_pulse_tick(
                 delta=-10,
                 reason=f"Игнор чек-ина «{title}»",
                 now_utc=now,
+                local_date_override=eff_local_date,
             )
-            msg = (
-                f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
-                f"Карма: <b>{karma_res['delta']}</b> → <b>{karma_res['score_after']}/100</b>. Я это запомнила."
+            quiet_midnight_bedtime = bool(
+                slot_key == "bedtime" and chk_local_date and chk_local_date < local_date
             )
-            await _safe_bot_send(bot, user, local_date, msg, db=db)
-            sent_or_resolved += 1
+            if not quiet_midnight_bedtime:
+                msg = (
+                    f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
+                    f"Карма: <b>{karma_res['delta']}</b> → <b>{karma_res['score_after']}/100</b>. Я это запомнила."
+                )
+                await _safe_bot_send(bot, user, local_date, msg, db=db)
+                sent_or_resolved += 1
             continue
 
         karma_state = await repo.get_or_create_karma_state(db, uid)
