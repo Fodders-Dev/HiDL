@@ -167,7 +167,8 @@ class CookingV2AndCartTests(unittest.IsolatedAsyncioTestCase):
 
         bot_mock = SimpleNamespace(send_message=AsyncMock())
         cb_cook = _fake_cb("kitchen:cook_and_log:bean_corn_tacos:2:1", tg_id=self.tg_id, bot=bot_mock)
-        await kitchen.cook_and_log_commit(cb_cook, self.db)
+        with patch("services.household_service.is_partner_quiet_or_paused", return_value=False):
+            await kitchen.cook_and_log_commit(cb_cook, self.db)
 
         today_str = kitchen_ai.local_date_str(dt.datetime.utcnow(), "Europe/Moscow")
         # Склад списан на 2 порц. (остаток фасоли: 400 - 250 = 150 г, кукурузы: 200 - 120 = 80 г)
