@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
@@ -74,10 +73,7 @@ def _flat_buttons(markup) -> list[tuple[str, str]]:
 
 class RecipesAndLabelsCrudTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.db_path = f"test_crud_r8_{id(self)}.db"
-        if os.path.exists(self.db_path):
-            os.remove(self.db_path)
-        self.db = await connect(self.db_path)
+        self.db = await connect(":memory:")
         await init_db(self.db)
 
         self.tg_id = 77001
@@ -97,8 +93,6 @@ class RecipesAndLabelsCrudTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.db.close()
-        if os.path.exists(self.db_path):
-            os.remove(self.db_path)
 
     async def test_1_user_recipe_owner_controls_partner_readonly_and_builtin_readonly(self) -> None:
         saved = await repo.upsert_user_recipe(
