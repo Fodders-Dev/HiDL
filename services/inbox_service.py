@@ -38,7 +38,7 @@ from services.inbox_parser import (
 )
 from utils.pantry import format_quantity
 from utils.rows import rows_to_dicts
-from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm
+from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 from utils.profile import is_student_mode
 
 KIND_LABELS = {
@@ -594,7 +594,7 @@ async def commit_pending_meal(
     now_utc: Optional[datetime.datetime] = None,
 ) -> dict[str, Any]:
     """Зафиксировать pending-черновик еды (целиком, полпорции или после уточнения) в meal_logs."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     uid = int(user["id"])
     tz = user.get("timezone") or "UTC"
     local_date = str(pending.get("local_date") or local_date_str(now, tz))
@@ -867,7 +867,7 @@ async def _persist_parsed_items(
     clarifications: list[dict[str, Any]] = []
     source = inbox_row.get("source") or "text"
     inbox_id = int(inbox_row["id"])
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     is_single_item = len(parsed.items) == 1
     pre_parsed_meals: dict[int, dict[str, Any]] = {}
     if not is_student_mode(user):
@@ -2237,7 +2237,7 @@ async def _build_query_response(
             r"(?iu)\b(?:завтрак\w*|поесть|съесть|покушать|приготов\w*|холодильник\w*|из\s+того\s+что\s+(?:есть\s+)?дома)\b",
             raw_text or "",
         ):
-            now = now_utc or datetime.datetime.utcnow()
+            now = now_utc or utc_now()
             tz = user.get("timezone") or "UTC"
             d_today = local_date_str(now, tz)
             uid_i = int(user["id"])
@@ -2291,7 +2291,7 @@ async def _build_query_response(
         return txt, kb, {"query_type": "today"}
 
     if qt == "calendar":
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         tz = user.get("timezone") or "UTC"
         d_today = local_date_str(now, tz)
         d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
@@ -2323,7 +2323,7 @@ async def _build_query_response(
         return "\n".join(lines), kb, {"query_type": "calendar"}
 
     if qt == "karma":
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         tz = user.get("timezone") or "UTC"
         local_date = local_date_str(now, tz)
         state = await repo.get_or_create_karma_state(db, int(user["id"]))
@@ -2408,7 +2408,7 @@ async def _build_query_response(
         )
         lines: List[str] = []
         if gap_query and not is_student_mode(user):
-            now = now_utc or datetime.datetime.utcnow()
+            now = now_utc or utc_now()
             tz = user.get("timezone") or "UTC"
             d_today = local_date_str(now, tz)
             pantry = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
@@ -2532,7 +2532,7 @@ async def _build_query_response(
                 None,
                 {"query_type": "meal_check"},
             )
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         tz = user.get("timezone") or "UTC"
         local_date = local_date_str(now, tz)
         cand = (parsed.query_term or raw_text).strip()
@@ -3011,7 +3011,7 @@ async def capture_and_process_text(
     now_utc: Optional[datetime.datetime] = None,
     llm_client_instance: Optional[LLMClient] = None,
 ) -> InboxProcessOutcome:
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     clean_text = (text or "").strip()
@@ -3060,7 +3060,7 @@ async def capture_and_process_voice(
     stt_fn: Optional[Callable[..., Any]] = None,
     llm_client_instance: Optional[LLMClient] = None,
 ) -> InboxProcessOutcome:
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     file_id = getattr(voice, "file_id", None)
@@ -3243,7 +3243,7 @@ async def _delete_action_target(db, user_id: int, action: dict[str, Any]) -> Non
         if isinstance(removed, dict) and removed.get("title"):
             plan_date = str(payload.get("plan_date") or removed.get("plan_date") or "")
             if not plan_date:
-                plan_date = local_date_str(datetime.datetime.utcnow(), "UTC")
+                plan_date = local_date_str(utc_now(), "UTC")
             await repo.add_day_plan_item(
                 db,
                 user_id,
@@ -3402,7 +3402,7 @@ async def confirm_inbox_action(
     if not action or action.get("status") != "awaiting_confirm":
         return False, "Это действие уже обработано или отменено."
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     payload = _load_payload(action)
     kind = str(payload.get("kind") or action.get("item_kind") or "")
     inbox_id = int(action["inbox_message_id"])
@@ -3568,7 +3568,7 @@ async def reclassify_inbox_action(
     if not action or action.get("status") == "undone":
         return None
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     inbox_row = await repo.get_inbox_message(db, user["id"], int(action["inbox_message_id"]))
@@ -3632,7 +3632,7 @@ async def resolve_clarification_action(
     if not action or action.get("status") != "clarifying":
         return None
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     inbox_id = int(action["inbox_message_id"])
@@ -3834,7 +3834,7 @@ async def retry_inbox_stt(
         status="transcribed",
     )
     updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or row
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     return await _analyze_and_persist(
         db, user, updated_row, transcript, now, llm_client_instance=llm_client_instance
     )
@@ -3858,7 +3858,7 @@ async def retry_inbox_parse(
             reply_text="Не нашла исходный текст для переразбора.",
         )
     await undo_inbox_message(db, user, inbox_id)
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     return await _analyze_and_persist(
         db, user, row, str(row["raw_text"]), now, llm_client_instance=llm_client_instance
     )

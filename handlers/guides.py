@@ -1,4 +1,5 @@
 import datetime
+from utils.time import utc_now
 import logging
 
 from aiogram import Router, types
@@ -448,7 +449,7 @@ async def _suggest_from_expiring(message: types.Message, db) -> None:
     где они фигурируют в ингредиентах. Если не нашли — даём общие идеи.
     """
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     from utils.time import local_date_str
 
     local_date = local_date_str(now, user["timezone"])

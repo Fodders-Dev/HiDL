@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 
 from aiogram.types import BotCommand
 
@@ -44,6 +45,8 @@ async def _register_bot_commands(bot) -> None:
     commands = [
         BotCommand(command="today", description="План дня и прогресс"),
         BotCommand(command="menu", description="Главное меню"),
+        BotCommand(command="wardrobe", description="Умный гардероб и образы"),
+        BotCommand(command="vault", description="Память дома и жизни"),
         BotCommand(command="house", description="Общий дом и покупки"),
         BotCommand(command="diary", description="Дневник и заметки"),
         BotCommand(command="pantry", description="Мой холодильник"),
@@ -79,8 +82,8 @@ async def main() -> None:
         logger.info("HiDL shutting down...")
         try:
             scheduler.scheduler.shutdown(wait=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Scheduler shutdown failed: %s", exc)
         current = asyncio.current_task()
         pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
         for t in pending:
@@ -88,20 +91,32 @@ async def main() -> None:
         if pending:
             try:
                 await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
-            except Exception:
-                pass
-        try:
-            await asyncio.wait_for(ctx.db_conn.close(), timeout=4.0)
-        except Exception:
-            pass
+            except Exception as exc:
+                logger.warning("Pending task cancellation failed: %s", exc)
         try:
             await asyncio.wait_for(ctx.bot.session.close(), timeout=4.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Bot session close failed: %s", exc)
         try:
             await asyncio.wait_for(close_shared_sessions(), timeout=3.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Shared session close failed: %s", exc)
+        try:
+            await asyncio.wait_for(ctx.db_conn.close(), timeout=4.0)
+        except Exception as exc:
+            logger.warning("DB close failed: %s", exc)
+        if getattr(ctx.db_conn, "is_alive", None) and ctx.db_conn.is_alive():
+            try:
+                ctx.db_conn.stop()
+            except Exception as exc:
+                logger.warning("aiosqlite stop failed: %s", exc)
+        lingering = [
+            t.name
+            for t in threading.enumerate()
+            if t is not threading.main_thread() and not t.daemon and t.is_alive()
+        ]
+        if lingering:
+            logger.warning("Non-daemon threads still alive on shutdown: %s", lingering)
         logger.info("HiDL shutdown complete.")
 
 

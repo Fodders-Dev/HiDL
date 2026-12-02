@@ -13,11 +13,10 @@ from keyboards.common import (
     money_menu_keyboard,
     more_menu_keyboard,
     movement_menu_keyboard,
-    settings_menu_keyboard,
 )
 from utils.menu_match import match_menu_label
 from utils.sender import safe_edit
-from utils.time import format_time_local, local_date_str
+from utils.time import format_time_local, local_date_str, utc_now
 from utils.tone import tone_message, tone_short_ack
 from utils.user import ensure_user
 from utils.today import render_today
@@ -91,7 +90,7 @@ async def more_menu(message: types.Message, state: FSMContext, db) -> None:
 
         row = await repo.get_user_by_telegram_id(db, message.from_user.id)
         if row:
-            recent_ctx = inbox_service._get_recent_context(int(row["id"]), datetime.datetime.utcnow())  # noqa: SLF001
+            recent_ctx = inbox_service._get_recent_context(int(row["id"]), utc_now())  # noqa: SLF001
             if _latest_assistant_query_type(recent_ctx) in {"food", "advice"}:
                 from handlers.inbox import handle_free_text_inbox
 
@@ -138,7 +137,7 @@ async def home_menu(
     uid = tg_user_id if tg_user_id is not None else message.from_user.id
     uname = tg_full_name if tg_full_name is not None else message.from_user.full_name
     user = await ensure_user(db, uid, uname)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     # гарантируем наличие базовой регулярки
     await repo.ensure_regular_tasks(db, user["id"], today)
     await message.answer(
@@ -163,10 +162,10 @@ async def diary_menu(message: types.Message, state: FSMContext, db) -> None:
 
 @router.message(lambda m: match_menu_label(m.text, {"поговорить", "поболтать"}))
 async def talk_menu(message: types.Message, state: FSMContext) -> None:
-    from handlers import talk
+    from handlers import start
 
     await state.clear()
-    await talk.talk_placeholder(message)
+    await start.talk_placeholder(message)
 
 
 @router.callback_query(lambda c: c.data and c.data == "today:menu")
@@ -208,14 +207,14 @@ async def food_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -
     elif action == "shoplist":
         await guides.shoplist(msg)
     elif action == "pantry":
-        from handlers import pantry
+        from handlers import kitchen
 
-        await pantry.pantry_command(
-            msg,
+        text, kb = await kitchen._build_fridge_payload(  # noqa: SLF001
             db,
-            tg_user_id=callback.from_user.id,
-            tg_full_name=callback.from_user.full_name,
+            callback.from_user.id,
+            callback.from_user.full_name,
         )
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     elif action == "expiring_recipes":
         await guides._suggest_from_expiring(msg, db)  # noqa: SLF001
     await callback.answer()

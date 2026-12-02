@@ -7,6 +7,11 @@ from zoneinfo import ZoneInfo
 _UTC_OFFSET_RE = re.compile(r"^UTC\s*([+-])\s*(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
 
 
+def utc_now() -> datetime.datetime:
+    """Return current naive UTC datetime cleanly."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def parse_hhmm(value: str) -> Optional[datetime.time]:
     """Parse time string HH:MM."""
     try:

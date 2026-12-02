@@ -42,12 +42,10 @@ from handlers import (
     wellness,
     sleep_mode,
     help_now,
-    zones,
     routine_items,
     routine_steps,
     inbox,
     life_vault,
-    talk,
     wardrobe,
 )
 from middlewares.db import DbSessionMiddleware
@@ -139,11 +137,9 @@ async def create_app(test_mode: bool = False) -> AppContext:
         wellness.router,
         sleep_mode.router,
         help_now.router,
-        zones.router,
         routine_items.router,
         routine_steps.router,
         natural.router,
-        talk.router,
     )
     try:
         for router in routers:

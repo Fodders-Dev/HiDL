@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import coach_knowledge, karma_service, nutrition_web
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 
 EQUIPMENT_CATALOG: Tuple[Tuple[str, str, str], ...] = (
     ("smart_scales", "⚖", "Умные весы (% жира/мышц)"),
@@ -646,7 +646,7 @@ async def get_daily_nutrition_advice(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Рассчитать текущий баланс КБЖУ на день и подсказку: что добрать, а что ограничить."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     local_date = local_date_str(now, tz)
     user_id = int(user["id"])
@@ -1658,7 +1658,7 @@ async def evaluate_meal_check(
     web_lookup_fn: Optional[nutrition_web.SearchFn] = None,
 ) -> Dict[str, Any]:
     """Примерить планируемое блюдо к остатку КБЖУ, времени до отбоя и цели/стилю коуча."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     clean_meal = str(meal_text or "").strip()
     if not clean_meal:
         return {"ok": False, "error": "empty_meal"}
@@ -2463,7 +2463,7 @@ async def generate_personal_workout(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Собрать персональную домашнюю тренировку под инвентарь, цель и недавнюю нагрузку."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     local_date = local_date_str(now, tz)
     user_id = int(user["id"])
@@ -2544,7 +2544,7 @@ async def complete_workout(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Зафиксировать выполненную тренировку, начислить карму и пересчитать недельный/КБЖУ баланс."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = str(user.get("timezone") or "UTC")
     local_date = local_date_str(now, tz)

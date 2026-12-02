@@ -16,7 +16,7 @@ from services import calendar_service, pulse_service
 from utils.menu_match import match_menu_label
 from utils.rows import rows_to_dicts
 from utils.sender import safe_edit
-from utils.time import local_date_str, parse_hhmm
+from utils.time import local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
 from utils.profile import is_student_mode
 
@@ -159,7 +159,7 @@ def _schedule_keyboard(local_date: str, connected: bool = False, user: dict | No
         cur_dt = datetime.date.today()
     prev_d = (cur_dt - datetime.timedelta(days=1)).isoformat()
     next_d = (cur_dt + datetime.timedelta(days=1)).isoformat()
-    today_d = local_date_str(datetime.datetime.utcnow(), (user or {}).get("timezone") or "UTC")
+    today_d = local_date_str(utc_now(), (user or {}).get("timezone") or "UTC")
 
     gcal_row = [InlineKeyboardButton(text="🔗 Google Calendar", callback_data="sched:gcal")]
     if connected:
@@ -379,7 +379,7 @@ async def _gcal_setup_payload(db, user: dict) -> tuple[str, InlineKeyboardMarkup
 async def schedule_today(message: types.Message, state: FSMContext, db) -> None:
     await state.clear()
     user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
     conns = await repo.list_user_calendar_connections(db, user["id"], enabled_only=True)
     text, _, _ = await _render_schedule_text(db, user, local_date)
     await message.answer(text, reply_markup=_schedule_keyboard(local_date, connected=bool(conns), user=user), parse_mode="HTML")
@@ -398,7 +398,7 @@ async def gcal_cmd(message: types.Message, state: FSMContext, db) -> None:
             return
         await repo.upsert_calendar_connection(db, user["id"], "ics", label="Google Calendar (.ics)", ics_url=url)
         sync_res = await calendar_service.sync_user_calendars(db, user)
-        local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+        local_date = local_date_str(utc_now(), user["timezone"])
         text, _, _ = await _render_schedule_text(db, user, local_date)
         await message.answer(
             f"✅ <b>Google Calendar подключён!</b> Загружено событий: {sync_res['synced_events']}.\n\n{text}",
@@ -415,7 +415,7 @@ async def schedule_callbacks(callback: types.CallbackQuery, state: FSMContext, d
     data = (callback.data or "").split(":")
     action = data[1] if len(data) > 1 else ""
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
 
     if action == "cancel":
         await state.clear()
@@ -589,7 +589,7 @@ async def cal_shift_bedtime(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Неверный формат времени", show_alert=True)
         return
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
     await repo.set_user_sleep_override(db, user["id"], local_date, target_hhmm)
 
     refreshed_row = await repo.get_user(db, user["id"])
@@ -630,7 +630,7 @@ async def schedule_add_ics(message: types.Message, state: FSMContext, db) -> Non
     await repo.upsert_calendar_connection(db, user["id"], "ics", label="Google Calendar (.ics)", ics_url=url)
     res = await calendar_service.sync_user_calendars(db, user)
     await state.clear()
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
     text, _, _ = await _render_schedule_text(db, user, local_date)
     await message.answer(
         f"✅ <b>Google Calendar (.ics) подключён!</b> Событий загружено: {res['synced_events']}.\n\n{text}",
@@ -671,7 +671,7 @@ async def schedule_add_event(message: types.Message, state: FSMContext, db) -> N
     if await _handle_cancel(message, state, user):
         return
     st_data = await state.get_data()
-    local_date = str(st_data.get("sched_event_date") or local_date_str(datetime.datetime.utcnow(), user["timezone"]))
+    local_date = str(st_data.get("sched_event_date") or local_date_str(utc_now(), user["timezone"]))
     raw = (message.text or "").strip()
     parts = [p.strip() for p in raw.split(";")]
     if len(parts) < 2:

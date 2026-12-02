@@ -15,7 +15,7 @@ from db import repositories as repo
 from db.database import independent_connection
 from keyboards.common import main_menu_keyboard
 from services import desk_service
-from utils.time import local_date_str, tzinfo_from_string
+from utils.time import local_date_str, tzinfo_from_string, utc_now
 
 router = Router()
 
@@ -123,11 +123,11 @@ async def _show_desk(message, db, telegram_id: int) -> None:
         "SELECT s.title,s.event_date,s.start_time,s.end_time,p.external_url FROM schedule_events s "
         "LEFT JOIN day_plan_items p ON p.user_id=s.user_id AND p.external_key=s.external_key "
         "WHERE s.user_id=? AND s.source='desk' AND s.event_date>=? "
-        "ORDER BY s.event_date,s.start_time LIMIT 5", (uid, local_date_str(dt.datetime.utcnow(), user["timezone"]))
+        "ORDER BY s.event_date,s.start_time LIMIT 5", (uid, local_date_str(utc_now(), user["timezone"]))
     )
     lessons = await cur.fetchall()
     tz = tzinfo_from_string(user["timezone"])
-    local_now = dt.datetime.utcnow().replace(tzinfo=dt.timezone.utc).astimezone(tz)
+    local_now = utc_now().replace(tzinfo=dt.timezone.utc).astimezone(tz)
     today = local_now.date().isoformat()
     lessons = [
         row for row in lessons

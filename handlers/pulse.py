@@ -19,7 +19,7 @@ from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
 from utils.sender import safe_delete_or_clear_markup, safe_edit
-from utils.time import local_date_str, parse_hhmm
+from utils.time import local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -176,7 +176,7 @@ async def _build_hub_payload(
     db, tg_user_id: int, tg_full_name: str
 ) -> Tuple[str, InlineKeyboardMarkup]:
     user = await ensure_user(db, tg_user_id, tg_full_name)
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     state = await repo.get_or_create_karma_state(db, int(user["id"]))
@@ -230,7 +230,7 @@ def _build_sick_prompt(
 ) -> Tuple[str, InlineKeyboardMarkup]:
     back_cb = "more:menu" if origin == "more" else "pulse:hub"
     confirm_cb = f"pulse:sick:confirm:{origin}" if origin == "more" else "pulse:sick:confirm"
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     if karma_service.is_sick_freeze_active(user, now):
         text = (
             "🤒 <b>Заморозка «Болею / форс-мажор» уже активна.</b>\n"
@@ -336,7 +336,7 @@ async def cb_pulse_done(callback: types.CallbackQuery, db) -> None:
     if slot_key in {"breakfast", "lunch", "dinner"} and not is_student_mode(user):
         local_d = str(
             (res.get("checkin") or {}).get("local_date")
-            or local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+            or local_date_str(utc_now(), user.get("timezone") or "UTC")
         )
         logs = rows_to_dicts(await repo.list_meal_logs(db, int(user["id"]), local_d))
         already_logged = any(str(lg.get("meal_slot") or "") == slot_key for lg in logs)
@@ -392,12 +392,12 @@ async def cb_pulse_log_plan(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Слот меню не найден.", show_alert=True)
         return
 
-    plan_date = str(plan.get("plan_date") or local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC"))
+    plan_date = str(plan.get("plan_date") or local_date_str(utc_now(), user.get("timezone") or "UTC"))
     slot_key = str(plan.get("meal_slot") or "lunch")
     plan_title = str(plan.get("title") or "Блюдо по плану").strip()
     recipe_id = str(plan.get("recipe_id") or "").strip()
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     recent_logs = rows_to_dicts(await repo.list_meal_logs(db, int(user["id"]), plan_date))
     for prev in recent_logs:
         if str(prev.get("meal_slot") or "") == slot_key and (
@@ -512,7 +512,7 @@ async def cb_pulse_bedtime(callback: types.CallbackQuery, db) -> None:
 @router.callback_query(lambda c: c.data == "pulse:manual_wake")
 async def cb_pulse_manual_wake(callback: types.CallbackQuery, db) -> None:
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     checkin = await repo.get_pulse_checkin(db, int(user["id"]), local_date, "wake")
@@ -645,7 +645,7 @@ async def cb_pulse_hygiene(callback: types.CallbackQuery, db) -> None:
 async def cb_pulse_rollover(callback: types.CallbackQuery, db) -> None:
     cid = int(callback.data.split(":")[2])
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     tz = user.get("timezone") or "UTC"
     checkin = await repo.get_pulse_checkin_by_id(db, cid)
     from_date = str((checkin or {}).get("local_date") or local_date_str(now, tz))
@@ -762,7 +762,7 @@ def _schedule_menu_payload(user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMar
 async def cb_pulse_dayoff(callback: types.CallbackQuery, db) -> None:
     mode = callback.data.split(":", 2)[2]
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     tz = user.get("timezone") or "UTC"
     today_d = local_date_str(now, tz)
     if mode == "clear":

@@ -11,7 +11,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 from utils import texts
 from utils.gender import button_label
@@ -419,7 +419,7 @@ async def med_retime_finish(message: types.Message, state: FSMContext, db) -> No
 async def meds_today(callback: types.CallbackQuery, db) -> None:
     """Показать все напоминания по таблеткам на сегодня."""
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     logs = await repo.list_med_logs_for_date(db, user["id"], today)
     if not logs:
         await callback.message.answer(

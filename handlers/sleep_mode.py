@@ -11,7 +11,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import karma_service, pulse_service
-from utils.time import parse_hhmm, local_date_str
+from utils.time import parse_hhmm, local_date_str, utc_now
 from utils.texts import error
 from utils.user import ensure_user
 from utils.sender import safe_edit
@@ -144,7 +144,7 @@ async def sleep_toggle_callback(callback: types.CallbackQuery, state: FSMContext
             await callback.answer()
             return
         await repo.update_sleep_mode(db, user["id"], True)
-        local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone", "UTC"))
+        local_date = local_date_str(utc_now(), user.get("timezone", "UTC"))
         shift_step = int(user.get("sleep_shift_step") or 30)
         shift_every = int(user.get("sleep_shift_every") or 2)
         await repo.update_sleep_shift_settings(db, user["id"], shift_step, shift_every, local_date)
@@ -202,7 +202,7 @@ async def sleep_set_target_wake(message: types.Message, state: FSMContext, db, u
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
     await repo.update_sleep_targets(db, user["id"], target_sleep, target_wake)
     await repo.update_sleep_mode(db, user["id"], True)
-    local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone", "UTC"))
+    local_date = local_date_str(utc_now(), user.get("timezone", "UTC"))
     shift_step = int(user.get("sleep_shift_step") or 30)
     shift_every = int(user.get("sleep_shift_every") or 2)
     await repo.update_sleep_shift_settings(db, user["id"], shift_step, shift_every, local_date)

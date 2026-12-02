@@ -16,7 +16,7 @@ from keyboards.common import home_menu_keyboard, main_menu_keyboard
 from services import household_service
 from utils.sender import safe_edit, safe_edit_markup
 from utils.rows import row_to_dict, rows_to_dicts
-from utils.time import format_date_display, local_date_str
+from utils.time import format_date_display, local_date_str, utc_now
 from utils.user import ensure_user
 from utils.texts import register_text
 
@@ -190,7 +190,7 @@ async def show_week_plan(
     uid = tg_user_id if tg_user_id is not None else message.from_user.id
     uname = tg_full_name if tg_full_name is not None else message.from_user.full_name
     user = await ensure_user(db, uid, uname)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     await repo.ensure_regular_tasks(db, user["id"], today)
     tasks = await repo.list_regular_tasks(
         db, user["id"], local_date=today, due_in_days=7, include_inactive=False
@@ -217,7 +217,7 @@ async def show_all_tasks(
     uid = tg_user_id if tg_user_id is not None else message.from_user.id
     uname = tg_full_name if tg_full_name is not None else message.from_user.full_name
     user = await ensure_user(db, uid, uname)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     await repo.ensure_regular_tasks(db, user["id"], today)
     tasks = rows_to_dicts(
         await repo.list_regular_tasks(db, user["id"], due_only=False, include_inactive=False)
@@ -237,7 +237,7 @@ async def show_all_tasks(
 async def plan_mark_done(callback: types.CallbackQuery, db) -> None:
     task_id = int(callback.data.split(":")[2])
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     await _complete_regular_task_and_notify(db, user, callback, task_id, today)
     await callback.answer("Готово")
     await _refresh_plan(callback, db)
@@ -245,7 +245,7 @@ async def plan_mark_done(callback: types.CallbackQuery, db) -> None:
 
 async def _refresh_plan(callback: types.CallbackQuery, db) -> None:
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     tasks = rows_to_dicts(
         await repo.list_regular_tasks(db, user["id"], local_date=today, due_in_days=7, include_inactive=False)
     )
@@ -277,7 +277,7 @@ async def plan_postpone(callback: types.CallbackQuery, db) -> None:
 async def all_done(callback: types.CallbackQuery, db) -> None:
     task_id = int(callback.data.split(":")[2])
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     await _complete_regular_task_and_notify(db, user, callback, task_id, today)
     await callback.answer("Отметила")
     await _refresh_all(callback, db)
@@ -629,7 +629,7 @@ async def cl2_step_action(callback: types.CallbackQuery, db) -> None:
         # But user wants "steps_json" in DB to be updated? 
         # Plan said: "steps_json" stores status.
         steps[idx]["status"] = "done"
-        await repo.add_points(db, user["id"], pts, local_date=local_date_str(datetime.datetime.utcnow(), user["timezone"]))
+        await repo.add_points(db, user["id"], pts, local_date=local_date_str(utc_now(), user["timezone"]))
     elif action == "skip":
         steps[idx]["status"] = "skipped"
         
@@ -804,7 +804,7 @@ async def quick_mark(callback: types.CallbackQuery, db, state: FSMContext) -> No
     done_points = sum(s.get("points", 0) for s in steps if s.get("status") == "done")
     pending = [s for s in steps if s.get("status") == "pending"]
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if action == "done":
         await repo.add_points(db, user["id"], step.get("points", 2), local_date=today)
     if not pending:
@@ -950,7 +950,7 @@ async def legacy_reg(callback: types.CallbackQuery, db) -> None:
     action = parts[1]
     task_id = int(parts[2])
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if action == "done":
         await _complete_regular_task_and_notify(db, user, callback, task_id, today)
         await callback.answer("Готово")
@@ -963,3 +963,24 @@ async def legacy_reg(callback: types.CallbackQuery, db) -> None:
         await repo.postpone_regular_task(db, user["id"], task_id, days)
         await callback.answer(f"Отложила на +{days} д.")
     await _refresh_plan(callback, db)
+
+
+ZONES = [
+    ("Кухня", ["Плита/рабочая поверхность", "Раковина и стол", "Холодильник — быстрая проверка"]),
+    ("Ванная/санузел", ["Раковина/зеркало", "Унитаз/сиденье", "Пол/коврик"]),
+    ("Спальня/кровать", ["Постель/проветривание", "Поверхности от пыли", "Быстрый пол"]),
+    ("Вход/прихожая", ["Мусор/пакеты", "Обувь/коврик", "Пыль/пол"]),
+    ("Хаос-угол", ["Собрать мусор", "Разобрать одну стопку вещей", "Протереть поверхность"]),
+]
+
+
+@router.message(Command("zones"))
+async def zones(message: types.Message) -> None:
+    week_num = datetime.date.today().isocalendar()[1]
+    idx = (week_num - 1) % len(ZONES)
+    zone_name, tasks = ZONES[idx]
+    tasks_text = "\n".join(f"• {t}" for t in tasks)
+    await message.answer(
+        f"Зона недели: {zone_name}\nСделай хотя бы 1–2 пункта:\n{tasks_text}",
+        reply_markup=main_menu_keyboard(),
+    )

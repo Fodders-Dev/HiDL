@@ -137,19 +137,6 @@ def movement_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def settings_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Щадящий режим", callback_data="set:gentle")],
-            [InlineKeyboardButton(text="Тон общения", callback_data="set:tone")],
-            [InlineKeyboardButton(text="Вода/Еда/Фокус", callback_data="set:wellness")],
-            [InlineKeyboardButton(text="Профиль питания", callback_data="set:profile")],
-            [InlineKeyboardButton(text="Часовой пояс/подъём/отбой", callback_data="set:settings")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu")],
-        ]
-    )
-
-
 def knowledge_keyboard(category: str, items: list) -> InlineKeyboardMarkup:
     rows = [
         [

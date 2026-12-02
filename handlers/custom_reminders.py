@@ -14,7 +14,7 @@ from keyboards.common import main_menu_keyboard
 from services.inbox_parser import compute_one_time_last_sent, resolve_temporal_expression
 from utils.menu_match import is_single_clause_reminder
 from utils.rows import row_to_dict
-from utils.time import parse_hhmm, local_date_str, format_time_local
+from utils.time import parse_hhmm, local_date_str, format_time_local, utc_now
 from utils.tone import tone_short_ack
 from utils.nlp import match_simple_intent, parse_when
 from utils.nl_parser import parse_command
@@ -123,7 +123,7 @@ def _compute_last_sent(freq: int, day_offset: int, tz: str) -> str | None:
     if not day_offset or not freq:
         return None
     try:
-        today = datetime.date.fromisoformat(local_date_str(datetime.datetime.utcnow(), tz))
+        today = datetime.date.fromisoformat(local_date_str(utc_now(), tz))
     except Exception:
         return None
     back_days = max(freq - day_offset, 0)
@@ -137,7 +137,7 @@ def _render_pending_summary(pending: dict, tz: str) -> str:
     lines.append(f"• Время: {rt if rt else 'не указано'}")
     if pending.get("day_offset"):
         try:
-            base = datetime.date.fromisoformat(local_date_str(datetime.datetime.utcnow(), tz))
+            base = datetime.date.fromisoformat(local_date_str(utc_now(), tz))
             target_date = base + datetime.timedelta(days=int(pending["day_offset"]))
             lines.append(f"• День: через {pending['day_offset']} д. ({target_date.isoformat()})")
         except Exception:
@@ -238,7 +238,7 @@ def _build_pending_from_payload(payload: dict, user: dict, base: dict | None = N
             minutes=rel_minutes or 0,
             days=day_offset if day_offset and not payload.get("time") else 0,
         )
-        hhmm = format_time_local(datetime.datetime.utcnow() + delta, tz)
+        hhmm = format_time_local(utc_now() + delta, tz)
         if payload.get("time") is None and day_offset:
             day_offset = 0
     if hhmm and parse_hhmm(hhmm):
@@ -329,7 +329,7 @@ async def _start_add_reminder(
     await state.update_data(user_id=user["id"], user_tz=user["timezone"])
     await state.set_state(CustomReminderState.title)
     pause_note = ""
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if user["pause_until"] and user["pause_until"] >= today:
         pause_note = (
             "\n\n⚠️ Сейчас включён щадящий режим/пауза, напоминания не придут. "
@@ -404,7 +404,7 @@ async def reminder_when(callback: types.CallbackQuery, state: FSMContext, db) ->
     if choice == "plus1":
         # set time to current +1h local
         from utils.time import format_time_local
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         hhmm = format_time_local(now_utc + datetime.timedelta(hours=1), user["timezone"])
         data = await state.get_data()
         target_date = local_date_str(now_utc + datetime.timedelta(hours=1), user["timezone"])
@@ -453,7 +453,7 @@ async def add_reminder_time(message: types.Message, state: FSMContext, db) -> No
         hhmm_norm = abs_time
     elif plus_hours is not None:
         from utils.time import format_time_local
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         hhmm_norm = format_time_local(now_utc + datetime.timedelta(hours=plus_hours), (await state.get_data()).get("user_tz","UTC"))
     else:
         hhmm_norm = text
@@ -474,7 +474,7 @@ async def add_reminder_time(message: types.Message, state: FSMContext, db) -> No
     reminder_time = hhmm_norm
     # Смещение старта для завтра: пометим последнюю отправку как сегодня, чтобы первый раз пришло завтра.
     last_sent = None
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
     target_date = local_date
     if when_choice == "tomorrow":
         target_date = (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
@@ -653,7 +653,7 @@ async def _save_reminder_with_frequency(
     effective_last_sent = last_sent
     if freq == 9999:
         tz = user_dict.get("timezone", "UTC")
-        tdate = data.get("target_date") or local_date_str(datetime.datetime.utcnow(), tz)
+        tdate = data.get("target_date") or local_date_str(utc_now(), tz)
         try:
             due = datetime.date.fromisoformat(tdate)
             effective_last_sent = (due - datetime.timedelta(days=9999)).isoformat()
@@ -676,7 +676,7 @@ async def _save_reminder_with_frequency(
         await repo.set_custom_reminder_sent(db, reminder_id, effective_last_sent)
     await state.clear()
     note = ""
-    today = local_date_str(datetime.datetime.utcnow(), user_dict.get("timezone", "UTC"))
+    today = local_date_str(utc_now(), user_dict.get("timezone", "UTC"))
     if user_dict.get("pause_until") and user_dict["pause_until"] >= today:
         note = "\n⚠️ У тебя включён щадящий режим/пауза, поэтому уведомление придёт только после /resume или завтра."
     desc = f"{title} в {reminder_time}"
@@ -703,7 +703,7 @@ async def list_reminders(message: types.Message, state: FSMContext, db) -> None:
     reminders = await repo.list_custom_reminders(db, user["id"])
     kb = list_keyboard(reminders, with_add=True)
     text = "Твои напоминания (✏️ изменить, 🗑 удалить):"
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if user["pause_until"] and user["pause_until"] >= today:
         text = "⚠️ Внимание: включён щадящий режим/пауза, напоминания не придут до выхода из паузы.\n\n" + text
     if not reminders:
@@ -727,7 +727,7 @@ async def list_reminders_button(message: types.Message, state: FSMContext, db) -
     text = "Твои напоминания (✏️ изменить, 🗑 удалить):"
     if not reminders:
         text = "Пока нет своих напоминаний. Нажми «Добавить», чтобы создать первое."
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if user["pause_until"] and user["pause_until"] >= today:
         text = "⚠️ Включён щадящий режим/пауза, напоминания не придут до выхода из паузы.\n\n" + text
     await message.answer(text, reply_markup=kb)
@@ -745,7 +745,7 @@ async def reminders_from_today(callback: types.CallbackQuery, state: FSMContext,
     reminders = await repo.list_custom_reminders(db, user["id"])
     kb = list_keyboard(reminders, with_add=True)
     text = "Твои напоминания (✏️ изменить, 🗑 удалить):"
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     if user["pause_until"] and user["pause_until"] >= today:
         text = "⚠️ Включён щадящий режим/пауза, напоминания не придут до выхода из паузы.\n\n" + text
     if not reminders:
@@ -886,7 +886,7 @@ async def reminder_edit_time(message: types.Message, state: FSMContext, db) -> N
     elif plus_hours is not None:
         from utils.time import format_time_local
         tz = user["timezone"] if user else "UTC"
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         hhmm = format_time_local(now_utc + datetime.timedelta(hours=plus_hours), tz)
     else:
         hhmm = raw
@@ -979,7 +979,7 @@ async def reminder_free_parse(message: types.Message, db, state: FSMContext) -> 
 def _try_resolve_missing_time(raw: str, user: dict, pending: dict) -> dict | None:
     """Попробовать извлечь дату/время из ответа пользователя в parsed_confirm."""
     tz = user.get("timezone", "UTC")
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     sched = resolve_temporal_expression(
         date_hint="",
         time_hint="",

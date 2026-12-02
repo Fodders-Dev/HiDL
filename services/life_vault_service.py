@@ -12,7 +12,7 @@ from llm_client import LLMClient, client as default_llm_client
 from services import calendar_service
 from services.inbox_parser import resolve_temporal_expression
 from utils.rows import rows_to_dicts
-from utils.time import format_date_display, local_date_str
+from utils.time import format_date_display, local_date_str, utc_now
 
 VAULT_KIND_META: Dict[str, tuple[str, str, str]] = {
     "place": ("🏠", "Где лежит", "household"),
@@ -64,7 +64,7 @@ def _extract_event_date(raw_text: str, now_utc: Optional[datetime.datetime] = No
             return datetime.date(y, mo, d).isoformat()
         except ValueError:
             pass
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     resolved = resolve_temporal_expression(txt, now, "UTC")
     if resolved and resolved.get("due_date"):
         return str(resolved["due_date"])
@@ -235,7 +235,7 @@ async def build_couple_weekend_ideas(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Сверить календари пары и полку досуга, чтобы найти общие свободные окна."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     uid = int(user["id"])
     hid = await repo.get_or_create_household(db, uid)

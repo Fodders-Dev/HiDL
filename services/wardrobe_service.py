@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import calendar_service
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 
 WARDROBE_CAT_LABELS: Dict[str, str] = {
     "top": "👕 Верх",
@@ -85,7 +85,7 @@ def get_seasonal_weather_context(
     temp_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Определить сезонный температурный контекст без блокирующих внешних запросов."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     d_str = local_date_str(now, tz)
     month = int(d_str.split("-")[1])
@@ -276,7 +276,7 @@ async def suggest_daily_outfit(
             "items": [],
         }
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     d_today = local_date_str(now, tz)
     events = await calendar_service.get_unified_events_range(db, uid, d_today, d_today)

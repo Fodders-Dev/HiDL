@@ -11,7 +11,7 @@ from db import repositories as repo
 from services import calendar_service, fitness_nutrition, karma_service, pulse_service
 from utils.rows import rows_to_dicts
 from utils.profile import is_student_mode
-from utils.time import format_time_local, local_date_str, parse_hhmm
+from utils.time import format_time_local, local_date_str, parse_hhmm, utc_now
 
 DIET_LABELS = {
     "vegan": "веган",
@@ -22,7 +22,7 @@ DIET_LABELS = {
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
     if dt is None:
-        return datetime.datetime.utcnow()
+        return utc_now()
     if dt.tzinfo is not None:
         return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return dt

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+from utils.time import utc_now
 import re
 from typing import Any, Dict, List, Optional
 
@@ -143,7 +144,7 @@ async def find_stale_tasks(
     now_utc: Optional[datetime.datetime] = None,
 ) -> List[Dict[str, Any]]:
     """Найти открытые задачи в day_plan_items, которые висят >= min_age_days дней."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     cur = await db.execute(
         """
         SELECT id, title, created_at

@@ -10,7 +10,7 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import desk_service, household_service
 from utils import texts
-from utils.time import is_valid_timezone, parse_hhmm, tzinfo_from_string
+from utils.time import is_valid_timezone, parse_hhmm, tzinfo_from_string, utc_now
 from utils.profile import is_student_mode
 
 router = Router()
@@ -271,7 +271,7 @@ async def reg_timezone(message: types.Message, state: FSMContext) -> None:
     tz_raw = message.text.strip()
     local_t = parse_hhmm(tz_raw)
     if local_t is not None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         utc_min = now_utc.hour * 60 + now_utc.minute
         loc_min = local_t.hour * 60 + local_t.minute
         diff_min = loc_min - utc_min
@@ -481,4 +481,14 @@ async def cmd_help(message: types.Message, db) -> None:
         "/help_now — срочная поддержка, когда мало сил",
         reply_markup=main_menu_keyboard(user),
         parse_mode="HTML",
+    )
+
+
+@router.message(Command("talk"))
+async def talk_placeholder(message: types.Message) -> None:
+    await message.answer(
+        "Просто напиши или надиктуй голосовое обычными словами.\n"
+        "Я сохраню текст, разложу дела, покупки, напоминания, мысли и идеи — и дам кнопки, чтобы поправить или отменить.\n"
+        "Записи дневника и экспорт: /diary.",
+        reply_markup=main_menu_keyboard(),
     )

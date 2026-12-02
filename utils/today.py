@@ -7,7 +7,7 @@ from aiogram import types
 from db import repositories as repo
 from services import antiparalysis_service, calendar_service, fitness_nutrition, karma_service
 from utils.finance import payday_summary
-from utils.time import local_date_str, format_date_display, format_time_local
+from utils.time import local_date_str, format_date_display, format_time_local, utc_now
 from utils.formatting import format_money
 from utils.rows import row_to_dict
 from utils.texts import gentle_streak
@@ -29,7 +29,7 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
     """Build /today text and inline keyboard as dashboard."""
     user = dict(user)
     student = is_student_mode(user)
-    now_utc = now_utc or datetime.datetime.utcnow()
+    now_utc = now_utc or utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     adhd = user.get("adhd_mode") == 1
 

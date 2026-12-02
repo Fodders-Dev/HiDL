@@ -13,7 +13,7 @@ from keyboards.common import main_menu_keyboard
 from services import household_service, inbox_service
 from utils import texts
 from utils.sender import safe_edit
-from utils.time import format_date_display, is_valid_timezone, local_date_str, parse_hhmm
+from utils.time import format_date_display, is_valid_timezone, local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -168,7 +168,7 @@ async def _render_notifications_menu(callback: types.CallbackQuery, db) -> None:
     affirm_enabled = w.get("affirm_enabled", 0)
     quiet_enabled = user.get("quiet_mode", 0)
     pulse_enabled = user.get("pulse_enabled", 1)
-    today_local = local_date_str(datetime.datetime.utcnow(), str(user.get("timezone") or "UTC"))
+    today_local = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
     pause_until = str(user.get("pause_until") or "").strip()
     is_paused = bool(pause_until and today_local <= pause_until)
 
@@ -648,7 +648,7 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             await repo.update_user_pulse_flags(db, int(user["id"]), pulse_enabled=new_val)
             await callback.answer("Пульс и чек-ины: " + ("вкл" if new_val else "выкл"))
         elif notify_type == "pause_toggle":
-            today_local = local_date_str(datetime.datetime.utcnow(), str(user.get("timezone") or "UTC"))
+            today_local = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
             pause_until = str(user.get("pause_until") or "").strip()
             if pause_until and today_local <= pause_until:
                 await repo.clear_user_pause(db, user["id"])
@@ -977,7 +977,7 @@ async def settings_timezone(message: types.Message, state: FSMContext, db) -> No
         hhmm = parse_hhmm(tz)
         if hhmm:
             try:
-                now_utc = datetime.datetime.utcnow()
+                now_utc = utc_now()
                 hh, mm = hhmm.hour, hhmm.minute
                 today = now_utc.date()
                 local_dt = datetime.datetime.combine(today, datetime.time(hour=hh, minute=mm))

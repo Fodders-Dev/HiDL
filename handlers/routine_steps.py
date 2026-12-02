@@ -8,7 +8,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 from utils.rows import row_to_dict
 
@@ -90,7 +90,7 @@ async def _render_steps(message: types.Message, db, user_id: int, routine_type: 
 async def routine_steps_entry(message: types.Message, db) -> None:
     """Редактирование шагов утренней/дневной/вечерней рутины."""
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     text = (
         "Настройка рутин.\n"
         "Выбери, какую рутину хочешь подправить:"

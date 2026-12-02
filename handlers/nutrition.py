@@ -24,7 +24,7 @@ from utils.pantry import format_quantity
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
 from utils.sender import safe_edit
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -121,7 +121,7 @@ async def render_kbju_card(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Сформировать карточку личного КБЖУ на сегодня (текст + клавиатура)."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     advice = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
     targets = advice["targets"]
     eaten = advice["eaten"]
@@ -415,7 +415,7 @@ async def kbju_confirm_cb(callback: types.CallbackQuery, state: FSMContext, db) 
         return
 
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
     await repo.add_meal_log(
         db,
@@ -473,7 +473,7 @@ async def kbju_confirm_text(message: types.Message, state: FSMContext, db) -> No
             await message.answer("Запись устарела, введи заново.")
             return
         user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
         await repo.add_meal_log(
             db,
@@ -536,7 +536,7 @@ async def kbju_log_recipe_cb(callback: types.CallbackQuery, db) -> None:
         return
 
     per_serving = fitness_nutrition.estimate_recipe_nutrition(recipe)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
     kcal = round(float(per_serving["kcal"]) * servings)
     protein_g = round(float(per_serving["protein_g"]) * servings, 1)
@@ -1007,7 +1007,7 @@ async def kbju_label_log_cb(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Этикетка не найдена.", show_alert=True)
         return
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
     p100 = product.get("per_100g") or {}
     serv_g = float(product.get("default_serving_g") or 100.0)

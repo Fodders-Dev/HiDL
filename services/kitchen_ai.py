@@ -24,7 +24,7 @@ from services import fitness_nutrition, karma_service, pulse_service
 from utils.pantry import format_quantity
 from utils.profile import is_student_mode
 from utils.rows import row_to_dict, rows_to_dicts
-from utils.time import format_time_local, local_date_str
+from utils.time import format_time_local, local_date_str, utc_now
 
 RECIPES_FILE = Path(__file__).resolve().parents[1] / "data" / "knowledge" / "recipes_core.json"
 
@@ -710,7 +710,7 @@ async def suggest_meals_now(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Подобрать лучшие блюда прямо сейчас с учётом холодильника, времени, энергии и диеты."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     local_hhmm = format_time_local(now, tz)
@@ -823,7 +823,7 @@ async def suggest_almost_ready_recipes(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Подобрать рецепты, к которым не хватает строго от 1 до `max_missing` продуктов."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     local_hhmm = format_time_local(now, tz)
@@ -1023,7 +1023,7 @@ async def commit_cooked_recipe(
     if not recipe:
         return {"ok": False, "error": "Рецепт не найден."}
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = user.get("timezone") or "UTC"
     local_date = local_date_str(now, tz)
     local_hhmm = format_time_local(now, tz)
@@ -1979,7 +1979,7 @@ async def generate_meal_plan(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Сгенерировать и сохранить не повторяющееся меню на 3-4 дня с учётом диеты, холодильника и КБЖУ."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     eff_days = max(1, min(7, int(days or 3)))
@@ -2265,7 +2265,7 @@ async def get_meal_plan_view(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Получить текущее меню на 3-4 дня (при пустоте — сгенерировать автоматически)."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     eff_days = max(1, min(7, int(days or 3)))
@@ -2511,7 +2511,7 @@ async def adapt_recipe_to_pantry(
     if not recipe:
         return {"ok": False, "error": "not_found", "message": "Рецепт не найден."}
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     base_date = datetime.date.fromisoformat(local_date_str(now, tz))
     pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
@@ -3249,7 +3249,7 @@ async def generate_ai_recipes_from_pantry(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Сгенерировать 2–3 новых рецепта через LLM по реальным остаткам холодильника и КБЖУ."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     local_hhmm = format_time_local(now, tz)

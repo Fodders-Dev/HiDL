@@ -19,7 +19,7 @@ from services import coach_knowledge, fitness_nutrition, karma_service
 from utils import texts
 from utils.profile import is_student_mode
 from utils.sender import safe_edit
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -95,7 +95,7 @@ async def _render_body_card(db, user: Dict[str, Any]) -> tuple[str, InlineKeyboa
     goal = str(user.get("weight_goal") or "loss")
     target = float(user.get("weight_target") or 0)
 
-    local_dt = datetime.datetime.utcnow()
+    local_dt = utc_now()
     local_date = local_date_str(local_dt, user.get("timezone") or "UTC")
     week_stats = await repo.workout_stats_week(db, user_id, local_date)
     daily_targets = fitness_nutrition.calculate_daily_targets(
@@ -534,7 +534,7 @@ async def fit_weigh_skip_cb(callback: types.CallbackQuery, db) -> None:
     from utils.time import local_date_plus_days
 
     until_date = local_date_plus_days(
-        datetime.datetime.utcnow(), str(user.get("timezone") or "UTC"), 3
+        utc_now(), str(user.get("timezone") or "UTC"), 3
     )
     await repo.set_user_weight_skip_until(db, int(user["id"]), until_date)
     await safe_edit(
@@ -597,7 +597,7 @@ async def _commit_scale_parsed(message: types.Message, state: FSMContext, db, pa
 
     user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
     user_id = int(user["id"])
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
     is_partial = bool(parsed.get("partial") or parsed.get("weight") is None)
     merged = False
@@ -756,7 +756,7 @@ async def fit_scale_document(message: types.Message, state: FSMContext, db) -> N
 async def fit_playbook_home(callback: types.CallbackQuery, db) -> None:
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     user_id = int(user["id"])
-    local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+    local_date = local_date_str(utc_now(), user.get("timezone") or "UTC")
     trend = await repo.body_metrics_trend(db, user_id, days=30)
     week_stats = await repo.workout_stats_week(db, user_id, local_date)
     wellness_row = await repo.get_wellness(db, user_id)
@@ -1140,7 +1140,7 @@ async def fit_lazy_cb(callback: types.CallbackQuery, state: FSMContext, db) -> N
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     user_id = int(user["id"])
     eq = repo.get_user_equipment(user)
-    local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+    local_date = local_date_str(utc_now(), user.get("timezone") or "UTC")
     week_stats = await repo.workout_stats_week(db, user_id, local_date)
     workout = fitness_nutrition.build_lazy_start_workout(
         eq, recent_focus_areas=week_stats.get("recent_focus_areas"), variation=var
@@ -1297,7 +1297,7 @@ async def fit_workout_done_cb(callback: types.CallbackQuery, state: FSMContext, 
 async def fit_stats_cb(callback: types.CallbackQuery, db) -> None:
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     user_id = int(user["id"])
-    local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+    local_date = local_date_str(utc_now(), user.get("timezone") or "UTC")
     week = await repo.workout_stats_week(db, user_id, local_date)
     trend = await repo.body_metrics_trend(db, user_id, days=30)
     advice = await fitness_nutrition.get_daily_nutrition_advice(db, user)
@@ -1370,7 +1370,7 @@ async def focus_run(callback: types.CallbackQuery, db) -> None:
     work = int(parts[2])
     rest = int(parts[3])
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    local_date = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    local_date = local_date_str(utc_now(), user["timezone"])
     prev = _focus_tasks.pop(callback.message.chat.id, None)
     if prev:
         prev.cancel()

@@ -171,11 +171,11 @@ flowchart LR
 
 ## 4. Delete-First реестр (что унифицировать и удалить при следующих релизах)
 
-1. **`handlers/guides.py` + `handlers/menu.py` (`food:*`) + `handlers/pantry.py`:** старые статичные меню (`/meal_plan`, `/recipes_fast`, `/shoplist`, `/plate`, `/cook_from_expiring`) и обёртка `food:pantry` дублируют живую `handlers/kitchen.py`. При касании раздела — вырезать статичные дубли и свести команды к `kitchen.py`.
-2. **`keyboards/common.py:settings_menu_keyboard()` + `handlers/menu.py` (`set:*`):** дубликат `handlers/settings.py` (`settings:*`). Оставить единый экран `settings.py`.
+1. **`handlers/guides.py` + `handlers/menu.py` (`food:*`):** ~~`handlers/pantry.py`~~ снесён в Спринте 16 (`food:pantry` делегирован в `handlers/kitchen.py`). Старые статичные меню `/meal_plan`, `/recipes_fast`, `/shoplist`, `/plate`, `/cook_from_expiring` в `guides.py` остаются к последующему сносу.
+2. ~~**`keyboards/common.py:settings_menu_keyboard()`**~~: удалена в Спринте 16; в `handlers/menu.py` `set:*` сохранён как прокси в `settings.py` / `wellness.py`.
 3. **Фокус-таймер в 3 местах:** `handlers/focus_cafe.py`, `handlers/movement.py` (`move:focus`), `handlers/wellness.py` (`/focus`). Оставить один вход (`focus_cafe.py`) и проксировать из кнопок туда.
 4. **Пауза и щадящий режим в 3 местах:** `handlers/pause.py`, `handlers/wellness.py` (`/gentle`, `/resume`), `handlers/settings.py`. Свести в единый модуль.
-5. **Оторванные / заглушечные модули:** `handlers/talk.py` (16 строк, заглушка — поглотить через `/help` и `inbox`), `handlers/zones.py` (28 строк — перенести внутрь `home_tasks.py`), `handlers/meds.py` (нет кнопки ни в `more_menu_keyboard`, ни в `settings` — либо привязать в меню, либо убрать из видимых команд), `handlers/stats.py` (`points_log` — наследие до Кармы).
+5. **Оторванные / заглушечные модули:** ~~`handlers/talk.py`~~ (перенесён в `handlers/start.py`) и ~~`handlers/zones.py`~~ (перенесён в `handlers/home_tasks.py`) снесены в Спринте 16; остаются `handlers/meds.py` и `handlers/stats.py`.
 6. **Дубли действий на карточке рецепта (`handlers/kitchen.py`):** убрать с карточки `🔥 Приготовил (+3 кармы)` (`kitchen:cook_fast` / `kitchen:cook_fast_ad`), нижний ряд голых `🍽 ½ / 1 / 2 порц.` (`kbju:log_recipe`) и legacy `✅ Проверить продукты` (`kitchen:cook_check` / `kitchen:cook_done`). Оставить 1 главный путь (`🍳 Приготовил (N порц.) + мне 1 порц. в КБЖУ`) и 1 явную альтернативу (`❄️ Только списать N порц.`), а правку своей съеденной порции перенести на экран после готовки через обновление `meal_logs` без дублей.
 
 ---

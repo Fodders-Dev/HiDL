@@ -14,7 +14,7 @@ from services import household_service
 from utils.menu_match import match_menu_label
 from utils.rows import row_to_dict
 from utils.sender import safe_edit
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.tone import tone_message
 from utils.finance import payday_summary
 from utils.texts import register_text
@@ -340,7 +340,7 @@ async def money_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
     elif action == "report":
         user = await _ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         text = await _compose_spent_week(db, user)
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         local_today = local_date_str(now_utc, user["timezone"])
         payday_line = await payday_summary(db, user, local_today)
         if payday_line:
@@ -438,7 +438,7 @@ async def money_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
         )
     elif action == "payday":
         user = await _ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+        today = local_date_str(utc_now(), user["timezone"])
         summary = await payday_summary(db, dict(user), today)
         if summary:
             await callback.message.answer(summary, reply_markup=main_menu_keyboard())

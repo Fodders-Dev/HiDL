@@ -1,15 +1,15 @@
 # HIDL_bot — Статус
 
-- **Ветка:** `main` (после `052931e`)
-- **Спринт:** 15 (`sprints/sprint15_life_os.md`) — HiDL v2 Life OS
-- **Сделано (Волны 0–4):**
-  - **OOUX + Delete-first (`docs/hidl-object-map.md`, `docs/architecture.md`):** добавлены сущности `#16 wardrobe_items` и `#17 life_vault_items`, снесён legacy-парсер трат `money_free_parse` (`handlers/finance.py`), весь свободный ввод финансов идёт через `inbox_service` с кнопками `✏️ Исправить` / `↩️ Отменить всё`.
-  - **Wave 1 (QA-фиксы и брифы):** алиас `лук`/`луковица` и анти-ложное совпадение полуфабрикатов (`kitchen_ai.py`), сигналы мигрени/усталости/выгорания (`inbox_parser.py`), запрет сладкий чай + тофу в `evaluate_meal_check`, амнистия кармы «с чистого листа» (`karma_service.reset_karma_fresh_start`, `pulse:fresh_start`), переименование `🏠 Наш дом (пара)` / `🧹 Уборка и быт`, утренний комбо-бриф, пробелы в магазине на 2 дня и вечерние 3 приоритета на завтра (`inbox_service.py`).
-  - **Wave 2 (`wardrobe_items`, `/wardrobe`, `handlers/wardrobe.py`, `services/wardrobe_service.py`):** Vision-распознавание вещей, хранение `telegram_file_id`, подбор образа под погоду и календарь с реальными фото (`send_media_group`), стирка/возврат/удаление, примерочная и список в поездку (`user_id == owner_id`).
-  - **Wave 3 (`life_vault_items`, `/vault`, `handlers/life_vault.py`, `services/life_vault_service.py`):** полки Где лежит / Аптечка / Анализы / Подарки / Гарантии-подписки / Досуг пары; строгий `scope='personal'` для `health_doc`; поиск из чата с фото; планер `_tick_life_vault_alerts` за 14/3/0 дней (`scheduler/reminder.py`).
-  - **Wave 4 (`services/antiparalysis_service.py`, `utils/today.py`, `handlers/day_plan.py`, `handlers/inbox.py`):** разбор фото «бардак/ремонт» на 3–5 микро-шагов + кнопка `🛒 В покупки`, детектор «висяков» >= 5 дней + разбиение на 3 шага и кнопка `🧩 Разобрать висяк`, оценка нагрузки календаря в `/today`.
-- **Проверка:** `python -m unittest discover -s tests -p "test_*.py"` (`246` OK) + `python -m tests.smoke` (`[SMOKE] OK`).
+- **Ветка:** `main` (после `3e3b536`)
+- **Спринт:** 16 (`sprints/sprint16_optimization_refactor.md`) — Ночная оптимизация и рефакторинг
+- **Сделано:**
+  - **SQLite PRAGMAs и индексы (`db/database.py`):** добавлены `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864` (для файловой БД) и 24 индекса `CREATE INDEX IF NOT EXISTS` на горячих таблицах.
+  - **Планировщик и graceful shutdown (`scheduler/reminder.py`, `main.py`):** быстрые `SELECT 1 ... LIMIT 1` выходы в `_tick_meds` и `_tick_household_snoozes`, добавлены `/wardrobe` и `/vault` в `set_my_commands`, корректная остановка `aiosqlite` и сессий при `SIGTERM`.
+  - **Delete-First (`handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` снесены):** `/talk` перенесён в `handlers/start.py`, `ZONES`/`/zones` в `handlers/home_tasks.py`, `food:pantry` в `handlers/kitchen.py`, удалена `settings_menu_keyboard()` в `keyboards/common.py`.
+  - **Модуляризация (`db/repos/*`):** выделены `common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py` со 100% реэкспортом 387 символов в `db/repositories.py`.
+  - **Чистота кода (`utils/time.py` + 41 файл):** добавлен `utc_now()`, удалены все продовые вызовы `.utcnow()`.
+- **Проверка:** `python -m unittest discover -s tests -p "test_*.py"` (`251` OK) + `python -m tests.smoke` (`[SMOKE] OK`).
 - **Следующие шаги:**
-  1. Живой прогон в Telegram: фото вещи → «что надеть?», «где лежит…», разбор «висяка» на `/today`.
-  2. Снос оставшихся legacy-хендлеров (`guides.py`, `stats.py`) по списку `docs/hidl-object-map.md`.
+  1. Дальнейшая декомпозиция `db/repositories.py` и `services/kitchen_ai.py` при развитии разделов.
+  2. Сведение оставшихся legacy-дублей (`handlers/guides.py`, `handlers/stats.py`) по `docs/hidl-object-map.md`.
 - **Блокеры:** нет.

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils.time import format_time_local
+from utils.time import format_time_local, utc_now
 
 PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "data" / "knowledge" / "coach_playbook.json"
 _PLAYBOOK_CACHE: List[Dict[str, Any]] = []
@@ -224,7 +224,7 @@ def build_body_action_plan(
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Сформировать конкретный разбор и действие по замерам тела, активности и времени суток."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     try:
         local_hour = int(format_time_local(now, tz).split(":")[0])

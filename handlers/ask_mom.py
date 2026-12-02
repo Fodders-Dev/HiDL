@@ -16,7 +16,7 @@ from keyboards.common import main_menu_keyboard
 from utils.nl_parser import parse_command
 from utils.sender import safe_edit
 from utils.texts import register_text
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.tone import tone_message, tone_ack
 from services.knowledge import get_knowledge_service
 
@@ -195,7 +195,7 @@ async def ask_make_reminder(callback: types.CallbackQuery, db) -> None:
     if not user:
         await callback.answer("Нужно пройти /start", show_alert=True)
         return
-    today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+    today = local_date_str(utc_now(), user["timezone"])
     # ставим напоминание на завтра утром
     reminder_time = "10:00"
     last_sent = today  # чтобы первое ушло завтра

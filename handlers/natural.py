@@ -9,7 +9,7 @@ from db import repositories as repo
 from handlers.inbox import handle_free_text_inbox
 from keyboards.common import main_menu_keyboard
 from utils.menu_match import is_single_clause_reminder, looks_like_expense
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 from utils.nlp import match_simple_intent
 from utils.profile import is_student_mode
@@ -61,7 +61,7 @@ async def natural_handler(message: types.Message, db, state: FSMContext) -> None
     intent = match_simple_intent(text) if legacy_pings_on and text.strip().lower() not in {"ок", "ok", "👍"} else None
     if intent:
         user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-        today = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+        today = local_date_str(utc_now(), user["timezone"])
         # пытаемся закрыть рутину
         await repo.ensure_user_tasks_for_date(db, user["id"], today)
         tasks = await repo.get_tasks_for_day(db, user["id"], today)

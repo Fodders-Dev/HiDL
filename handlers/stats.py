@@ -6,7 +6,7 @@ from aiogram.filters import Command
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.tone import tone_message
 from utils.time import format_date_display
 from utils.user import ensure_user
@@ -56,7 +56,7 @@ async def stats(
     uname = tg_full_name if tg_full_name is not None else (message.from_user.full_name if message.from_user else "Друг")
     user = await ensure_user(db, uid_tg, uname)
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_today = local_date_str(now_utc, user["timezone"])
     d_today = datetime.date.fromisoformat(local_today)
     week_start = d_today - datetime.timedelta(days=d_today.weekday())  # Monday
@@ -158,7 +158,7 @@ async def weekly_report(message: types.Message, db) -> None:
     """Сводка за неделю: рутины/напоминания + деньги и лимиты."""
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_today = local_date_str(now_utc, user["timezone"])
     d_today = datetime.date.fromisoformat(local_today)
     days_in_week = d_today.weekday() + 1

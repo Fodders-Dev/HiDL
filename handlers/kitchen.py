@@ -23,7 +23,7 @@ from keyboards.common import food_menu_keyboard, main_menu_keyboard
 from services import fitness_nutrition, household_service, kitchen_ai
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
-from utils.time import format_date_display, format_time_local, local_date_str
+from utils.time import format_date_display, format_time_local, local_date_str, utc_now
 from utils.texts import error
 from utils.user import ensure_user
 from utils.pantry import format_quantity, is_low
@@ -479,7 +479,7 @@ async def _safe_answer_callback(
 async def build_kitchen_home_payload(db, user: dict) -> Tuple[str, InlineKeyboardMarkup]:
     """Собрать главный экран кухни с кнопкой быстрого перехода к текущему приёму пищи по меню."""
     tz = str(user.get("timezone") or "UTC")
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     local_date = local_date_str(now, tz)
     try:
         local_hour = int(format_time_local(now, tz).split(":")[0])
@@ -1633,7 +1633,7 @@ async def _handle_cook_and_log_result(
     log_servings: float,
     recipe_override: Optional[Dict[str, Any]] = None,
 ) -> None:
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     res = await kitchen_ai.commit_cooked_recipe(
         db, user, rid, servings=servings, recipe_override=recipe_override, now_utc=now_utc
     )
@@ -2008,7 +2008,7 @@ async def partner_eat_shared_cb(callback: types.CallbackQuery, db):
         return
 
     eat_serv = max(0.25, min(3.0, eat_serv))
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
     kcal = round(float(shared.get("kcal") or 0) * eat_serv)
     p_g = round(float(shared.get("protein_g") or 0) * eat_serv, 1)
@@ -2333,7 +2333,7 @@ async def mealplan_callbacks(callback: types.CallbackQuery, db):
 
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     tz = user.get("timezone") or "UTC"
-    start_date = local_date_str(datetime.datetime.utcnow(), tz)
+    start_date = local_date_str(utc_now(), tz)
     end_date = (datetime.date.fromisoformat(start_date) + datetime.timedelta(days=days - 1)).isoformat()
 
     if action == "shop":
@@ -2480,7 +2480,7 @@ async def fridge_expiring_view(callback: types.CallbackQuery, db):
     await _safe_answer_callback(callback)
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     tz = user.get("timezone") or "UTC"
-    local_today = local_date_str(datetime.datetime.utcnow(), tz)
+    local_today = local_date_str(utc_now(), tz)
     wellness = await repo.get_wellness(db, int(user["id"]))
     window_days = int((dict(wellness) if wellness else {}).get("expiring_window_days", 5))
     soon, expired = await repo.pantry_expiring(db, int(user["id"]), local_today, window_days=window_days)
@@ -2535,7 +2535,7 @@ async def fridge_clean_expired(callback: types.CallbackQuery, db):
     """Удалить из холодильника только уже просроченные позиции."""
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     tz = user.get("timezone") or "UTC"
-    local_today = local_date_str(datetime.datetime.utcnow(), tz)
+    local_today = local_date_str(utc_now(), tz)
     _, expired = await repo.pantry_expiring(db, int(user["id"]), local_today, window_days=5)
     exp_d = rows_to_dicts(expired)
     removed = 0
@@ -3162,7 +3162,7 @@ async def ai_chef_cook_and_log(callback: types.CallbackQuery, state: FSMContext,
     recipes[idx] = rec
     await state.update_data(ai_recipes=recipes)
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     cook_res = await kitchen_ai.commit_cooked_recipe(
         db, user, rid, servings=int(saved.get("base_servings") or 2), now_utc=now_utc
     )

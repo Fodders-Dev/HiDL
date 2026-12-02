@@ -213,3 +213,10 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Модуль:** `services/antiparalysis_service.py`, кнопки `dplan:unstick:*` / `dplan:to_idea:*` в `handlers/day_plan.py`, разбор фото «бардак / починить» и кнопка `antipar:shop:*` в `handlers/inbox.py`.
 - **Поведение:** находит «висяки» в `day_plan_items` старше 5 дней в `utils/today.py`, оценивает перегруз календаря (3+ событий / 4+ часов), даёт утренний/вечерний брифинги и подсказки дефицита продуктов для магазина в `services/inbox_service.py`.
 
+## Оптимизация и модуляризация (Спринт 16)
+
+- **Репозитории `db/repos/*` + фасад `db/repositories.py`:** доменные модули `common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py` с 100% обратным реэкспортом через `db.repositories`.
+- **SQLite PRAGMAs и индексы (`db/database.py`):** `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864` (для файловой БД) и 24 индекса на горячих таблицах; быстрые `SELECT 1 ... LIMIT 1` выходы в `_tick_meds` и `_tick_household_snoozes`.
+- **Жизненный цикл и чистота кода (`main.py`, `utils/time.py`):** явный `db_conn.stop()` и закрытие сессий при `SIGTERM`, команды `/wardrobe` и `/vault` в `set_my_commands`, `utc_now()` вместо устаревшего `datetime.utcnow()`, снос `handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` и `settings_menu_keyboard`.
+
+

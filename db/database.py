@@ -79,10 +79,13 @@ async def connect(database_url: str) -> aiosqlite.Connection:
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA foreign_keys=ON;")
     await conn.execute("PRAGMA busy_timeout=30000;")
+    await conn.execute("PRAGMA temp_store=MEMORY;")
+    await conn.execute("PRAGMA cache_size=-16000;")
     is_memory = path == ":memory:" or path.startswith("file::memory:")
     if not is_memory:
         await conn.execute("PRAGMA journal_mode=WAL;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA mmap_size=67108864;")
     return conn
 
 
@@ -839,6 +842,35 @@ async def init_db(conn: aiosqlite.Connection) -> None:
     await ensure_columns(conn)
     await seed_routines(conn)
     await seed_knowledge(conn)
+    await conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_pantry_user_active ON pantry_items(user_id, is_active);
+        CREATE INDEX IF NOT EXISTS idx_pantry_household_active ON pantry_items(household_id, is_active);
+        CREATE INDEX IF NOT EXISTS idx_shopping_household_bought ON shopping_list(household_id, is_bought);
+        CREATE INDEX IF NOT EXISTS idx_shopping_user_scope_bought ON shopping_list(user_id, scope, is_bought);
+        CREATE INDEX IF NOT EXISTS idx_inbox_messages_user_id ON inbox_messages(user_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_inbox_messages_chat_msg ON inbox_messages(chat_id, telegram_message_id);
+        CREATE INDEX IF NOT EXISTS idx_inbox_actions_msg ON inbox_actions(inbox_message_id);
+        CREATE INDEX IF NOT EXISTS idx_inbox_actions_target ON inbox_actions(user_id, target_table, target_id);
+        CREATE INDEX IF NOT EXISTS idx_journal_entries_user_type_date ON journal_entries(user_id, entry_type, entry_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_expenses_user_created ON expenses(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_expenses_household_created ON expenses(household_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_custom_reminders_active_user ON custom_reminders(is_active, user_id);
+        CREATE INDEX IF NOT EXISTS idx_user_tasks_user_date ON user_tasks(user_id, routine_date);
+        CREATE INDEX IF NOT EXISTS idx_regular_tasks_user_due ON regular_tasks(user_id, next_due_date);
+        CREATE INDEX IF NOT EXISTS idx_meds_active_user ON meds(active, user_id);
+        CREATE INDEX IF NOT EXISTS idx_med_logs_user_date ON med_logs(user_id, plan_date);
+        CREATE INDEX IF NOT EXISTS idx_focus_sessions_end ON focus_sessions(end_sent, end_ts);
+        CREATE INDEX IF NOT EXISTS idx_focus_sessions_user_created ON focus_sessions(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_points_log_user_date ON points_log(user_id, local_date);
+        CREATE INDEX IF NOT EXISTS idx_day_plans_user_date ON day_plans(user_id, plan_date);
+        CREATE INDEX IF NOT EXISTS idx_day_plan_items_plan ON day_plan_items(plan_id);
+        CREATE INDEX IF NOT EXISTS idx_day_plan_items_user_done ON day_plan_items(user_id, done);
+        CREATE INDEX IF NOT EXISTS idx_pulse_checkins_user_date_slot ON pulse_checkins(user_id, local_date, slot_key);
+        CREATE INDEX IF NOT EXISTS idx_meal_logs_user_date ON meal_logs(user_id, local_date);
+        """
+    )
+
     await conn.commit()
 
 
@@ -1745,7 +1777,7 @@ async def seed_routines(conn: aiosqlite.Connection) -> None:
 
 async def seed_knowledge(conn: aiosqlite.Connection) -> None:
     """Insert or extend knowledge base entries."""
-    now = datetime.datetime.utcnow().isoformat()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
     articles = [
         {
             "category": "Кухня",

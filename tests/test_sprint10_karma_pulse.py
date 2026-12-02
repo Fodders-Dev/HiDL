@@ -392,19 +392,23 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         await repo.create_custom_reminder(self.db, self.uid, "Выпить витамин", "14:00", 1)
 
         sched = ReminderScheduler(self.bot, self.db)
-        with patch(
-            "scheduler.reminder.datetime",
-            SimpleNamespace(
-                datetime=SimpleNamespace(
-                    utcnow=lambda: datetime.datetime(2026, 11, 19, 11, 0),  # 14:00 MSK
-                    fromisoformat=datetime.datetime.fromisoformat,
-                    strptime=datetime.datetime.strptime,
-                    combine=datetime.datetime.combine,
+        with (
+            patch("scheduler.reminder.utc_now", lambda: datetime.datetime(2026, 11, 19, 11, 0)),
+            patch(
+                "scheduler.reminder.datetime",
+                SimpleNamespace(
+                    datetime=SimpleNamespace(
+                        utcnow=lambda: datetime.datetime(2026, 11, 19, 11, 0),  # 14:00 MSK
+                        now=lambda tz=None: datetime.datetime(2026, 11, 19, 11, 0, tzinfo=tz),
+                        fromisoformat=datetime.datetime.fromisoformat,
+                        strptime=datetime.datetime.strptime,
+                        combine=datetime.datetime.combine,
+                    ),
+                    date=datetime.date,
+                    time=datetime.time,
+                    timedelta=datetime.timedelta,
+                    timezone=datetime.timezone,
                 ),
-                date=datetime.date,
-                time=datetime.time,
-                timedelta=datetime.timedelta,
-                timezone=datetime.timezone,
             ),
         ):
             await sched._tick_wellness()

@@ -6,7 +6,7 @@ from aiogram.filters import Command
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from utils.time import local_date_str, format_date_display, local_date_plus_days
+from utils.time import local_date_str, format_date_display, local_date_plus_days, utc_now
 from utils import texts
 from utils.affirmations import random_affirmation_text
 from utils.user import ensure_user
@@ -41,7 +41,7 @@ async def pause_menu_action(callback: types.CallbackQuery, db) -> None:
         await repo.clear_user_pause(db, user["id"])
         text = "Пауза снята, напоминания снова активны."
     else:
-        until = local_date_str(datetime.datetime.utcnow(), user["timezone"])
+        until = local_date_str(utc_now(), user["timezone"])
         await repo.set_user_pause(db, user["id"], until)
         text = f"Пауза включена до {format_date_display(until)}."
     await callback.message.answer(text, reply_markup=main_menu_keyboard(dict(user)))
@@ -68,7 +68,7 @@ async def pause(message: types.Message, db) -> None:
         )
         return
 
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     pause_until = local_date_plus_days(now_utc, user["timezone"], days)
     await repo.set_user_pause(db, user["id"], pause_until)
     await message.answer(

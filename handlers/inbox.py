@@ -23,7 +23,7 @@ from services.inbox_parser import resolve_temporal_expression
 from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
 from utils.sender import safe_edit
-from utils.time import format_date_display, local_date_str
+from utils.time import format_date_display, local_date_str, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -422,7 +422,7 @@ async def _process_unsolicited_image(
     uid = int(user["id"])
     caption = (message.caption or "").strip()
     low_cap = caption.lower()
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
 
     # 1. Если в подписи явно про весы/замер тела -> распознаём умные весы (раньше pending meal!)
     if any(w in low_cap for w in _SCALE_CAPTION_KEYWORDS):
@@ -905,7 +905,7 @@ async def inbox_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
     if action == "clarify_preset" and len(parts) > 3:
         aid = int(parts[2])
         preset = parts[3]
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         today = local_date_str(now_utc, user.get("timezone") or "UTC")
         if preset == "today_19":
             t_date, t_time = today, "19:00"
@@ -1099,7 +1099,7 @@ async def inbox_clarify_when_input(message: types.Message, state: FSMContext, db
 
     payload = _load_payload(act)
     date_hint = payload.get("resolved_date") or ""
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     sched = resolve_temporal_expression(
         date_hint=date_hint,
         time_hint="",
@@ -1283,7 +1283,7 @@ async def diary_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
         if not entry:
             await callback.answer("Запись не найдена", show_alert=True)
             return
-        local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+        local_date = local_date_str(utc_now(), user.get("timezone") or "UTC")
         task_title = str(entry.get("title") or entry.get("user_text") or "Идея").strip()
         await repo.add_day_plan_item(
             db, user["id"], local_date, task_title, category="idea", is_important=True
@@ -1307,7 +1307,7 @@ async def diary_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
     if action == "export":
         payload = await repo.export_user_personal_data(db, user["id"])
         raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-        local_date = local_date_str(datetime.datetime.utcnow(), user.get("timezone") or "UTC")
+        local_date = local_date_str(utc_now(), user.get("timezone") or "UTC")
         doc = BufferedInputFile(raw_bytes, filename=f"hidl_diary_{local_date}.json")
         await callback.message.answer_document(doc, caption="Экспорт твоих личных записей (JSON).")
         await callback.answer("Готово")

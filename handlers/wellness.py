@@ -14,7 +14,7 @@ from utils import texts
 from utils.menu_match import match_menu_label
 from utils.sender import safe_edit
 from utils.texts import register_text
-from utils.time import local_date_str, parse_hhmm
+from utils.time import local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -132,7 +132,7 @@ async def focus_edit_input(message: types.Message, db, state: FSMContext | None 
 async def gentle_button(message: types.Message, db) -> None:
     # Redirect to gentle handler behavior
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     await repo.set_user_pause(db, user["id"], local_date)
     await message.answer(
@@ -368,7 +368,7 @@ async def gentle_mode(message: types.Message, db) -> None:
     if not user:
         await message.answer(register_text())
         return
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     await repo.set_user_pause(db, user["id"], local_date)
     await message.answer(

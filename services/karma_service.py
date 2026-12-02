@@ -7,7 +7,7 @@ import html
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import repositories as repo
-from utils.time import format_time_local, local_date_str
+from utils.time import format_time_local, local_date_str, utc_now
 from utils.profile import is_student_mode
 
 SICK_FREEZE_MONTHLY_LIMIT = 2
@@ -56,7 +56,7 @@ KARMA_MODES: Tuple[Dict[str, Any], ...] = (
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
     if dt is None:
-        return datetime.datetime.utcnow()
+        return utc_now()
     if dt.tzinfo is not None:
         return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return dt

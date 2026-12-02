@@ -10,7 +10,7 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from utils.gender import done_button_label, button_label, g
 from utils.menu_match import match_menu_label
-from utils.time import local_date_str, tzinfo_from_string
+from utils.time import local_date_str, tzinfo_from_string, utc_now
 from utils.user import ensure_user
 
 
@@ -82,7 +82,7 @@ async def cafe_start(
     uname = tg_full_name if tg_full_name is not None else message.from_user.full_name
     user = await ensure_user(db, uid, uname)
     await state.clear()
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     cooldown_text = _cooldown_text(user, now_utc)
     if cooldown_text:
         await message.answer(cooldown_text)
@@ -198,7 +198,7 @@ async def _start_session(event, state: FSMContext, db, minutes: int) -> None:
             await event.answer("Сначала задай задачу.")
         return
     user = await ensure_user(db, event.from_user.id, event.from_user.full_name)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     cooldown_text = _cooldown_text(user, now_utc)
     if cooldown_text:
         await state.clear()
@@ -279,7 +279,7 @@ async def cafe_finish(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Сессия уже закрыта.")
         return
     await repo.complete_focus_session(db, session["id"], result)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
 
     points = 0

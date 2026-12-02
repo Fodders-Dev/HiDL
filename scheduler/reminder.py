@@ -13,7 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from db import repositories as repo
 from services import calendar_service, coach_knowledge, fitness_nutrition, inbox_service, karma_service, pulse_service
-from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, should_trigger, tzinfo_from_string
+from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, should_trigger, tzinfo_from_string, utc_now
 from utils.gender import done_button_label, button_label, g
 from utils.logger import log_debug
 from utils.profile import is_student_mode
@@ -154,7 +154,12 @@ class ReminderScheduler:
         self, now_utc: datetime.datetime | None = None
     ) -> int:
         """Напомнить об отложенных просьбах по дому после 30-минутной паузы."""
-        now = now_utc or datetime.datetime.utcnow()
+        pre_cur = await self.conn.execute(
+            "SELECT 1 FROM household_requests WHERE status = 'snoozed' LIMIT 1"
+        )
+        if not await pre_cur.fetchone():
+            return 0
+        now = now_utc or utc_now()
         due_reqs = await repo.list_due_snoozed_household_requests(self.conn, now)
         sent = 0
         for req in due_reqs:
@@ -197,7 +202,7 @@ class ReminderScheduler:
 
     async def _tick_desk_outbox(self, now_utc: datetime.datetime | None = None) -> int:
         """Drain a bounded set of due Desk batches on an isolated DB connection."""
-        now_value = now_utc or datetime.datetime.utcnow()
+        now_value = now_utc or utc_now()
         now = now_value.astimezone(datetime.timezone.utc).replace(tzinfo=None) if now_value.tzinfo else now_value
         stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         lease_before = (now - datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -408,7 +413,7 @@ class ReminderScheduler:
             return False
 
     async def _tick(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
@@ -451,7 +456,7 @@ class ReminderScheduler:
 
     async def _tick_day_plan(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Утренний пинг по делам дня (в локальном утреннем окне + автоподтягивание хвостов)."""
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         users = await repo.list_users(self.conn)
         sent_count = 0
         for user_row in users:
@@ -540,7 +545,7 @@ class ReminderScheduler:
 
     async def _tick_day_plan_evening(self) -> None:
         """Вечернее напоминание о планировании завтрашнего дня."""
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
@@ -604,7 +609,10 @@ class ReminderScheduler:
 
     async def _tick_meds(self) -> None:
         """Пинг по витаминам/таблеткам на основе meds/med_logs."""
-        now_utc = datetime.datetime.utcnow()
+        pre_cur = await self.conn.execute("SELECT 1 FROM meds WHERE active = 1 LIMIT 1")
+        if not await pre_cur.fetchone():
+            return
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
@@ -822,7 +830,7 @@ class ReminderScheduler:
         return sent
 
     async def _tick_wellness(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
@@ -929,7 +937,7 @@ class ReminderScheduler:
 
     async def _tick_bills(self) -> None:
         users = await repo.list_users(self.conn)
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         for user in users:
             user = dict(user)
             if is_student_mode(user):
@@ -950,7 +958,7 @@ class ReminderScheduler:
 
     async def _tick_weekly_finance(self) -> None:
         """Раз в день в 09:00 UTC: если у пользователя сегодня воскресенье (локально), отправить недельный отчёт."""
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
@@ -998,12 +1006,12 @@ class ReminderScheduler:
 
     async def _reset_points_month(self) -> None:
         """Первое число — обнулить помесячные очки."""
-        current_month = datetime.datetime.utcnow().strftime("%Y-%m")
+        current_month = utc_now().strftime("%Y-%m")
         await repo.reset_month_points(self.conn, current_month)
 
     async def _tick_care(self) -> None:
         """Раз в день напоминаем про здоровье/бумажки по интервалам."""
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
@@ -1050,7 +1058,7 @@ class ReminderScheduler:
 
     async def _tick_weight_prompt(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Утренние умные напоминания взвеситься + контроль пропусков в локальном окне подъёма."""
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         users = await repo.list_users(self.conn)
         sent_count = 0
         for user_row in users:
@@ -1196,7 +1204,7 @@ class ReminderScheduler:
 
     async def _weekly_home_plan(self) -> None:
         """По воскресеньям присылать план по дому на неделю."""
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
@@ -1249,7 +1257,7 @@ class ReminderScheduler:
         import json
         from services.knowledge import get_knowledge_service
         
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         
         for user_row in users:
@@ -1333,7 +1341,7 @@ class ReminderScheduler:
             )
 
     async def _tick_focus(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         sessions = await repo.list_active_focus_sessions(self.conn)
         if not sessions:
             return
@@ -1454,7 +1462,7 @@ class ReminderScheduler:
         await repo.update_sleep_last_shift(self.conn, user["id"], local_date)
 
     async def _tick_sleep_mode(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
@@ -1511,7 +1519,7 @@ class ReminderScheduler:
                     await repo.update_sleep_ping(self.conn, user["id"], "morning", local_date)
 
     async def _tick_daily_brief(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = utc_now()
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
@@ -1569,7 +1577,7 @@ class ReminderScheduler:
 
     async def _tick_pending_meals(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Тихо зафиксировать просроченные черновики КБЖУ, если пользователь не стал уточнять."""
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         due_rows = await repo.list_due_pending_meals(self.conn, now_utc=now)
         committed = 0
         for row in due_rows:
@@ -1591,7 +1599,7 @@ class ReminderScheduler:
 
     async def _tick_nutrition_evening(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Один короткий вечерний разбор дня по КБЖУ, цели и движению (не чаще 1 раза/день)."""
-        now = now_utc or datetime.datetime.utcnow()
+        now = now_utc or utc_now()
         users = await repo.list_users(self.conn)
         sent_count = 0
         for user_row in users:

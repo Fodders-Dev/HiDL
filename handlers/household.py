@@ -15,7 +15,7 @@ from keyboards.common import main_menu_keyboard
 from services import household_service
 from utils.profile import is_student_mode
 from utils.sender import safe_edit
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 
 router = Router()
@@ -150,7 +150,7 @@ async def hh_vote_start_cb(callback: types.CallbackQuery, db) -> None:
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     if await _reject_if_student(callback, user):
         return
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     local_date = local_date_str(now, str(user.get("timezone") or "UTC"))
     hid = await repo.get_or_create_household(db, int(user["id"]))
     poll = await repo.get_latest_open_dinner_poll(db, hid, local_date)
@@ -172,7 +172,7 @@ async def hh_vote_reroll_cb(callback: types.CallbackQuery, db) -> None:
     old_pid = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
     old_poll = await repo.get_dinner_poll(db, old_pid) if old_pid else None
     excl = [str(o.get("id") or "") for o in (old_poll or {}).get("options", [])]
-    now = datetime.datetime.utcnow()
+    now = utc_now()
     local_date = local_date_str(now, str(user.get("timezone") or "UTC"))
     hid = await repo.get_or_create_household(db, int(user["id"]))
     options = await household_service.pick_dinner_poll_options(db, user, exclude_ids=excl, limit=3)
@@ -237,7 +237,7 @@ async def hh_vote_pick_cb(callback: types.CallbackQuery, db) -> None:
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     opts = poll.get("options") or []
     if 0 <= idx < len(opts):
-        local_date = str(poll.get("local_date") or local_date_str(datetime.datetime.utcnow(), str(user.get("timezone") or "UTC")))
+        local_date = str(poll.get("local_date") or local_date_str(utc_now(), str(user.get("timezone") or "UTC")))
         await _sync_decided_dinner_to_meal_plan(db, hid, local_date, opts[idx], acting_user_id=int(user["id"]))
         title = str(opts[idx].get("title") or "")
         actor = str(user.get("name") or "Партнёр")
@@ -295,7 +295,7 @@ async def hh_vote_cast_cb(callback: types.CallbackQuery, db) -> None:
     actor = str(user.get("name") or "Партнёр")
     if len(members) >= 2 and chosen_opt:
         if unanimous:
-            local_date = str(poll.get("local_date") or local_date_str(datetime.datetime.utcnow(), str(user.get("timezone") or "UTC")))
+            local_date = str(poll.get("local_date") or local_date_str(utc_now(), str(user.get("timezone") or "UTC")))
             await _sync_decided_dinner_to_meal_plan(db, hid, local_date, chosen_opt, acting_user_id=int(user["id"]))
             p_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -496,7 +496,7 @@ async def hh_req_action_cb(callback: types.CallbackQuery, db) -> None:
         return
     actor = str(user.get("name") or "Партнёр")
     if action == "done":
-        today = local_date_str(datetime.datetime.utcnow(), str(user.get("timezone") or "UTC"))
+        today = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
         await repo.add_points(db, int(user["id"]), 3, local_date=today)
 
     status_human = _REQ_STATUS_LABELS.get(action, action)

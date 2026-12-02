@@ -10,7 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.sender import safe_edit
 from utils.user import ensure_user
 from utils.rows import rows_to_dicts
@@ -67,7 +67,7 @@ async def _save_plan(db, user_id: int, plan_date: str, important: List[str], ext
 async def plan_tomorrow(message: types.Message, state: FSMContext, db) -> None:
     """Вечернее планирование завтрашнего дня."""
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_today = local_date_str(now_utc, user["timezone"])
     today_date = datetime.date.fromisoformat(local_today)
     tomorrow = (today_date + datetime.timedelta(days=1)).isoformat()
@@ -109,7 +109,7 @@ async def plan_tomorrow_extra(message: types.Message, state: FSMContext, db) -> 
     await _save_plan(db, user["id"], plan_date, important, extra)
     
     # Award points for planning
-    await repo.add_points(db, user["id"], 1, local_date=local_date_str(datetime.datetime.utcnow(), user["timezone"]))
+    await repo.add_points(db, user["id"], 1, local_date=local_date_str(utc_now(), user["timezone"]))
     
     await state.clear()
     lines = ["Завтра для тебя главное:"]
@@ -190,7 +190,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
     parts = callback.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     await repo.sync_overdue_day_plan_items(db, user["id"], local_date)
     items_rows = await repo.list_day_plan_items(db, user["id"], local_date)
@@ -439,7 +439,7 @@ async def day_plan_morning_add(message: types.Message, state: FSMContext, db) ->
         await state.clear()
         return
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     await repo.add_day_plan_item(db, user["id"], local_date, text, category="misc", is_important=False)
     await state.clear()

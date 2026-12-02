@@ -13,7 +13,7 @@ from db import repositories as repo
 from services import karma_service, kitchen_ai
 from utils.formatting import format_money
 from utils.rows import rows_to_dicts
-from utils.time import is_in_time_window, local_date_str
+from utils.time import is_in_time_window, local_date_str, utc_now
 
 CARE_NUDGES: Dict[str, Dict[str, Any]] = {
     "water": {
@@ -81,7 +81,7 @@ async def notify_household_partners_detailed(
     settings = household.get("settings") or {}
     notify_on = bool(settings.get("notify_partner", True))
 
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     members = await repo.list_household_members(db, household_id)
     partners = [m for m in members if int(m["id"]) != actor_id]
     sent = 0
@@ -276,7 +276,7 @@ async def send_care_nudge(
     spec = CARE_NUDGES.get(nudge_key)
     if not spec:
         return {"ok": False, "error": "unknown_nudge"}
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     actor_id = int(actor_user["id"])
     actor_name = str(actor_user.get("name") or "Партнёр")
     hid = await repo.get_or_create_household(db, actor_id)
@@ -327,7 +327,7 @@ async def build_household_weekly_summary(
     db, user: Dict[str, Any], *, now_utc: Optional[datetime.datetime] = None
 ) -> str:
     """Собрать тёплый итог недели для участников дома."""
-    now = now_utc or datetime.datetime.utcnow()
+    now = now_utc or utc_now()
     if now.tzinfo is not None:
         now = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     uid = int(user["id"])

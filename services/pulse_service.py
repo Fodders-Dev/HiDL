@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from utils.time import utc_now
 import html
 import json
 import re
@@ -47,7 +48,7 @@ SLOT_DEFAULT_REWARDS: Dict[str, int] = {
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
     if dt is None:
-        return datetime.datetime.utcnow()
+        return utc_now()
     if dt.tzinfo is not None:
         return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return dt
@@ -1405,7 +1406,7 @@ async def _safe_bot_send(
     except Exception as exc:
         if type(exc).__name__ == "TelegramForbiddenError" and db is not None and user.get("id"):
             pause_until = local_date_plus_days(
-                datetime.datetime.utcnow(), str(user.get("timezone") or "UTC"), 30
+                utc_now(), str(user.get("timezone") or "UTC"), 30
             )
             try:
                 await repo.set_user_pause(db, int(user["id"]), pause_until)
