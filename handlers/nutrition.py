@@ -18,7 +18,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from services import fitness_nutrition, inbox_service, kitchen_ai, pulse_service, stt
+from services import fitness_nutrition, inbox_service, kitchen_ai, nutrition_web, pulse_service, stt
 from utils.menu_match import match_menu_label
 from utils.pantry import format_quantity
 from utils.profile import is_student_mode
@@ -59,6 +59,11 @@ class MealAddState(StatesGroup):
 
 class MealRefineState(StatesGroup):
     waiting_input = State()
+
+
+class LabelEditState(StatesGroup):
+    add_input = State()
+    edit_field = State()
 
 
 _MEAL_PREVIEW_CACHE: Dict[Tuple[int, str], Tuple[float, Dict[str, Any]]] = {}
@@ -183,12 +188,15 @@ async def render_kbju_card(
         for i in range(0, len(del_btns), 3):
             rows.append(del_btns[i : i + 3])
 
+    labels_count = await repo.count_user_food_products(db, int(user["id"]))
+    labels_btn_text = f"🏷 Мои этикетки ({labels_count})" if labels_count > 0 else "🏷 Мои этикетки"
     rows.append(
         [
             InlineKeyboardButton(text="🎯 Цель и коуч", callback_data="fit:coach_menu"),
             InlineKeyboardButton(text="⚖ Тело и весы", callback_data="fit:body"),
         ]
     )
+    rows.append([InlineKeyboardButton(text=labels_btn_text, callback_data="kbju:labels:0")])
     rows.append([InlineKeyboardButton(text="⬅️ Кухня", callback_data="kitchen:main")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -829,3 +837,559 @@ async def kbju_refine_text(message: types.Message, state: FSMContext, db) -> Non
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
         return
     await _apply_meal_refinement(message, state, db, user, raw_text=raw)
+
+
+# --- ЛИЧНЫЕ ЭТИКЕТКИ (user_food_products) ---
+
+
+def _labels_student_blocked_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main")]]
+    )
+
+
+async def render_labels_list(
+    db,
+    user: Dict[str, Any],
+    *,
+    page: int = 0,
+    page_size: int = 6,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    items = await repo.list_user_food_products(db, int(user["id"]), limit=100, offset=0)
+    if not items:
+        text = (
+            "🏷 <b>Мои сохранённые этикетки</b>\n\n"
+            "Пока пусто. Сюда автоматически попадают продукты с фото упаковок и из записей формата "
+            "<code>на 100 г 240 ккал б12 ж8 у30</code>, чтобы потом считать их без повторного поиска.\n\n"
+            "Можно добавить продукт вручную прямо сейчас:"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить этикетку", callback_data="kbju:label_add")],
+            [InlineKeyboardButton(text="⬅️ Мой КБЖУ", callback_data="kbju:today")],
+        ])
+        return text, kb
+
+    max_page = max(0, (len(items) - 1) // page_size)
+    eff_page = max(0, min(int(page or 0), max_page))
+    start = eff_page * page_size
+    chunk = items[start : start + page_size]
+
+    lines = [
+        f"🏷 <b>Мои сохранённые этикетки</b> ({len(items)})",
+        f"Страница {eff_page + 1}/{max_page + 1}\n",
+    ]
+    rows: List[List[InlineKeyboardButton]] = []
+    for idx, p in enumerate(chunk, start + 1):
+        p100 = p.get("per_100g") or {}
+        kcal = int(round(float(p100.get("kcal") or 0)))
+        brand_sfx = f" ({_h(p['brand'])})" if p.get("brand") else ""
+        serv_g = float(p.get("default_serving_g") or 100.0)
+        lines.append(
+            f"{idx}. <b>{_h(p['title'])}</b>{brand_sfx} — {kcal} ккал/100 г "
+            f"(Б{float(p100.get('protein_g') or 0):g}/Ж{float(p100.get('fat_g') or 0):g}/У{float(p100.get('carbs_g') or 0):g}, порция {serv_g:g} г)"
+        )
+        btn_title = str(p["title"])[:26]
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🏷 {btn_title} · {kcal} ккал",
+                callback_data=f"kbju:label_view:{p['id']}:{eff_page}",
+            )
+        ])
+
+    if max_page > 0:
+        nav: List[InlineKeyboardButton] = []
+        if eff_page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"kbju:labels:{eff_page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"📄 {eff_page + 1}/{max_page + 1}", callback_data=f"kbju:labels:{eff_page}"))
+        if eff_page < max_page:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"kbju:labels:{eff_page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="➕ Добавить этикетку", callback_data="kbju:label_add")])
+    rows.append([InlineKeyboardButton(text="⬅️ Мой КБЖУ", callback_data="kbju:today")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_label_card(product: Dict[str, Any], *, page: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+    pid = int(product["id"])
+    p100 = product.get("per_100g") or {}
+    k100 = float(p100.get("kcal") or 0.0)
+    p_g = float(p100.get("protein_g") or 0.0)
+    f_g = float(p100.get("fat_g") or 0.0)
+    c_g = float(p100.get("carbs_g") or 0.0)
+    serv_g = float(product.get("default_serving_g") or 100.0)
+    factor = serv_g / 100.0
+    serv_k = int(round(k100 * factor))
+    serv_p = round(p_g * factor, 1)
+    serv_f = round(f_g * factor, 1)
+    serv_c = round(c_g * factor, 1)
+
+    brand_line = f"Бренд: {_h(product['brand'])}\n" if product.get("brand") else ""
+    text = (
+        f"🏷 <b>{_h(product['title'])}</b>\n"
+        f"{brand_line}"
+        f"• На 100 г: <b>{k100:g} ккал</b> (Б {p_g:g}г / Ж {f_g:g}г / У {c_g:g}г)\n"
+        f"• Порция по умолчанию: <b>{serv_g:g} г</b> → ~<b>{serv_k} ккал</b> "
+        f"(Б {serv_p:g}г / Ж {serv_f:g}г / У {serv_c:g}г)"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🍽 Записать порцию ({serv_g:g} г)", callback_data=f"kbju:label_log:{pid}:{page}")],
+        [
+            InlineKeyboardButton(text="✏️ Изменить", callback_data=f"kbju:label_edit:{pid}:{page}"),
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kbju:label_del_ask:{pid}:{page}"),
+        ],
+        [InlineKeyboardButton(text="⬅️ К этикеткам", callback_data=f"kbju:labels:{page}")],
+    ])
+    return text, kb
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:labels:"))
+async def kbju_labels_list_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    try:
+        page = int(parts[2]) if len(parts) > 2 else 0
+    except ValueError:
+        page = 0
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.message.answer(
+            "Этот раздел скрыт в режиме «Ученик».",
+            reply_markup=_labels_student_blocked_markup(),
+        )
+        await callback.answer()
+        return
+    text, kb = await render_labels_list(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_view:"))
+async def kbju_label_view_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    try:
+        pid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        text, kb = await render_labels_list(db, user, page=page)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        return
+    text, kb = render_label_card(product, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_log:"))
+async def kbju_label_log_cb(callback: types.CallbackQuery, db) -> None:
+    parts = (callback.data or "").split(":")
+    try:
+        pid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+
+    now_utc = datetime.datetime.utcnow()
+    local_date = local_date_str(now_utc, user.get("timezone") or "UTC")
+    p100 = product.get("per_100g") or {}
+    serv_g = float(product.get("default_serving_g") or 100.0)
+    factor = serv_g / 100.0
+    kcal = int(round(float(p100.get("kcal") or 0.0) * factor))
+    p_g = round(float(p100.get("protein_g") or 0.0) * factor, 1)
+    f_g = round(float(p100.get("fat_g") or 0.0) * factor, 1)
+    c_g = round(float(p100.get("carbs_g") or 0.0) * factor, 1)
+
+    title_logged = f"{product['title']} ({serv_g:g} г)"
+    await repo.add_meal_log(
+        db,
+        int(user["id"]),
+        local_date,
+        title_logged,
+        meal_slot="snack",
+        kcal=float(kcal),
+        protein_g=p_g,
+        fat_g=f_g,
+        carbs_g=c_g,
+        source="my_label",
+    )
+    await pulse_service.close_open_food_pulse_slot(db, user, "snack", now_utc=now_utc)
+    deduct_rows = await _pantry_deduct_rows_for_meal(db, user, f"{product['title']} {serv_g:g} г")
+    nav_rows = [
+        [
+            InlineKeyboardButton(text="🏷 К этикеткам", callback_data=f"kbju:labels:{page}"),
+            InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+        ]
+    ]
+    await safe_edit(
+        callback.message,
+        f"✅ Записала в КБЖУ: <b>{_h(title_logged)}</b> — <b>{kcal} ккал</b> "
+        f"(Б {p_g:g}г / Ж {f_g:g}г / У {c_g:g}г).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=deduct_rows + nav_rows),
+        parse_mode="HTML",
+    )
+    await callback.answer("Записано в КБЖУ ✅")
+
+
+@router.callback_query(lambda c: c.data == "kbju:label_add")
+async def kbju_label_add_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    await state.set_state(LabelEditState.add_input)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="kbju:labels:0")]
+    ])
+    await callback.message.answer(
+        "➕ <b>Новая личная этикетка</b>\n\n"
+        "Пришли <b>фото таблицы КБЖУ</b> с упаковки или напиши <b>одной строкой</b>, например:\n"
+        "• <code>Батончик Bombbar, на 100 г 320 ккал б33 ж12 у8, порция 60 г</code>\n"
+        "• <code>Тофу ВкусВилл | 125 ккал б13 ж7 у2 | 150 г</code>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(LabelEditState.add_input, F.photo)
+async def kbju_label_add_photo(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    if is_student_mode(user):
+        await state.clear()
+        await message.answer("Этот раздел скрыт в режиме «Ученик».", reply_markup=_labels_student_blocked_markup())
+        return
+    img_bytes = await _download_photo_bytes(message.bot, message)
+    parsed = await fitness_nutrition.parse_meal_input(
+        raw_text=(message.caption or "").strip(),
+        image_bytes=img_bytes,
+        image_mime="image/jpeg",
+        db=db,
+        user_id=int(user["id"]),
+        allow_clarification=False,
+    )
+    per_100g = parsed.get("per_100g") if isinstance(parsed, dict) else None
+    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="kbju:labels:0")]
+    ])
+    if not parsed.get("ok") or not isinstance(per_100g, dict) or float(per_100g.get("kcal") or 0) <= 0:
+        await message.answer(
+            "Не смогла достать таблицу КБЖУ на 100 г с этого фото — пришли более чёткое фото "
+            "или напиши строкой: <code>Название, на 100 г 240 ккал б12 ж8 у30</code>.",
+            reply_markup=cancel_kb,
+            parse_mode="HTML",
+        )
+        return
+    title = str(parsed.get("title") or "").strip()
+    if not title or title.lower().startswith("продукт ("):
+        title = (message.caption or "Продукт с этикетки").strip()[:65]
+    nkey = nutrition_web.normalize_food_query(title) or title.casefold()
+    await repo.upsert_user_food_product(
+        db,
+        int(user["id"]),
+        nkey,
+        title,
+        brand=str(parsed.get("brand") or ""),
+        per_100g=per_100g,
+        default_serving_g=float(parsed.get("serving_g") or 100.0),
+        source="label",
+    )
+    items = await repo.list_user_food_products(db, int(user["id"]), limit=20)
+    saved = next((it for it in items if it.get("name_key") == nkey), items[0] if items else None)
+    await state.clear()
+    if not saved:
+        text, kb = await render_labels_list(db, user, page=0)
+        await message.answer(f"✅ Этикетка сохранена.\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+    card_text, card_kb = render_label_card(saved, page=0)
+    await message.answer(f"✅ Этикетка сохранена!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
+
+
+@router.message(LabelEditState.add_input, lambda m: bool(m.text and not m.text.startswith("/")))
+async def kbju_label_add_text(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    if is_student_mode(user):
+        await state.clear()
+        await message.answer("Этот раздел скрыт в режиме «Ученик».", reply_markup=_labels_student_blocked_markup())
+        return
+    raw = (message.text or "").strip()
+    if raw.lower() in {"отмена", "назад"}:
+        await state.clear()
+        text, kb = await render_labels_list(db, user, page=0)
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
+        return
+    parsed = fitness_nutrition.parse_manual_food_label(raw)
+    if not parsed:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="kbju:labels:0")]
+        ])
+        await message.answer(
+            "Не смогла разобрать этикетку. Укажи название и КБЖУ на 100 г, например:\n"
+            "<code>Батончик Bombbar, на 100 г 320 ккал б33 ж12 у8, порция 60 г</code>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return
+    await repo.upsert_user_food_product(
+        db,
+        int(user["id"]),
+        parsed["name_key"],
+        parsed["title"],
+        brand=parsed.get("brand") or "",
+        per_100g=parsed["per_100g"],
+        default_serving_g=parsed["default_serving_g"],
+        source="manual_label",
+    )
+    items = await repo.list_user_food_products(db, int(user["id"]), limit=20)
+    saved = next((it for it in items if it.get("name_key") == parsed["name_key"]), items[0] if items else None)
+    await state.clear()
+    if not saved:
+        text, kb = await render_labels_list(db, user, page=0)
+        await message.answer(f"✅ Этикетка сохранена.\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+    card_text, card_kb = render_label_card(saved, page=0)
+    await message.answer(f"✅ Этикетка сохранена!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_edit:"))
+async def kbju_label_edit_menu_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    try:
+        pid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📝 Название", callback_data=f"kbju:label_ef:title:{pid}:{page}"),
+            InlineKeyboardButton(text="🔢 КБЖУ на 100 г", callback_data=f"kbju:label_ef:macros:{pid}:{page}"),
+        ],
+        [
+            InlineKeyboardButton(text="⚖️ Порция (г)", callback_data=f"kbju:label_ef:serving:{pid}:{page}"),
+            InlineKeyboardButton(text="⬅️ Назад", callback_data=f"kbju:label_view:{pid}:{page}"),
+        ],
+    ])
+    p100 = product.get("per_100g") or {}
+    await safe_edit(
+        callback.message,
+        f"✏️ <b>Редактирование этикетки</b>\n<b>{_h(product['title'])}</b>\n"
+        f"На 100 г: {float(p100.get('kcal') or 0):g} ккал · порция {float(product.get('default_serving_g') or 100):g} г\n\n"
+        "Что изменить?",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+_LABEL_EDIT_PROMPTS = {
+    "title": (
+        "📝 Пришли <b>новое название продукта</b> (можно указать бренд в скобках), например:\n"
+        "<code>Батончик Protein (Bombbar)</code>"
+    ),
+    "macros": (
+        "🔢 Пришли <b>новые КБЖУ на 100 г</b>, например:\n"
+        "<code>320 ккал б33 ж12 у8</code> или <code>320 33 12 8</code>"
+    ),
+    "serving": (
+        "⚖️ Пришли <b>размер порции по умолчанию в граммах</b> (5–2000), например:\n"
+        "<code>60</code>"
+    ),
+}
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_ef:"))
+async def kbju_label_edit_field_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    parts = (callback.data or "").split(":")
+    field = parts[2] if len(parts) > 2 else ""
+    try:
+        pid = int(parts[3])
+        page = int(parts[4]) if len(parts) > 4 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    if field not in _LABEL_EDIT_PROMPTS:
+        await callback.answer("Неизвестное поле.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    await state.set_state(LabelEditState.edit_field)
+    await state.update_data(label_edit_id=pid, label_edit_field=field, label_edit_page=page)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data=f"kbju:label_view:{pid}:{page}")]
+    ])
+    await callback.message.answer(
+        f"✏️ <b>{_h(product['title'])}</b>\n\n{_LABEL_EDIT_PROMPTS[field]}",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(LabelEditState.edit_field, lambda m: bool(m.text and not m.text.startswith("/")))
+async def kbju_label_edit_text(message: types.Message, state: FSMContext, db) -> None:
+    data = await state.get_data()
+    pid = int(data.get("label_edit_id") or 0)
+    field = str(data.get("label_edit_field") or "")
+    page = int(data.get("label_edit_page") or 0)
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    if is_student_mode(user):
+        await state.clear()
+        await message.answer("Этот раздел скрыт в режиме «Ученик».", reply_markup=_labels_student_blocked_markup())
+        return
+
+    raw = (message.text or "").strip()
+    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data=f"kbju:label_view:{pid}:{page}")]
+    ])
+    if raw.lower() in {"отмена", "назад"}:
+        await state.clear()
+        product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+        if product:
+            text, kb = render_label_card(product, page=page)
+            await message.answer(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            text, kb = await render_labels_list(db, user, page=page)
+            await message.answer(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await state.clear()
+        await message.answer("Этикетка не найдена.")
+        return
+
+    kwargs: Dict[str, Any] = {}
+    if field == "title":
+        title_work = re.sub(r"\s+", " ", raw).strip()
+        m_brand = re.search(r"\(([^()]{2,40})\)", title_work)
+        if m_brand:
+            kwargs["brand"] = m_brand.group(1).strip()[:60]
+            title_work = (title_work[: m_brand.start()] + " " + title_work[m_brand.end() :]).strip()
+        title_work = re.sub(r"\s+", " ", title_work).strip(" ,;|—–-")
+        if len(title_work) < 2 or len(title_work) > 80:
+            await message.answer("Название должно быть от 2 до 80 символов.", reply_markup=cancel_kb)
+            return
+        kwargs["title"] = title_work
+    elif field == "macros":
+        macros = fitness_nutrition.parse_label_macros_text(raw)
+        if not macros:
+            await message.answer(
+                "Не удалось распознать КБЖУ. Напиши в формате: <code>320 ккал б33 ж12 у8</code> или <code>320 33 12 8</code>",
+                reply_markup=cancel_kb,
+                parse_mode="HTML",
+            )
+            return
+        kwargs["per_100g"] = macros
+    elif field == "serving":
+        m_num = re.search(r"(\d+(?:[.,]\d+)?)", raw)
+        serv = float(m_num.group(1).replace(",", ".")) if m_num else 0.0
+        if not (5.0 <= serv <= 2000.0):
+            await message.answer("Укажи граммовку порции от 5 до 2000 г (например: 60).", reply_markup=cancel_kb)
+            return
+        kwargs["default_serving_g"] = serv
+    else:
+        await state.clear()
+        await message.answer("Неизвестное поле редактирования.")
+        return
+
+    res = await repo.update_user_food_product(db, int(user["id"]), pid, **kwargs)
+    if not res.get("ok"):
+        err = res.get("error")
+        if err == "duplicate_name":
+            await message.answer(
+                "У тебя уже есть этикетка с таким названием. Укажи другое имя или удали дубль.",
+                reply_markup=cancel_kb,
+            )
+            return
+        await state.clear()
+        await message.answer("Не удалось обновить этикетку.")
+        return
+
+    await state.clear()
+    card_text, card_kb = render_label_card(res["product"], page=page)
+    await message.answer(f"✅ Этикетка обновлена!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_del_ask:"))
+async def kbju_label_del_ask_cb(callback: types.CallbackQuery, db) -> None:
+    parts = (callback.data or "").split(":")
+    try:
+        pid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    product = await repo.get_user_food_product_by_id(db, int(user["id"]), pid)
+    if not product:
+        await callback.answer("Этикетка уже удалена.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"kbju:label_del_do:{pid}:{page}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"kbju:label_view:{pid}:{page}"),
+        ]
+    ])
+    await safe_edit(
+        callback.message,
+        f"🗑 <b>Удалить этикетку «{_h(product['title'])}»?</b>\n"
+        "Старые записи в дневнике КБЖУ останутся на месте, но этот шаблон больше не будет подставляться автоматически.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_del_do:"))
+async def kbju_label_del_do_cb(callback: types.CallbackQuery, db) -> None:
+    parts = (callback.data or "").split(":")
+    try:
+        pid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+    except (IndexError, ValueError):
+        await callback.answer("Этикетка не найдена.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Этот раздел скрыт в режиме «Ученик».", show_alert=True)
+        return
+    deleted = await repo.delete_user_food_product(db, int(user["id"]), pid)
+    text, kb = await render_labels_list(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer("Этикетка удалена 🗑" if deleted else "Уже удалена")

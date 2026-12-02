@@ -3704,6 +3704,22 @@ def _html_to_plain_text(html_text: str, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
+def parse_recipe_ingredients_text(raw_text: str) -> List[Dict[str, Any]]:
+    """Разобрать список ингредиентов рецепта (по строкам или через ';') в структурированный массив."""
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return []
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) == 1 and ";" in lines[0]:
+        lines = [p.strip() for p in lines[0].split(";") if p.strip()]
+    out: List[Dict[str, Any]] = []
+    for item in lines:
+        parsed = _parse_recipe_ingredient_line(item)
+        if parsed:
+            out.append(parsed)
+    return out
+
+
 def _clean_captured_recipe_text(raw_text: str) -> str:
     txt = (raw_text or "").strip()
     txt = re.sub(

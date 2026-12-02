@@ -1099,6 +1099,108 @@ def _parse_label_math_offline(raw_text: str, title_hint: str = "") -> Optional[D
     }
 
 
+def parse_label_macros_text(raw_text: str) -> Optional[Dict[str, float]]:
+    """Разобрать КБЖУ на 100 г ('240 ккал б12 ж8 у30' или '240 12 8 30')."""
+    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    if not text:
+        return None
+    low = text.casefold().replace("ё", "е")
+    # Убираем маркер 'на 100 г/мл', чтобы не мешал разбору чисел
+    clean = _PER_100_MARKER_RE.sub(" ", low)
+    clean = re.sub(r"\s+", " ", clean).strip()
+
+    kcal_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ккал|kcal|калл|килокалор[а-я]*|калор[а-я]*)\b", clean)
+    p_m = re.search(r"\b(?:бел(?:ок|к[а-я]*)|б|p)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
+    f_m = re.search(r"\b(?:жир[а-я]*|ж|f)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
+    c_m = re.search(r"\b(?:углев[а-я]*|у|c)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
+
+    if kcal_m and (p_m or f_m or c_m):
+        k100 = float(kcal_m.group(1).replace(",", "."))
+        p100 = float(p_m.group(1).replace(",", ".")) if p_m else 0.0
+        f100 = float(f_m.group(1).replace(",", ".")) if f_m else 0.0
+        c100 = float(c_m.group(1).replace(",", ".")) if c_m else 0.0
+    elif kcal_m:
+        k100 = float(kcal_m.group(1).replace(",", "."))
+        p100 = round(k100 * 0.20 / 4.0, 1)
+        f100 = round(k100 * 0.28 / 9.0, 1)
+        c100 = round(k100 * 0.52 / 4.0, 1)
+    else:
+        nums = [float(m.group(1).replace(",", ".")) for m in re.finditer(r"(\d+(?:[.,]\d+)?)", clean)]
+        if len(nums) != 4:
+            return None
+        k100, p100, f100, c100 = nums
+
+    if not (5.0 <= k100 <= 950.0):
+        return None
+    if any(x < 0.0 or x > 100.0 for x in (p100, f100, c100)):
+        return None
+    return {
+        "kcal": round(k100, 1),
+        "protein_g": round(p100, 1),
+        "fat_g": round(f100, 1),
+        "carbs_g": round(c100, 1),
+    }
+
+
+def parse_manual_food_label(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Разобрать ручной ввод личной этикетки: название, бренд, КБЖУ на 100 г и порцию."""
+    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    if not text:
+        return None
+
+    serving_g = 100.0
+    work = text
+    # Ищем явную порцию ("порция 60 г", "| 60 г", "(60 г)", ", 60 г" в конце)
+    serv_patterns = (
+        rf"(?iu)(?:,|\||;|\s)?\b(?:порц(?:ия|ии)?|шт(?:ука)?|батончик|упаковка)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b",
+        rf"(?iu)\(\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\s*\)",
+        rf"(?iu)(?:\||,|;)\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b\s*$",
+    )
+    for pat in serv_patterns:
+        m_s = re.search(pat, work)
+        if m_s:
+            serving_g = float(m_s.group(1).replace(",", "."))
+            work = (work[: m_s.start()] + " " + work[m_s.end() :]).strip()
+            break
+    serving_g = round(max(5.0, min(2000.0, serving_g)), 1)
+
+    # Разделяем название и блок КБЖУ
+    split_match = (
+        re.search(r"(?iu)(?:,|\||;|—|–|-)?\s*\bна\s*100\s*(?:г|гр|мл|g|ml)\b", work)
+        or re.search(r"(?:\||—|–)", work)
+        or re.search(r"(?iu)(?:^|[\s,;])(?=\d+(?:[.,]\d+)?\s*(?:ккал|kcal|калл))", work)
+        or re.search(r"(?=\b\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\b)", work)
+    )
+    if not split_match:
+        return None
+
+    title_raw = work[: split_match.start()].strip(" ,;|—–-")
+    macro_part = work[split_match.start() :].lstrip(" ,;|—–-")
+    per_100g = parse_label_macros_text(macro_part)
+    if not per_100g:
+        return None
+
+    brand = ""
+    m_brand = re.search(r"\(([^()]{2,40})\)", title_raw)
+    if m_brand:
+        cand = m_brand.group(1).strip()
+        if not re.match(r"^\d+(?:[.,]\d+)?\s*[а-яa-z]*$", cand, re.IGNORECASE):
+            brand = cand[:60]
+            title_raw = (title_raw[: m_brand.start()] + " " + title_raw[m_brand.end() :]).strip()
+
+    clean_title = re.sub(r"\s+", " ", title_raw).strip(" ,;|—–-")
+    if len(clean_title) < 2:
+        return None
+    name_key = nutrition_web.normalize_food_query(clean_title) or clean_title.casefold()
+    return {
+        "title": clean_title[:80],
+        "brand": brand,
+        "name_key": name_key,
+        "per_100g": per_100g,
+        "default_serving_g": serving_g,
+    }
+
+
 _ZERO_CAL_EXPLICIT_RE = re.compile(
     r"(?iu)(?:\bбез\s+калор\w*|\bноль\s+калор\w*|\b0\s*(?:ккал|kcal|калор\w*)|\bzero\s*kcal\b)"
 )

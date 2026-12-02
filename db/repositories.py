@@ -6182,6 +6182,8 @@ def _user_recipe_row_to_dict(row: Any) -> Dict[str, Any]:
     out = {
         "id": str(d.get("recipe_key") or ""),
         "db_id": int(d["id"]) if d.get("id") is not None else None,
+        "owner_id": int(d["user_id"]) if d.get("user_id") is not None else None,
+        "household_id": int(d["household_id"]) if d.get("household_id") is not None else None,
         "title": str(d.get("title") or ""),
         "desc": str(d.get("desc") or ""),
         "tags": [str(t) for t in _decode_recipe_json_list(d.get("tags_json")) if str(t).strip()],
@@ -6357,21 +6359,142 @@ async def get_user_recipe_by_key(
     return _user_recipe_row_to_dict(row) if row else None
 
 
+async def update_user_recipe_fields(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    recipe_key: str,
+    *,
+    title: Optional[str] = None,
+    desc: Optional[str] = None,
+    time_minutes: Optional[int] = None,
+    base_servings: Optional[int] = None,
+    tags: Optional[List[str]] = None,
+    ingredients: Optional[List[Dict[str, Any]]] = None,
+    steps: Optional[List[str]] = None,
+    nutrition: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Обновить поля личного рецепта (строго для автора user_id) и синхронизировать meal_plans."""
+    key = str(recipe_key or "").strip()
+    if not key:
+        return None
+    cur = await conn.execute(
+        "SELECT * FROM user_recipes WHERE user_id = ? AND recipe_key = ?",
+        (int(user_id), key),
+    )
+    existing_row = await cur.fetchone()
+    if not existing_row:
+        return None
+    existing = row_to_dict(existing_row)
+    now = utc_now_str()
+
+    new_title = (
+        str(title).strip()[:80]
+        if title is not None and str(title).strip()
+        else str(existing.get("title") or "Рецепт")
+    )
+    new_desc = str(desc).strip() if desc is not None else str(existing.get("desc") or "")
+    new_time = (
+        max(1, min(360, int(time_minutes)))
+        if time_minutes is not None
+        else max(1, int(existing.get("time_minutes") or 20))
+    )
+    new_serv = (
+        max(1, min(12, int(base_servings)))
+        if base_servings is not None
+        else max(1, int(existing.get("base_servings") or 2))
+    )
+    new_tags_json = (
+        json.dumps([str(t).strip() for t in tags if str(t).strip()], ensure_ascii=False)
+        if tags is not None
+        else str(existing.get("tags_json") or "[]")
+    )
+    new_ing_json = (
+        json.dumps(
+            [i for i in ingredients if isinstance(i, dict) and str(i.get("name") or "").strip()],
+            ensure_ascii=False,
+        )
+        if ingredients is not None
+        else str(existing.get("ingredients_json") or "[]")
+    )
+    new_steps_json = (
+        json.dumps([str(s).strip() for s in steps if str(s).strip()], ensure_ascii=False)
+        if steps is not None
+        else str(existing.get("steps_json") or "[]")
+    )
+    if nutrition is not None:
+        new_nutr_json = json.dumps(nutrition, ensure_ascii=False) if isinstance(nutrition, dict) and nutrition else ""
+    elif ingredients is not None or base_servings is not None:
+        # Сброс кешированного КБЖУ при изменении состава или базовых порций
+        new_nutr_json = ""
+    else:
+        new_nutr_json = str(existing.get("nutrition_json") or "")
+
+    await conn.execute(
+        """
+        UPDATE user_recipes
+        SET title = ?, desc = ?, tags_json = ?, time_minutes = ?, base_servings = ?,
+            ingredients_json = ?, steps_json = ?, nutrition_json = ?, updated_at = ?
+        WHERE user_id = ? AND recipe_key = ?
+        """,
+        (
+            new_title,
+            new_desc,
+            new_tags_json,
+            new_time,
+            new_serv,
+            new_ing_json,
+            new_steps_json,
+            new_nutr_json,
+            now,
+            int(user_id),
+            key,
+        ),
+    )
+    hid = existing.get("household_id")
+    await conn.execute(
+        """
+        UPDATE meal_plans
+        SET title = ?, time_minutes = ?, updated_at = ?
+        WHERE recipe_id = ? AND status = 'planned'
+          AND (user_id = ? OR (? IS NOT NULL AND household_id = ?))
+        """,
+        (new_title, new_time, now, key, int(user_id), hid, hid),
+    )
+    await conn.commit()
+    return await get_user_recipe_by_key(conn, int(user_id), key)
+
+
 async def delete_user_recipe_by_key(
     conn: aiosqlite.Connection,
     user_id: int,
     recipe_key: str,
 ) -> bool:
-    """Удалить личный рецепт пользователя."""
+    """Удалить личный рецепт автора и очистить незакрытые запланированные слоты meal_plans."""
     key = str(recipe_key or "").strip()
     if not key:
         return False
+    cur_meta = await conn.execute(
+        "SELECT household_id FROM user_recipes WHERE user_id = ? AND recipe_key = ?",
+        (int(user_id), key),
+    )
+    meta = await cur_meta.fetchone()
+    hid = meta["household_id"] if meta else None
     cur = await conn.execute(
         "DELETE FROM user_recipes WHERE user_id = ? AND recipe_key = ?",
-        (user_id, key),
+        (int(user_id), key),
     )
+    deleted = (cur.rowcount or 0) > 0
+    if deleted:
+        await conn.execute(
+            """
+            DELETE FROM meal_plans
+            WHERE recipe_id = ? AND status = 'planned'
+              AND (user_id = ? OR (? IS NOT NULL AND household_id = ?))
+            """,
+            (key, int(user_id), hid, hid),
+        )
     await conn.commit()
-    return (cur.rowcount or 0) > 0
+    return deleted
 
 
 # --- Personal КБЖУ Meal Logs (strictly user-private) ---
@@ -6882,6 +7005,155 @@ async def find_user_food_product(
         "source": "my_label",
         "source_url": "",
     }
+
+
+def _user_food_product_row_to_dict(row: Any) -> Dict[str, Any]:
+    d = row_to_dict(row)
+    try:
+        per_100 = json.loads(d.get("per_100g_json") or "{}")
+    except Exception:
+        per_100 = {}
+    if not isinstance(per_100, dict):
+        per_100 = {}
+    clean_100 = {
+        "kcal": round(float(per_100.get("kcal") or 0.0), 1),
+        "protein_g": round(float(per_100.get("protein_g") or per_100.get("protein") or 0.0), 1),
+        "fat_g": round(float(per_100.get("fat_g") or per_100.get("fat") or 0.0), 1),
+        "carbs_g": round(float(per_100.get("carbs_g") or per_100.get("carbs") or 0.0), 1),
+    }
+    return {
+        "id": int(d["id"]),
+        "user_id": int(d["user_id"]),
+        "owner_id": int(d["user_id"]),
+        "name_key": str(d.get("name_key") or ""),
+        "title": str(d.get("title") or ""),
+        "brand": str(d.get("brand") or ""),
+        "per_100g": clean_100,
+        "default_serving_g": round(max(1.0, float(d.get("default_serving_g") or 100.0)), 1),
+        "source": str(d.get("source") or "label"),
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+async def list_user_food_products(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """Вернуть список личных сохранённых этикеток пользователя."""
+    cur = await conn.execute(
+        """
+        SELECT * FROM user_food_products
+        WHERE user_id = ?
+        ORDER BY datetime(updated_at) DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (int(user_id), max(1, int(limit or 100)), max(0, int(offset or 0))),
+    )
+    return [_user_food_product_row_to_dict(r) for r in await cur.fetchall()]
+
+
+async def get_user_food_product_by_id(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    product_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Получить личную этикетку пользователя по ID (строго с проверкой user_id)."""
+    cur = await conn.execute(
+        "SELECT * FROM user_food_products WHERE user_id = ? AND id = ?",
+        (int(user_id), int(product_id)),
+    )
+    row = await cur.fetchone()
+    return _user_food_product_row_to_dict(row) if row else None
+
+
+async def update_user_food_product(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    product_id: int,
+    *,
+    title: Optional[str] = None,
+    brand: Optional[str] = None,
+    per_100g: Optional[Dict[str, Any]] = None,
+    default_serving_g: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Обновить поля личной этикетки пользователя с проверкой владельца и уникальности ключа."""
+    uid = int(user_id)
+    pid = int(product_id)
+    existing = await get_user_food_product_by_id(conn, uid, pid)
+    if not existing:
+        return {"ok": False, "error": "not_found"}
+
+    new_title = str(existing["title"])
+    new_key = str(existing["name_key"])
+    if title is not None:
+        cleaned_title = str(title or "").strip()[:80]
+        new_key = _norm_food_key(cleaned_title)
+        if not cleaned_title or not new_key:
+            return {"ok": False, "error": "invalid_title"}
+        dup_cur = await conn.execute(
+            "SELECT id FROM user_food_products WHERE user_id = ? AND name_key = ? AND id <> ?",
+            (uid, new_key, pid),
+        )
+        if await dup_cur.fetchone():
+            return {"ok": False, "error": "duplicate_name"}
+        new_title = cleaned_title
+
+    new_brand = str(brand).strip()[:60] if brand is not None else str(existing.get("brand") or "")
+    if per_100g is not None:
+        k100 = round(float(per_100g.get("kcal") or 0.0), 1)
+        new_100 = {
+            "kcal": k100,
+            "protein_g": round(float(per_100g.get("protein_g") or per_100g.get("protein") or 0.0), 1),
+            "fat_g": round(float(per_100g.get("fat_g") or per_100g.get("fat") or 0.0), 1),
+            "carbs_g": round(float(per_100g.get("carbs_g") or per_100g.get("carbs") or 0.0), 1),
+        }
+    else:
+        new_100 = dict(existing.get("per_100g") or {})
+
+    new_serv = (
+        round(max(5.0, min(2000.0, float(default_serving_g))), 1)
+        if default_serving_g is not None
+        else float(existing.get("default_serving_g") or 100.0)
+    )
+    now = utc_now_str()
+    await conn.execute(
+        """
+        UPDATE user_food_products
+        SET name_key = ?, title = ?, brand = ?, per_100g_json = ?, default_serving_g = ?, updated_at = ?
+        WHERE user_id = ? AND id = ?
+        """,
+        (
+            new_key,
+            new_title,
+            new_brand,
+            json.dumps(new_100, ensure_ascii=False),
+            new_serv,
+            now,
+            uid,
+            pid,
+        ),
+    )
+    await conn.commit()
+    updated = await get_user_food_product_by_id(conn, uid, pid)
+    return {"ok": True, "product": updated}
+
+
+async def delete_user_food_product(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    product_id: int,
+) -> bool:
+    """Удалить личную этикетку пользователя (строго по user_id)."""
+    cur = await conn.execute(
+        "DELETE FROM user_food_products WHERE user_id = ? AND id = ?",
+        (int(user_id), int(product_id)),
+    )
+    await conn.commit()
+    return (cur.rowcount or 0) > 0
 
 
 async def count_user_food_products(conn: aiosqlite.Connection, user_id: int) -> int:

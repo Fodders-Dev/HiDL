@@ -13,9 +13,10 @@ STUDENT_BLOCKED_COMMANDS = {
     "/finance_tips", "/paperwork", "/spent", "/spent_week", "/bills", "/finance",
     "/budget_set", "/budget_cat", "/zones", "/supplies", "/fridge", "/mealplan",
     "/kitchen", "/home_plan", "/home_audit", "/home_audit_setup", "/vitamins_info",
+    "/kbju", "/eat", "/addrecipe",
 }
 STUDENT_BLOCKED_CALLBACKS = (
-    "home:", "money:", "food:", "kitchen:", "pantry:", "meds:", "ask_mom:",
+    "home:", "money:", "food:", "kitchen:", "pantry:", "kbju:", "meds:", "ask_mom:",
     "home_supplies:", "zones:", "hweek:", "supplies:", "zone:", "med:", "limit:",
     "meal:", "shop:", "cook:", "ask:", "medtake:", "medskip:", "medsched:",
     "supply:", "hall:", "cl2:", "reg:", "recipe:", "quick:", "care:",

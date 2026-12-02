@@ -217,6 +217,10 @@ class RecipeImportState(StatesGroup):
     waiting_input = State()
     confirm = State()
 
+
+class RecipeEditState(StatesGroup):
+    waiting_input = State()
+
 # --- HELPERS ---
 def _h(value: object) -> str:
     return _html_escape(str(value or ""))
@@ -968,6 +972,7 @@ def _render_recipe_card_payload(
     page: int,
     adapted_id: Optional[str] = None,
     substitutions: Optional[List[Dict[str, Any]]] = None,
+    viewer_user_id: Optional[int] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Сформировать текст и клавиатуру карточки рецепта (обычного или адаптированного под холодильник)."""
     rid = str(recipe.get("adapted_from_id") or recipe.get("id") or "")
@@ -1090,6 +1095,15 @@ def _render_recipe_card_payload(
                 InlineKeyboardButton(text=f"🛒 Докупить ({len(missing)})", callback_data=f"kitchen:add_miss:{rid}:{servings}")
             )
         rows.append(action_row)
+        if (
+            bool(recipe.get("is_user_recipe"))
+            and viewer_user_id is not None
+            and int(recipe.get("owner_id") or 0) == int(viewer_user_id)
+        ):
+            rows.append([
+                InlineKeyboardButton(text="✏️ Править", callback_data=f"kitchen:ur_edit:{rid}:{servings}:{category}:{page}"),
+                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kitchen:ur_del_ask:{rid}:{servings}:{category}:{page}"),
+            ])
         rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1115,10 +1129,319 @@ async def view_recipe(callback: types.CallbackQuery, db):
         int(user["id"]), recipe, kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings)
     )
     text, kb = _render_recipe_card_payload(
-        recipe, pantry, servings=servings, category=category, page=page
+        recipe, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
     )
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+async def _get_owned_user_recipe(
+    db, user: Dict[str, Any], rid: str
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if is_student_mode(user):
+        return None, "Раздел рецептов скрыт в режиме «Ученик»."
+    rec = await repo.get_user_recipe_by_key(db, int(user["id"]), rid)
+    if not rec:
+        return None, "Рецепт не найден или уже удалён."
+    if not bool(rec.get("is_user_recipe")) or int(rec.get("owner_id") or 0) != int(user["id"]):
+        return None, "Редактировать и удалять может только автор рецепта."
+    return rec, None
+
+
+def _render_user_recipe_edit_menu(
+    rec: Dict[str, Any],
+    *,
+    rid: str,
+    servings: int,
+    category: str,
+    page: int,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    ing_cnt = len(rec.get("ingredients") or [])
+    step_cnt = len(rec.get("steps") or [])
+    text = (
+        f"✏️ <b>Редактирование рецепта</b>\n"
+        f"<b>{_h(rec.get('title'))}</b>\n\n"
+        f"• ⏱ Время: {int(rec.get('time_minutes') or 20)} мин\n"
+        f"• 🍽 Базовых порций: {int(rec.get('base_servings') or 2)}\n"
+        f"• 🧾 Ингредиентов: {ing_cnt}\n"
+        f"• 👩‍🍳 Шагов: {step_cnt}\n\n"
+        "Выбери, что изменить:"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📝 Название", callback_data=f"kitchen:ur_ef:title:{rid}:{servings}:{category}:{page}"),
+            InlineKeyboardButton(text="⏱ Время", callback_data=f"kitchen:ur_ef:time:{rid}:{servings}:{category}:{page}"),
+        ],
+        [
+            InlineKeyboardButton(text="🍽 Порции", callback_data=f"kitchen:ur_ef:serv:{rid}:{servings}:{category}:{page}"),
+            InlineKeyboardButton(text="🧾 Ингредиенты", callback_data=f"kitchen:ur_ef:ing:{rid}:{servings}:{category}:{page}"),
+        ],
+        [
+            InlineKeyboardButton(text="👩‍🍳 Шаги", callback_data=f"kitchen:ur_ef:steps:{rid}:{servings}:{category}:{page}"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ К рецепту", callback_data=f"kitchen:cook_view:{rid}:{servings}:{category}:{page}"),
+        ],
+    ])
+    return text, kb
+
+
+_RECIPE_EDIT_PROMPTS = {
+    "title": (
+        "📝 Пришли <b>новое название рецепта</b> (от 2 до 80 символов), например:\n"
+        "<code>Веганская лазанья с тофу</code>"
+    ),
+    "time": (
+        "⏱ Пришли <b>время приготовления в минутах</b> (от 1 до 360), например:\n"
+        "<code>35</code>"
+    ),
+    "serv": (
+        "🍽 Пришли <b>базовое количество порций</b> (от 1 до 12), например:\n"
+        "<code>4</code>"
+    ),
+    "ing": (
+        "🧾 Пришли <b>список ингредиентов с новой строки</b>, например:\n"
+        "<code>Тофу 300 г\nЛисты лазаньи 250 г\nОвсяное молоко 300 мл</code>"
+    ),
+    "steps": (
+        "👩‍🍳 Пришли <b>шаги приготовления с новой строки</b>, например:\n"
+        "<code>1. Обжарь лук и тофу\n2. Залей соусом и запекай 25 минут</code>"
+    ),
+}
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:ur_edit:"))
+async def user_recipe_edit_menu_cb(callback: types.CallbackQuery, state: FSMContext, db):
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    rid = parts[2] if len(parts) > 2 else ""
+    servings = _safe_int(parts[3], 2) if len(parts) > 3 else 2
+    category = parts[4] if len(parts) > 4 else "mine"
+    page = _safe_int(parts[5], 0) if len(parts) > 5 else 0
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    rec, err = await _get_owned_user_recipe(db, user, rid)
+    if err or not rec:
+        await _safe_answer_callback(callback, err or "Рецепт не найден.", show_alert=True)
+        return
+    text, kb = _render_user_recipe_edit_menu(
+        rec, rid=rid, servings=servings, category=category, page=page
+    )
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await _safe_answer_callback(callback)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:ur_ef:"))
+async def user_recipe_edit_field_start_cb(callback: types.CallbackQuery, state: FSMContext, db):
+    parts = (callback.data or "").split(":")
+    field = parts[2] if len(parts) > 2 else ""
+    rid = parts[3] if len(parts) > 3 else ""
+    servings = _safe_int(parts[4], 2) if len(parts) > 4 else 2
+    category = parts[5] if len(parts) > 5 else "mine"
+    page = _safe_int(parts[6], 0) if len(parts) > 6 else 0
+    if field not in _RECIPE_EDIT_PROMPTS:
+        await _safe_answer_callback(callback, "Неизвестное поле.", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    rec, err = await _get_owned_user_recipe(db, user, rid)
+    if err or not rec:
+        await _safe_answer_callback(callback, err or "Рецепт не найден.", show_alert=True)
+        return
+    await state.set_state(RecipeEditState.waiting_input)
+    await state.update_data(
+        ur_edit_rid=rid,
+        ur_edit_field=field,
+        ur_edit_servings=servings,
+        ur_edit_category=category,
+        ur_edit_page=page,
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="❌ Отмена",
+            callback_data=f"kitchen:ur_edit_cancel:{rid}:{servings}:{category}:{page}",
+        )
+    ]])
+    await callback.message.answer(
+        f"✏️ <b>{_h(rec.get('title'))}</b>\n\n{_RECIPE_EDIT_PROMPTS[field]}",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await _safe_answer_callback(callback)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:ur_edit_cancel:"))
+async def user_recipe_edit_cancel_cb(callback: types.CallbackQuery, state: FSMContext, db):
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    rid = parts[2] if len(parts) > 2 else ""
+    servings = _safe_int(parts[3], 2) if len(parts) > 3 else 2
+    category = parts[4] if len(parts) > 4 else "mine"
+    page = _safe_int(parts[5], 0) if len(parts) > 5 else 0
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    rec = await kitchen_ai.get_recipe_for_user(db, user["id"], rid)
+    if not rec:
+        await safe_edit(callback.message, "Отменила.", reply_markup=None)
+        await _safe_answer_callback(callback, "Отменено")
+        return
+    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    text, kb = _render_recipe_card_payload(
+        rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+    )
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await _safe_answer_callback(callback, "Отменено")
+
+
+@router.message(RecipeEditState.waiting_input, lambda m: bool(m.text and not m.text.startswith("/")))
+async def user_recipe_edit_input_msg(message: types.Message, state: FSMContext, db):
+    data = await state.get_data()
+    rid = str(data.get("ur_edit_rid") or "")
+    field = str(data.get("ur_edit_field") or "")
+    servings = int(data.get("ur_edit_servings") or 2)
+    category = str(data.get("ur_edit_category") or "mine")
+    page = int(data.get("ur_edit_page") or 0)
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+
+    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="❌ Отмена",
+            callback_data=f"kitchen:ur_edit_cancel:{rid}:{servings}:{category}:{page}",
+        )
+    ]])
+    if _is_cancel_text(message.text):
+        await state.clear()
+        rec = await kitchen_ai.get_recipe_for_user(db, user["id"], rid)
+        if rec:
+            pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+            text, kb = _render_recipe_card_payload(
+                rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+            )
+            await message.answer(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await message.answer("Отменила.", reply_markup=kitchen_main_keyboard())
+        return
+
+    rec, err = await _get_owned_user_recipe(db, user, rid)
+    if err or not rec:
+        await state.clear()
+        await message.answer(err or "Рецепт не найден.", reply_markup=kitchen_main_keyboard())
+        return
+
+    raw = (message.text or "").strip()
+    kwargs: Dict[str, Any] = {}
+    if field == "title":
+        clean_title = re.sub(r"\s+", " ", raw).strip(" «»\"")
+        if len(clean_title) < 2 or len(clean_title) > 80:
+            await message.answer("Название должно быть от 2 до 80 символов.", reply_markup=cancel_kb)
+            return
+        kwargs["title"] = clean_title
+    elif field == "time":
+        m_num = re.search(r"(\d+)", raw)
+        mins = int(m_num.group(1)) if m_num else 0
+        if not (1 <= mins <= 360):
+            await message.answer("Укажи число минут от 1 до 360 (например: 35).", reply_markup=cancel_kb)
+            return
+        kwargs["time_minutes"] = mins
+    elif field == "serv":
+        m_num = re.search(r"(\d+)", raw)
+        new_serv = int(m_num.group(1)) if m_num else 0
+        if not (1 <= new_serv <= 12):
+            await message.answer("Укажи число порций от 1 до 12 (например: 4).", reply_markup=cancel_kb)
+            return
+        kwargs["base_servings"] = new_serv
+        servings = new_serv
+    elif field == "ing":
+        ings = kitchen_ai.parse_recipe_ingredients_text(raw)
+        if not ings:
+            await message.answer(
+                "Не удалось распознать ингредиенты. Напиши каждый с новой строки, например:\n"
+                "<code>Тофу 300 г\nОвсяное молоко 250 мл</code>",
+                reply_markup=cancel_kb,
+                parse_mode="HTML",
+            )
+            return
+        kwargs["ingredients"] = ings
+    elif field == "steps":
+        steps = [
+            re.sub(r"^(?:\d+[.)]|[•\-\*])\s*", "", re.sub(r"\s+", " ", ln).strip()).strip()
+            for ln in raw.splitlines()
+            if ln.strip()
+        ]
+        steps = [s for s in steps if s]
+        if not steps:
+            await message.answer("Напиши хотя бы 1 шаг приготовления.", reply_markup=cancel_kb)
+            return
+        kwargs["steps"] = steps
+    else:
+        await state.clear()
+        await message.answer("Неизвестное поле редактирования.", reply_markup=kitchen_main_keyboard())
+        return
+
+    updated = await repo.update_user_recipe_fields(db, int(user["id"]), rid, **kwargs)
+    await state.clear()
+    if not updated:
+        await message.answer("Не удалось обновить рецепт (возможно, нет прав автора).", reply_markup=kitchen_main_keyboard())
+        return
+    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    card_text, card_kb = _render_recipe_card_payload(
+        updated, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+    )
+    await message.answer(f"✅ Рецепт обновлён!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:ur_del_ask:"))
+async def user_recipe_delete_ask_cb(callback: types.CallbackQuery, db):
+    parts = (callback.data or "").split(":")
+    rid = parts[2] if len(parts) > 2 else ""
+    servings = _safe_int(parts[3], 2) if len(parts) > 3 else 2
+    category = parts[4] if len(parts) > 4 else "mine"
+    page = _safe_int(parts[5], 0) if len(parts) > 5 else 0
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    rec, err = await _get_owned_user_recipe(db, user, rid)
+    if err or not rec:
+        await _safe_answer_callback(callback, err or "Рецепт не найден.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"kitchen:ur_del_do:{rid}:{category}:{page}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"kitchen:cook_view:{rid}:{servings}:{category}:{page}"),
+        ]
+    ])
+    await safe_edit(
+        callback.message,
+        f"🗑 <b>Удалить рецепт «{_h(rec.get('title'))}»?</b>\n"
+        "Он исчезнет из «Моих рецептов» и из незакрытых слотов меню на 3 дня.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await _safe_answer_callback(callback)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:ur_del_do:"))
+async def user_recipe_delete_do_cb(callback: types.CallbackQuery, db):
+    parts = (callback.data or "").split(":")
+    rid = parts[2] if len(parts) > 2 else ""
+    category = parts[3] if len(parts) > 3 else "mine"
+    page = _safe_int(parts[4], 0) if len(parts) > 4 else 0
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "Раздел рецептов скрыт в режиме «Ученик».", show_alert=True)
+        return
+    rec = await repo.get_user_recipe_by_key(db, int(user["id"]), rid)
+    if rec and int(rec.get("owner_id") or 0) != int(user["id"]):
+        await _safe_answer_callback(callback, "Редактировать и удалять может только автор рецепта.", show_alert=True)
+        return
+    deleted = await repo.delete_user_recipe_by_key(db, int(user["id"]), rid)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="⭐ Мои рецепты", callback_data=f"kitchen:recipes_cat:{category}:{page}"),
+            InlineKeyboardButton(text="⬅️ Меню кухни", callback_data="kitchen:main"),
+        ]
+    ])
+    if deleted:
+        await safe_edit(callback.message, "🗑 Рецепт удалён.", reply_markup=kb)
+        await _safe_answer_callback(callback, "Удалено")
+    else:
+        await safe_edit(callback.message, "Рецепт уже удалён 👌", reply_markup=kb)
+        await _safe_answer_callback(callback, "Уже удалён")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("kitchen:adapt:"))
@@ -1160,7 +1483,7 @@ async def adapt_recipe_cb(callback: types.CallbackQuery, db):
     if res.get("already_complete"):
         pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
         text, kb = _render_recipe_card_payload(
-            res["orig_recipe"], pantry, servings=servings, category=category, page=page
+            res["orig_recipe"], pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
         )
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         return
