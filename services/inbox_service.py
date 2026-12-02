@@ -22,8 +22,10 @@ from services import (
     fitness_nutrition,
     karma_service,
     kitchen_ai,
+    life_vault_service,
     pulse_service,
     stt,
+    wardrobe_service,
 )
 from services.inbox_parser import (
     InboxParseResult,
@@ -80,6 +82,7 @@ class InboxProcessOutcome:
     used_llm: bool = False
     reply_text: str = ""
     reply_markup: Optional[InlineKeyboardMarkup] = None
+    media_file_ids: list[str] = field(default_factory=list)
 
 
 def _esc(value: Any) -> str:
@@ -2230,6 +2233,58 @@ async def _build_query_response(
             {"query_type": "hidden_household"},
         )
     if qt == "today":
+        if not is_student_mode(user) and re.search(
+            r"(?iu)\b(?:завтрак\w*|поесть|съесть|покушать|приготов\w*|холодильник\w*|из\s+того\s+что\s+(?:есть\s+)?дома)\b",
+            raw_text or "",
+        ):
+            now = now_utc or datetime.datetime.utcnow()
+            tz = user.get("timezone") or "UTC"
+            d_today = local_date_str(now, tz)
+            uid_i = int(user["id"])
+            events = await calendar_service.get_unified_events_range(db, uid_i, d_today, d_today)
+            plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid_i, d_today))
+            open_tasks = [t for t in plan_items if not t.get("done")]
+            meal_slot = "breakfast" if "завтрак" in (raw_text or "").casefold() else "normal"
+            picked = await kitchen_ai.suggest_meals_now(
+                db,
+                user,
+                meal_slot=(meal_slot if meal_slot == "breakfast" else None),
+                limit=2,
+                now_utc=now,
+            )
+            lines = [f"☀️ <b>Утренний брифинг на {format_date_display(d_today)}</b>"]
+            if events:
+                lines.append("\n🗓 <b>Встречи и слоты:</b>")
+                for ev in events[:5]:
+                    when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
+                    lines.append(f"• {when} — {_esc(ev.get('title'))}")
+            if open_tasks:
+                lines.append(f"\n🎯 <b>Главное по плану ({len(open_tasks)} откр.):</b>")
+                for t in open_tasks[:3]:
+                    lines.append(f"• {'❗️ ' if t.get('is_important') else ''}{_esc(t.get('title'))}")
+            elif not events:
+                lines.append("\n🗓 На сегодня свободный день и открытых задач пока нет.")
+
+            suggs = picked.get("suggestions") or []
+            slot_lbl = "На завтрак из холодильника" if meal_slot == "breakfast" else "Быстро поесть из холодильника"
+            if suggs:
+                lines.append(f"\n🍳 <b>{slot_lbl}:</b>")
+                for s in suggs:
+                    rec = s.get("recipe") or {}
+                    miss_n = len(s.get("missing") or [])
+                    miss_txt = "✅ всё дома" if miss_n == 0 else f"не хватает {miss_n}"
+                    lines.append(
+                        f"• <b>{_esc(rec.get('title'))}</b> · {int(rec.get('time_minutes') or 15)} мин ({miss_txt})"
+                    )
+            kb_rows: List[List[InlineKeyboardButton]] = [
+                [
+                    InlineKeyboardButton(text="📅 Полный /today", callback_data="today:menu"),
+                    InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
+                ],
+                [InlineKeyboardButton(text="❄️ Холодильник", callback_data="kitchen:fridge")],
+            ]
+            return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows), {"query_type": "today"}
+
         from utils.today import render_today
 
         txt, kb = await render_today(db, user)
@@ -2345,11 +2400,52 @@ async def _build_query_response(
         from handlers import kitchen
 
         items = rows_to_dicts(await repo.list_shopping_items(db, user["id"], scope="household"))
+        gap_query = bool(
+            re.search(
+                r"(?iu)(?:не\s+хвата|чего\s+(?:нет|мало)|докупить|на\s+(?:пару|ближайш\w+)\s+дн|заш[её]л\w*\s+в\s+магазин)",
+                raw_text or "",
+            )
+        )
+        lines: List[str] = []
+        if gap_query and not is_student_mode(user):
+            now = now_utc or datetime.datetime.utcnow()
+            tz = user.get("timezone") or "UTC"
+            d_today = local_date_str(now, tz)
+            pantry = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+            expired = [
+                str(p.get("name") or "")
+                for p in pantry
+                if p.get("expires_at") and str(p["expires_at"]) <= d_today and p.get("name")
+            ]
+            plan_view = await kitchen_ai.get_meal_plan_view(
+                db, user, days=2, start_date=d_today, auto_generate=False, now_utc=now
+            )
+            missing_names: List[str] = []
+            seen_miss: set[str] = set()
+            for m in plan_view.get("missing_shopping") or []:
+                nm = str(m.get("name") or "").strip()
+                key = nm.casefold()
+                if nm and key not in seen_miss:
+                    seen_miss.add(key)
+                    missing_names.append(nm)
+            lines.append("🛍 <b>Что стоит докупить в магазине (на 2 дня):</b>")
+            if missing_names:
+                lines.append("• 📅 По меню не хватает: " + ", ".join(_esc(x) for x in missing_names[:10]))
+            if expired:
+                lines.append(f"• ❌ Истекло / обновить ({len(expired)}): " + ", ".join(_esc(x) for x in expired[:6]))
+            if not missing_names and not expired:
+                lines.append("• ✅ По ближайшему меню и свежести холодильника всё ок.")
+            lines.append("")
+
         if not items:
-            text = "🛒 <b>Список покупок</b>\nПока пусто. Можешь просто написать или надиктовать, что купить."
+            if lines:
+                lines.append("🛒 <b>Список покупок</b> сейчас пуст — можешь надиктовать, что взять.")
+            else:
+                lines.append("🛒 <b>Список покупок</b>\nПока пусто. Можешь просто написать или надиктовать, что купить.")
+            text = "\n".join(lines)
         else:
             bought_cnt = sum(1 for i in items if i.get("is_bought"))
-            lines = [f"🛒 <b>Список покупок</b> (всего: {len(items)}, отмечено: {bought_cnt}):"]
+            lines.append(f"🛒 <b>Список покупок</b> (всего: {len(items)}, отмечено: {bought_cnt}):")
             for idx, it in enumerate(items[:15], 1):
                 mark = "✅" if it.get("is_bought") else "⭕️"
                 lines.append(
@@ -2485,6 +2581,77 @@ async def _build_query_response(
             ]
         )
         return chk["advice_html"], kb, {"query_type": "meal_check", "pending_id": pid}
+
+    if qt == "wardrobe":
+        if is_student_mode(user):
+            return (
+                "Режим «Ученик» сейчас сфокусирован на учёбе — раздел гардероба доступен в основном режиме.",
+                None,
+                {"query_type": "wardrobe"},
+            )
+        res = await wardrobe_service.suggest_daily_outfit(
+            db, user, occasion=raw_text, llm_client_instance=llm_client_instance, now_utc=now_utc
+        )
+        if not res.get("ok"):
+            err = res.get("error")
+            msg = (
+                "🧺 Все вещи сейчас в стирке! Отметь постиранные в Гардеробе."
+                if err == "laundry_only"
+                else "👗 В гардеробе пока нет вещей. Пришли фото одежды в чат с подписью «гардероб» или открой раздел."
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="➕ Добавить вещь", callback_data="wardrobe:add"),
+                        InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
+                    ],
+                ]
+            )
+            return msg, kb, {"query_type": "wardrobe"}
+
+        items = list(res["items"])
+        photo_ids = [
+            str(it["telegram_file_id"]) for it in items if str(it.get("telegram_file_id") or "").strip()
+        ][:6]
+        lines = [
+            f"✨ <b>Образ дня</b> ({_esc(res['weather']['label'])})",
+            _esc(res["reason"]),
+            "",
+        ]
+        for it in items:
+            c_emoji = wardrobe_service.WARDROBE_CAT_LABELS.get(it["category"], "👕").split(" ")[0]
+            ph_tag = " 📸" if it.get("telegram_file_id") else ""
+            lines.append(f"• {c_emoji} <b>{_esc(it['title'])}</b>{ph_tag}")
+        tok = "-".join(str(int(it["id"])) for it in items[:6])
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="👕 Надеваю это", callback_data=f"wardrobe:wear:{tok}"),
+                    InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"wardrobe:outfit_alt:{tok}"),
+                ],
+                [InlineKeyboardButton(text="👗 Открыть гардероб", callback_data="wardrobe:hub")],
+            ]
+        )
+        return "\n".join(lines), kb, {"query_type": "wardrobe", "media_file_ids": photo_ids}
+
+    if qt == "vault":
+        res = await life_vault_service.answer_vault_query(db, user, raw_text)
+        kind_hint = str(res.get("kind_hint") or "place")
+        rows_kb = [
+            [
+                InlineKeyboardButton(text="🧠 Открыть раздел", callback_data=f"vault:list:{kind_hint}:0"),
+                InlineKeyboardButton(text="🔎 Поиск", callback_data="vault:search"),
+            ],
+        ]
+        if not res.get("found"):
+            rows_kb.append([InlineKeyboardButton(text="➕ Запомнить сейчас", callback_data=f"vault:add:{kind_hint}")])
+        rows_kb.append([InlineKeyboardButton(text="🏠 Память дома", callback_data="vault:hub")])
+        top_fid = str(res.get("top_file_id") or "").strip()
+        return (
+            res["text"],
+            InlineKeyboardMarkup(inline_keyboard=rows_kb),
+            {"query_type": "vault", "media_file_ids": ([top_fid] if top_fid else [])},
+        )
 
     fallback_reply = _esc(parsed.reply_text) if parsed.reply_text else (
         "Не совсем поняла, где искать. Могу открыть план на сегодня или дневник."
@@ -2712,6 +2879,7 @@ async def _analyze_and_persist(
             used_llm=parsed.used_llm,
             reply_text=reply_text,
             reply_markup=reply_markup,
+            media_file_ids=list((query_meta or {}).get("media_file_ids") or []),
         )
 
     if parsed.intent == "chat" and not parsed.items:
@@ -2756,7 +2924,38 @@ async def _analyze_and_persist(
         llm_client_instance=llm_client_instance,
     )
     support_reply = parsed.reply_text
-    if parsed.intent == "support" and (not parsed.used_llm or not (support_reply or "").strip()):
+    if (
+        re.search(r"(?iu)(?:\bитог\w*|\bдень\s+был|\bподвест\w*\s+итог)", raw_text or "")
+        and re.search(r"(?iu)(?:\bна\s+завтра\b|\bприоритет\w*|\bглавн\w*\s+дел)", raw_text or "")
+    ):
+        d_today = local_date_str(now_utc, tz)
+        d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
+        tom_tasks = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_tomorrow)) if not t.get("done")]
+        if len(tom_tasks) < 3:
+            today_open = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_today)) if not t.get("done")]
+            seen_t = {str(t.get("title") or "").strip().casefold() for t in tom_tasks}
+            for t in today_open:
+                nm = str(t.get("title") or "").strip().casefold()
+                if nm and nm not in seen_t:
+                    tom_tasks.append(t)
+                    seen_t.add(nm)
+        tom_evs = await calendar_service.get_unified_events_range(db, uid, d_tomorrow, d_tomorrow)
+        prio_lines: List[str] = []
+        if tom_tasks:
+            prio_lines.append("На завтра предлагаю 3 фокуса из твоих дел:")
+            for idx, t in enumerate(tom_tasks[:3], 1):
+                prio_lines.append(f"{idx}. {t.get('title')}")
+        if tom_evs:
+            ev_s = ", ".join(
+                f"{e.get('start_time') or 'день'} {e.get('title')}" for e in tom_evs[:3]
+            )
+            prio_lines.append(f"По календарю завтра: {ev_s}.")
+        if prio_lines:
+            extra = "\n".join(prio_lines)
+            support_reply = f"{support_reply}\n\n{extra}".strip() if support_reply else extra
+            if parsed.intent != "support":
+                parsed.intent = "support"
+    elif parsed.intent == "support" and (not parsed.used_llm or not (support_reply or "").strip()):
         card = advice_service.pick_situational_advice(snapshot, raw_text)
         micro = str(card.get("micro_step") or "").strip()
         tone_line = str(card.get("selected_tone_text") or "").strip()

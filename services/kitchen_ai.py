@@ -115,7 +115,7 @@ _CANONICAL_ALIASES: List[Tuple[str, Tuple[str, ...]]] = [
     ("cucumber", ("огурец", "огурцы")),
     ("potato", ("картофель", "картошка")),
     ("zucchini", ("цукини", "кабачок", "кабачки")),
-    ("onion", ("лук",)),
+    ("onion", ("лук", "луковиц")),
     ("garlic", ("чеснок",)),
     ("carrot", ("морковь", "морковка")),
     ("cauliflower", ("цветная капуста",)),
@@ -531,6 +531,21 @@ def detect_recipe_prep_warning(recipe: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_PREPARED_DISH_MARKERS: Tuple[str, ...] = (
+    "блинчик", "блин", "пельмен", "вареник", "котлет", "наггетс",
+    "фрикадел", "сырник", "пирож", "шаурм", "сэндвич", "бутерброд",
+    "борщ", "пицц", "паштет", "йогурт", "батончик", "бургер",
+)
+
+
+def _has_prepared_dish_marker(text: str) -> str:
+    low = _clean_ing_text(text)
+    for marker in _PREPARED_DISH_MARKERS:
+        if marker in low:
+            return marker
+    return ""
+
+
 @lru_cache(maxsize=16384)
 def ingredients_match(name_a: str, name_b: str) -> bool:
     """Сопоставить два названия ингредиентов по синонимам и русским основам."""
@@ -543,6 +558,11 @@ def ingredients_match(name_a: str, name_b: str) -> bool:
         for b in alts_b:
             if a == b:
                 return True
+            ma = _has_prepared_dish_marker(a)
+            mb = _has_prepared_dish_marker(b)
+            if bool(ma) != bool(mb):
+                # Не матчим сырой ингредиент («растительный фарш») с готовым полуфабрикатом («блинчики с фаршем»)
+                continue
             ca = _canonical_key(a)
             cb = _canonical_key(b)
             if ca and cb:

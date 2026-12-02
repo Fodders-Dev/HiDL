@@ -402,3 +402,54 @@ def format_karma_screen(
             )
 
     return "\n".join(lines)
+
+
+async def reset_karma_fresh_start(
+    db,
+    user_id: int,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Мягкая амнистия кармы «с чистого листа» (при score <= 10, не чаще 1 раза в 14 дней)."""
+    now = _naive_utc(now_utc)
+    uid = int(user_id)
+    state = await repo.get_or_create_karma_state(db, uid)
+    old_score = int(state.get("score") if state.get("score") is not None else 70)
+    if old_score > 10:
+        return {"ok": False, "reason": "not_low", "score": old_score}
+
+    cutoff = (now - datetime.timedelta(days=14)).date().isoformat()
+    recent = await repo.list_karma_events(db, uid, limit=30)
+    if any(
+        str(ev.get("event_type") or "") == "fresh_start"
+        and str(ev.get("local_date") or "") >= cutoff
+        for ev in recent
+    ):
+        return {"ok": False, "reason": "cooldown", "score": old_score}
+
+    user = await repo.get_user(db, uid)
+    tz = (dict(user) if user else {}).get("timezone") or "UTC"
+    local_date = local_date_str(now, tz)
+    new_score = 50
+    summary = "Новый старт с чистого листа → 50"
+    await repo.update_karma_state(
+        db,
+        uid,
+        score=new_score,
+        sleep_debt=0,
+        food_debt=0,
+        tasks_debt=0,
+        last_event_summary=summary,
+        updated_at=now.isoformat(),
+    )
+    await repo.insert_karma_event(
+        db,
+        uid,
+        local_date,
+        "sleep",
+        "fresh_start",
+        new_score - old_score,
+        new_score,
+        "Новый старт с чистого листа",
+        created_at=now.isoformat(),
+    )
+    return {"ok": True, "score_before": old_score, "score_after": new_score}

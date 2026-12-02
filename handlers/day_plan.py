@@ -358,6 +358,75 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Убрала из плана.")
         return
+    if action == "unstick" and len(parts) > 2:
+        try:
+            item_id = int(parts[2])
+        except ValueError:
+            await callback.answer()
+            return
+        cur = await db.execute(
+            "SELECT id, title FROM day_plan_items WHERE id = ? AND user_id = ?",
+            (item_id, int(user["id"])),
+        )
+        row = await cur.fetchone()
+        if not row:
+            await callback.answer("Задача уже закрыта или удалена.", show_alert=True)
+            return
+        from services import antiparalysis_service
+
+        steps = antiparalysis_service.suggest_unstick_steps(str(row["title"] or ""))
+        step_lines = "\n".join(f"{idx}. {html.escape(s)}" for idx, s in enumerate(steps, 1))
+        kb = types.InlineKeyboardMarkup(inline_keyboard=[
+            [
+                types.InlineKeyboardButton(text="⏱ Старт 5 мин", callback_data="cafe:duration:5"),
+                types.InlineKeyboardButton(text="✅ Уже сделал", callback_data=f"dplan:done:{item_id}"),
+            ],
+            [
+                types.InlineKeyboardButton(text="⏳ В идеи на потом", callback_data=f"dplan:to_idea:{item_id}"),
+                types.InlineKeyboardButton(text="🗑 Выкинуть", callback_data=f"dplan:del:{item_id}"),
+            ],
+        ])
+        await callback.message.answer(
+            f"🧩 <b>Разбор висяка:</b> {html.escape(str(row['title']))}\n\n"
+            f"Не пытайся сделать всё идеально. Начни с одного шага:\n{step_lines}",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+    if action == "to_idea" and len(parts) > 2:
+        try:
+            item_id = int(parts[2])
+        except ValueError:
+            await callback.answer()
+            return
+        cur = await db.execute(
+            "SELECT id, title FROM day_plan_items WHERE id = ? AND user_id = ?",
+            (item_id, int(user["id"])),
+        )
+        row = await cur.fetchone()
+        if not row:
+            await callback.answer("Задача уже перенесена или удалена.", show_alert=True)
+            return
+        title_s = str(row["title"] or "")
+        await repo.create_journal_entry(
+            db,
+            user_id=int(user["id"]),
+            entry_type="idea",
+            entry_date=local_date,
+            source="day_plan",
+            user_text=title_s,
+            title=title_s[:80],
+        )
+        await repo.delete_day_plan_item(db, int(user["id"]), item_id)
+        await safe_edit(
+            callback.message,
+            f"⏳ Перенесла «{html.escape(title_s)}» в Идеи на потом — голова свободна!",
+            reply_markup=None,
+            parse_mode="HTML",
+        )
+        await callback.answer("Перенесено в Идеи 💡")
+        return
     await callback.answer()
 
 

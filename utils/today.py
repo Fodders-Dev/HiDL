@@ -5,7 +5,7 @@ from typing import Tuple
 from aiogram import types
 
 from db import repositories as repo
-from services import calendar_service, fitness_nutrition, karma_service
+from services import antiparalysis_service, calendar_service, fitness_nutrition, karma_service
 from utils.finance import payday_summary
 from utils.time import local_date_str, format_date_display, format_time_local
 from utils.formatting import format_money
@@ -25,11 +25,11 @@ def _ru_plural(n: int, one: str, few: str, many: str) -> str:
     return many
 
 
-async def render_today(db, user) -> Tuple[str, types.InlineKeyboardMarkup]:
+async def render_today(db, user, *, now_utc: datetime.datetime | None = None) -> Tuple[str, types.InlineKeyboardMarkup]:
     """Build /today text and inline keyboard as dashboard."""
     user = dict(user)
     student = is_student_mode(user)
-    now_utc = datetime.datetime.utcnow()
+    now_utc = now_utc or datetime.datetime.utcnow()
     local_date = local_date_str(now_utc, user["timezone"])
     adhd = user.get("adhd_mode") == 1
 
@@ -326,10 +326,15 @@ async def render_today(db, user) -> Tuple[str, types.InlineKeyboardMarkup]:
         for ev in cal_events_today[:5]:
             when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
             cal_lines.append(f"• {when} · {html.escape(str(ev.get('title') or ''))}")
+        load_hint = "" if student else antiparalysis_service.build_calendar_load_hint(cal_events_today)
+        if load_hint:
+            cal_lines.append(html.escape(load_hint))
         event_heading = "📚 Занятия и ДЗ:" if student else "🗓 Календарь на сегодня:"
         blocks.append(f"<b>{event_heading}</b>\n" + "\n".join(cal_lines))
     elif student:
         blocks.append("<b>📚 Занятия и ДЗ:</b>\nНа сегодня занятий нет.")
+
+    stale_tasks = await antiparalysis_service.find_stale_tasks(db, user["id"], min_age_days=5, now_utc=now_utc)
 
     desk_homework = [
         item for item in plan_items
@@ -370,6 +375,11 @@ async def render_today(db, user) -> Tuple[str, types.InlineKeyboardMarkup]:
             blocks.append("<b>🔔 Свои напоминания:</b>\n" + "\n".join(custom_lines))
 
     # Footer: очки, стрик и щадящий фокус
+    if stale_tasks:
+        top_stale = stale_tasks[0]
+        blocks.append(
+            f"⏸ <b>Висяк {top_stale['age_days']} дн.:</b> «{html.escape(top_stale['title'][:45])}» — можно разбить на 3 минуты."
+        )
     footer_line = f"🎯 Очки: {points_today} сегодня / {points_week} за неделю"
     if streak > 0:
         footer_line += f" • {gentle_streak(streak)}"
@@ -426,6 +436,14 @@ async def render_today(db, user) -> Tuple[str, types.InlineKeyboardMarkup]:
         if extra_row:
             kb_buttons.append(extra_row)
         kb_buttons.append([types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu")])
+    if stale_tasks:
+        top_s = stale_tasks[0]
+        kb_buttons.append([
+            types.InlineKeyboardButton(
+                text=f"🧩 Разобрать висяк: {top_s['title'][:20]}",
+                callback_data=f"dplan:unstick:{int(top_s['id'])}",
+            )
+        ])
 
     inline_kb = types.InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 

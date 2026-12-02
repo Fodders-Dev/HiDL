@@ -137,31 +137,33 @@ class PulseScheduleState(StatesGroup):
     we_sleep = State()
 
 
-def _hub_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🌙 Ложусь спать", callback_data="pulse:manual_bedtime"),
-                InlineKeyboardButton(text="☀️ Я встал", callback_data="pulse:manual_wake"),
-            ],
-            [
-                InlineKeyboardButton(text="⏰ Будни / Выходные", callback_data="pulse:schedule_menu"),
-                InlineKeyboardButton(text="🤒 Болею 24ч", callback_data="pulse:sick:prompt"),
-            ],
-            [
-                InlineKeyboardButton(text="🔔 Настройки пульса", callback_data="pulse:toggles_menu"),
-                InlineKeyboardButton(text="📜 История кармы", callback_data="pulse:history"),
-            ],
-            [
-                InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
-                InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
-            ],
-            [
-                InlineKeyboardButton(text="🧪 Пробный пинг", callback_data="pulse:test_ping"),
-                InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu"),
-            ],
-        ]
-    )
+def _hub_keyboard(*, score: Optional[int] = None) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if score is not None and int(score) <= 10:
+        rows.append([InlineKeyboardButton(text="🌱 Начать с чистого листа (50/100)", callback_data="pulse:fresh_start")])
+    rows.extend([
+        [
+            InlineKeyboardButton(text="🌙 Ложусь спать", callback_data="pulse:manual_bedtime"),
+            InlineKeyboardButton(text="☀️ Я встал", callback_data="pulse:manual_wake"),
+        ],
+        [
+            InlineKeyboardButton(text="⏰ Будни / Выходные", callback_data="pulse:schedule_menu"),
+            InlineKeyboardButton(text="🤒 Болею 24ч", callback_data="pulse:sick:prompt"),
+        ],
+        [
+            InlineKeyboardButton(text="🔔 Настройки пульса", callback_data="pulse:toggles_menu"),
+            InlineKeyboardButton(text="📜 История кармы", callback_data="pulse:history"),
+        ],
+        [
+            InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
+            InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
+        ],
+        [
+            InlineKeyboardButton(text="🧪 Пробный пинг", callback_data="pulse:test_ping"),
+            InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu"),
+        ],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _cancel_kb() -> InlineKeyboardMarkup:
@@ -189,7 +191,8 @@ async def _build_hub_payload(
         now_utc=now,
         effective_schedule=eff,
     )
-    return text, _hub_keyboard()
+    score = int(state.get("score") if state.get("score") is not None else 70)
+    return text, _hub_keyboard(score=score)
 
 
 async def send_pulse_hub(
@@ -987,3 +990,20 @@ async def cb_pulse_portrait(callback: types.CallbackQuery, db) -> None:
     )
     await safe_edit(callback.message, text, reply_markup=kb)
     await callback.answer("Портрет обновлён." if force else "")
+
+
+@router.callback_query(lambda c: c.data == "pulse:fresh_start")
+async def cb_pulse_fresh_start(callback: types.CallbackQuery, db) -> None:
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    res = await karma_service.reset_karma_fresh_start(db, int(user["id"]))
+    if not res.get("ok"):
+        msg = (
+            "Мягкий сброс доступен не чаще раза в 14 дней."
+            if res.get("reason") == "cooldown"
+            else "Сейчас карма выше порога сброса — всё под контролем!"
+        )
+        await callback.answer(msg, show_alert=True)
+        return
+    text, kb = await _build_hub_payload(db, callback.from_user.id, callback.from_user.full_name)
+    await safe_edit(callback.message, text, reply_markup=kb)
+    await callback.answer("Стартуем с чистого листа: 50/100 🌱")

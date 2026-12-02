@@ -46,7 +46,9 @@ from handlers import (
     routine_items,
     routine_steps,
     inbox,
+    life_vault,
     talk,
+    wardrobe,
 )
 from middlewares.db import DbSessionMiddleware
 from middlewares.ensure_user import EnsureUserMiddleware
@@ -131,6 +133,8 @@ async def create_app(test_mode: bool = False) -> AppContext:
         nutrition.router,
         donate.router,
         stats.router,
+        wardrobe.router,
+        life_vault.router,
         inbox.router,
         wellness.router,
         sleep_mode.router,

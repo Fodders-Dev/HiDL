@@ -11,7 +11,7 @@ from aiogram.fsm.context import FSMContext
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard, money_menu_keyboard
 from services import household_service
-from utils.menu_match import looks_like_expense, match_menu_label
+from utils.menu_match import match_menu_label
 from utils.rows import row_to_dict
 from utils.sender import safe_edit
 from utils.time import local_date_str
@@ -464,40 +464,7 @@ async def money_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
     await callback.answer()
 
 
-# Свободный ввод для трат (натуральные команды)
-@router.message(StateFilter(None), lambda m: looks_like_expense(m.text))
-async def money_free_parse(message: types.Message, db, state: FSMContext) -> None:
-    if await state.get_state():
-        return
-    user_row = await repo.get_user_by_telegram_id(db, message.from_user.id)
-    if user_row:
-        user_d = dict(user_row)
-        if user_d.get("profile_mode", "adult") == "student" or (
-            await repo.get_active_pending_meal(db, int(user_d["id"])) is not None
-        ):
-            from handlers.inbox import handle_free_text_inbox
-
-            await handle_free_text_inbox(message, db)
-            return
-    parsed = parse_command(message.text)
-    if not parsed or parsed.type != "expense":
-        from handlers.inbox import handle_free_text_inbox
-
-        await handle_free_text_inbox(message, db)
-        return
-    user = await _ensure_user(db, message.from_user.id, message.from_user.full_name)
-    amount = parsed.payload.get("amount")
-    category = (parsed.payload.get("category") or "другое").strip().casefold()
-    if amount is None:
-        from handlers.inbox import handle_free_text_inbox
-
-        await handle_free_text_inbox(message, db)
-        return
-    await repo.add_expense(db, user["id"], amount, category)
-    await message.answer(
-        f"Записала трату: {amount:.0f} ₽, категория {category}.",
-        reply_markup=main_menu_keyboard(),
-    )
+# Свободный ввод трат («потратил 450 на кофе») идёт через inbox.router (с кнопками Исправить / Отменить всё)
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("limit:cat:"))

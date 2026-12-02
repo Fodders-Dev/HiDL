@@ -14,11 +14,11 @@ from aiogram import F, Router, types
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from services import advice_service, coach_knowledge, fitness_nutrition, inbox_service, karma_service, pulse_service
+from services import advice_service, antiparalysis_service, coach_knowledge, fitness_nutrition, inbox_service, karma_service, pulse_service
 from services.inbox_parser import resolve_temporal_expression
 from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
@@ -90,6 +90,24 @@ async def _typing_action(bot: Any, chat_id: int):
             pass
 
 
+async def _send_outcome_media(message: types.Message, media_file_ids: list[str] | None) -> None:
+    fids = [str(f).strip() for f in (media_file_ids or []) if str(f or "").strip()]
+    bot = getattr(message, "bot", None)
+    if not fids or bot is None:
+        return
+    try:
+        if len(fids) >= 2 and getattr(bot, "send_media_group", None):
+            media = [
+                InputMediaPhoto(media=fid, caption=("📸 Из твоих сохранённых фото" if idx == 0 else None))
+                for idx, fid in enumerate(fids[:6])
+            ]
+            await bot.send_media_group(message.chat.id, media=media)
+        elif getattr(bot, "send_photo", None):
+            await bot.send_photo(message.chat.id, photo=fids[0], caption="📸 Нашла твоё фото")
+    except Exception:
+        pass
+
+
 async def handle_free_text_inbox(message: types.Message, db) -> None:
     """Единая точка входа для произвольного текста из natural_handler."""
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
@@ -107,6 +125,7 @@ async def handle_free_text_inbox(message: types.Message, db) -> None:
             text=message.text or "",
             reply_context=reply_context,
         )
+    await _send_outcome_media(message, getattr(outcome, "media_file_ids", None))
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
         reply_text,
@@ -142,6 +161,7 @@ async def handle_voice_inbox(message: types.Message, state: FSMContext, db) -> N
             voice=message.voice,
             reply_context=reply_context,
         )
+    await _send_outcome_media(message, getattr(outcome, "media_file_ids", None))
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
         reply_text,
@@ -174,6 +194,65 @@ _CART_CAPTION_KEYWORDS = (
     "закупк",
     "в холодильник",
     "купили продукты",
+)
+
+_WARDROBE_CAPTION_KEYWORDS = (
+    "гардероб",
+    "одежд",
+    "вещь",
+    "шмот",
+    "примероч",
+    "купить ли",
+    "брать ли",
+    "подойдёт ли",
+    "подойдет ли",
+    "сочетается",
+    "футболк",
+    "рубашк",
+    "куртк",
+    "пуховик",
+    "пальто",
+    "джинс",
+    "брюк",
+    "плать",
+    "кроссов",
+    "ботин",
+    "свитер",
+    "худи",
+    "пиджак",
+    "юбк",
+    "шапк",
+    "шарф",
+    "образ",
+)
+
+_VAULT_CAPTION_KEYWORDS = (
+    "куда дел",
+    "где лежит",
+    "память жизни",
+    "память дома",
+    "аптечк",
+    "анализ",
+    "медкарт",
+    "подарок",
+    "вишлист",
+    "гаранти",
+    "чек на ",
+    "куда сходить",
+    "подписк",
+)
+
+_ANTIPARALYSIS_CAPTION_KEYWORDS = (
+    "бардак",
+    "завал",
+    "не могу начать",
+    "с чего начать",
+    "починить",
+    "сломал",
+    "кран",
+    "слив",
+    "разгрести",
+    "разбор",
 )
 
 _INBOX_ALBUM_DEBOUNCE_SEC = 1.2
@@ -362,6 +441,50 @@ async def _process_unsolicited_image(
         )
         return
 
+    # 1b. Анти-паралич / бытовая поломка по подписи -> 3–5 микро-шагов + запчасти в покупки
+    if any(w in low_cap for w in _ANTIPARALYSIS_CAPTION_KEYWORDS):
+        ap = await antiparalysis_service.analyze_mess_or_repair_photo(
+            image_bytes=img_bytes,
+            image_mime=image_mime,
+            caption=caption,
+        )
+        lines = [
+            f"🧩 <b>{_esc(ap.get('summary') or 'Разбор по шагам')}</b>",
+            "",
+        ]
+        for idx, step in enumerate(ap.get("micro_steps") or [], 1):
+            lines.append(f"{idx}. {_esc(step)}")
+        kb_rows: list[list[InlineKeyboardButton]] = [
+            [InlineKeyboardButton(text="⏱ Запустить 5 минут", callback_data="cafe:duration:5")],
+        ]
+        shop_items = [str(s).strip() for s in (ap.get("shopping_items") or []) if str(s).strip()]
+        if shop_items:
+            raw_item = shop_items[0]
+            # Ограничиваем байтовую длину, чтобы callback_data оставался <= 64 байт
+            short = raw_item
+            while len(short.encode("utf-8")) > 44:
+                short = short[:-1]
+            kb_rows.append([
+                InlineKeyboardButton(text=f"🛒 В покупки: {raw_item[:24]}", callback_data=f"antipar:shop:{short}")
+            ])
+        kb_rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")])
+        await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows), parse_mode="HTML")
+        return
+
+    # 1c. Память жизни (аптечка / анализы / чек-гарантия / где лежит / подарок)
+    if any(w in low_cap for w in _VAULT_CAPTION_KEYWORDS):
+        from handlers import life_vault
+
+        await life_vault.handle_vault_photo_from_chat(message, state, db)
+        return
+
+    # 1d. Умный гардероб (добавить вещь или примерочная)
+    if any(w in low_cap for w in _WARDROBE_CAPTION_KEYWORDS):
+        from handlers import wardrobe
+
+        await wardrobe.handle_wardrobe_photo_from_chat(message, state, db)
+        return
+
     # 2. Быстрый путь для длинного вертикального экспорта Xiaomi без подписи -> сразу проверяем весы
     checked_scale_first = False
     if not caption and fitness_nutrition.is_tall_scale_like_image(img_bytes):
@@ -491,6 +614,11 @@ async def _flush_inbox_photo_album(
     if not batch:
         return
     captions = " ".join(str(getattr(m, "caption", None) or "").lower() for m in batch)
+    if any(w in captions for w in _WARDROBE_CAPTION_KEYWORDS):
+        from handlers import wardrobe
+
+        await wardrobe.handle_wardrobe_album_from_chat(batch, state, db)
+        return
     if len(batch) >= 3 or any(w in captions for w in _CART_CAPTION_KEYWORDS):
         from handlers import kitchen
 
@@ -1214,3 +1342,15 @@ async def diary_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
         return
 
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("antipar:shop:"))
+async def cb_antipar_add_shopping(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    item_name = callback.data.split("antipar:shop:", 1)[1].strip()
+    if not item_name:
+        await callback.answer("Пустой пункт", show_alert=True)
+        return
+    household_id = await repo.get_or_create_household(db, int(user["id"]))
+    await repo.create_shopping_item(db, int(user["id"]), item_name, scope="household")
+    await callback.answer(f"🛒 Добавила «{item_name}» в покупки!", show_alert=False)

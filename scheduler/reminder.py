@@ -133,6 +133,7 @@ class ReminderScheduler:
         self.scheduler.add_job(self._tick_pending_meals, "interval", minutes=2, id="pending_meals_autocommit", next_run_time=stagger(57))
         self.scheduler.add_job(self._tick_nutrition_evening, "interval", minutes=15, id="nutrition_evening_checkin", next_run_time=stagger(40))
         self.scheduler.add_job(self._tick_household_snoozes, "interval", seconds=60, id="household_snooze_tick", next_run_time=stagger(48))
+        self.scheduler.add_job(self._tick_life_vault_alerts, "interval", minutes=60, id="life_vault_alerts_tick", next_run_time=stagger(65))
         self.scheduler.start()
 
     @staticmethod
@@ -1742,5 +1743,78 @@ class ReminderScheduler:
                 await repo.update_user_coach_settings(
                     self.conn, uid, nutrition_checkin_last_date=local_date
                 )
+                sent_count += 1
+        return sent_count
+
+    async def _tick_life_vault_alerts(self, now_utc: Optional[datetime.datetime] = None) -> int:
+        """Ежечасный тик предупреждений «Памяти жизни» (гарантии, подписки, аптечка, ДР) за 14/3/0 дней."""
+        now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+        now_naive = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        cur = await self.conn.execute(
+            "SELECT 1 FROM life_vault_items WHERE status = 'active' AND event_date <> '' LIMIT 1"
+        )
+        if not await cur.fetchone():
+            return 0
+        today_utc = now_naive.date()
+        until_utc = today_utc + datetime.timedelta(days=14)
+        rows = await repo.list_upcoming_vault_alerts(
+            self.conn,
+            today_str=today_utc.isoformat(),
+            until_str=(until_utc + datetime.timedelta(days=1)).isoformat(),
+            limit=50,
+        )
+        sent_count = 0
+        for row in rows:
+            tz = str(row.get("timezone") or "UTC")
+            local_today = local_date_str(now_naive, tz)
+            ev_date = str(row.get("event_date") or "").strip()
+            if not ev_date:
+                continue
+            try:
+                days_left = (datetime.date.fromisoformat(ev_date) - datetime.date.fromisoformat(local_today)).days
+            except ValueError:
+                continue
+            if days_left < 0 or days_left > 14:
+                continue
+            if days_left == 0:
+                horizon = "today"
+                when_txt = "сегодня"
+            elif days_left <= 3:
+                horizon = "3d"
+                when_txt = f"через {days_left} дн."
+            else:
+                horizon = "14d"
+                when_txt = f"через {days_left} дн."
+            alert_key = f"{ev_date}:{horizon}"
+            meta = dict(row.get("meta") or {})
+            if meta.get("alert_sent_key") == alert_key:
+                continue
+            if (row.get("pause_until") and local_today <= str(row["pause_until"])) or row.get("quiet_mode"):
+                continue
+
+            kind = str(row.get("kind") or "place")
+            kind_icons = {
+                "medkit": "💊 Срок годности в аптечке",
+                "warranty_sub": "🧾 Гарантия / подписка",
+                "person_gift": "🎁 Важная дата / подарок",
+                "health_doc": "🩺 Мед-документ / визит",
+                "place": "🏠 Напоминание из Памяти дома",
+                "couple_wish": "💑 Идея досуга",
+            }
+            head = kind_icons.get(kind, "🧠 Память жизни")
+            sub = f" ({_html_mod.escape(str(row['subject']))})" if row.get("subject") else ""
+            msg = (
+                f"{head}: <b>{_html_mod.escape(str(row.get('title') or ''))}</b>{sub}\n"
+                f"📅 Дата: {ev_date} ({when_txt})."
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🏠 Открыть запись", callback_data=f"vault:view:{int(row['id'])}:{kind}:0")],
+                ]
+            )
+            user_stub = {"id": int(row["user_id"]), "telegram_id": int(row["telegram_id"])}
+            sent = await self._safe_send_message(user_stub, local_today, msg, reply_markup=kb, parse_mode="HTML")
+            if sent:
+                await repo.mark_vault_alert_sent(self.conn, int(row["id"]), alert_key)
                 sent_count += 1
         return sent_count

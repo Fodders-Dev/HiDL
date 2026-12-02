@@ -2069,6 +2069,50 @@ async def seed_knowledge(conn: aiosqlite.Connection) -> None:
             ON pending_meal_clarifications(user_id, status);
         CREATE INDEX IF NOT EXISTS idx_pending_meals_due
             ON pending_meal_clarifications(status, auto_commit_after);
+
+        CREATE TABLE IF NOT EXISTS wardrobe_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'top',
+            color TEXT NOT NULL DEFAULT '',
+            seasons_json TEXT NOT NULL DEFAULT '["all"]',
+            styles_json TEXT NOT NULL DEFAULT '["casual"]',
+            warmth INTEGER NOT NULL DEFAULT 2,
+            telegram_file_id TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'clean',
+            wear_count INTEGER NOT NULL DEFAULT 0,
+            last_worn_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_wardrobe_user_status
+            ON wardrobe_items(user_id, status, category);
+
+        CREATE TABLE IF NOT EXISTS life_vault_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            household_id INTEGER,
+            kind TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'personal',
+            title TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            telegram_file_id TEXT NOT NULL DEFAULT '',
+            event_date TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_life_vault_user_kind
+            ON life_vault_items(user_id, kind, status);
+        CREATE INDEX IF NOT EXISTS idx_life_vault_hh_kind
+            ON life_vault_items(household_id, kind, status);
         """
     )
 

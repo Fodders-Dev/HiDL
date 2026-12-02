@@ -31,8 +31,12 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🏠 Наш дом", callback_data="hh:hub"),
-                InlineKeyboardButton(text="🧹 Дом", callback_data="more:home"),
+                InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"),
+                InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"),
+            ],
+            [
+                InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
+                InlineKeyboardButton(text="🧠 Память дома", callback_data="vault:hub"),
             ],
             [
                 InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
