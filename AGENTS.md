@@ -44,8 +44,8 @@
   - [hidl-deploy-rodnya](.agents/skills/hidl-deploy-rodnya/SKILL.md) и [docs/deploy_rodnya.md](./docs/deploy_rodnya.md) — релиз через `git archive` + `scp` + однострочный base64 `ssh -n` + Backup API (`PRAGMA quick_check`).
   - [hidl-qa-and-testing](.agents/skills/hidl-qa-and-testing/SKILL.md) — аудит, тесты и симулятор (`python -m tools.simulate_ui interactive`).
 
-## Документация, отчёт и хаб
+## Документация и хаб
 
 - При изменении модулей/схемы обновляй `docs/architecture.md`, при новых командах — `/help` в `handlers/start.py` и `set_my_commands` в `main.py`, по задачам — `sprints/`.
-- Итоговый отчёт: `DONE`, `FILES` (`file:///` ссылки), `RUN`, `NEED` (макс. 1 вопрос или `-`).
+- Отвечай коротко и по делу, со ссылками `file:///` на затронутые файлы и реальными результатами проверок.
 - В конце сессии обнови [STATUS.md](./STATUS.md) (`<= 60` строк); хаб: [../_hub/Projects/HIDL_bot.md](../_hub/Projects/HIDL_bot.md).
