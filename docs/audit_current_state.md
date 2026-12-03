@@ -1,3 +1,5 @@
+> **Исторический снимок (2026-11-19, Sprint 9).** Актуальное состояние проекта см. в [STATUS.md](../STATUS.md), [architecture.md](./architecture.md) и [hidl-object-map.md](./hidl-object-map.md).
+
 # Технический аудит состояния HiDL
 
 Дата аудита: 2026-11-19 (актуальная ветка `main`).  

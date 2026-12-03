@@ -32,17 +32,13 @@
   - Счета (ежемесячные платежи, ближайшие выводятся в /today).
 - Хранилище: расходы (`expenses`), бюджет/категории, счета (`bills`), payday/budget настройки в `settings/budget`.
 
-### Еда
-- Вход: кнопка “Еда” (`handlers/menu.py` → `handlers/guides.py`).
+### Еда, кухня и КБЖУ
+- Вход: кнопка “Еда и покупки”, `/pantry` (`handlers/kitchen.py`, `handlers/nutrition.py`), вопросы в общий чат («что приготовить», «что докупить»).
 - Сценарии:
-  - “Тарелка дня” (пропорции по профилю питания).
-  - “Быстрые рецепты” с двухшаговым UX:
-    - сначала краткая карточка блюда и выбор количества порций;
-    - затем пошаговый рецепт и кнопка “Я приготовил(а)”.
-  - “Меню на неделю”, “Список покупок”.
-  - “Из того, что есть” → мини-конструктор готовки (`handlers/ask_mom.py` cook flow).
-  - “Мои продукты” (`/pantry`, кнопка «Из того, что есть») — хранение запасов и сроков годности.
-- Профиль питания хранится в wellness (omnivore/vegetarian/vegan).
+  - Холодильник (`pantry_items`), списки покупок (`shopping_list`, `household`/`personal`), мультискрин-импорт корзины.
+  - Рецепты и меню на 3 дня (`user_recipes`, `meal_plans`, `services/kitchen_ai.py`), умная адаптация под холодильник, 1-тап списание порций с согласованным пушем партнёру.
+  - Дневник питания КБЖУ (`meal_logs`), личные этикетки (`user_food_products`), примерка еды (`evaluate_meal_check`), умные весы (`body_metrics`).
+- Профиль питания хранится в wellness (`omnivore` / `vegetarian` / `vegan`). Callback `food:pantry` переведён в `handlers/kitchen.py`; legacy-меню `handlers/guides.py` сохранены частично.
 
 ### План дня, витамины и поддержка
 - Вечернее/утреннее планирование (`handlers/day_plan.py`):
@@ -95,26 +91,16 @@
 - Хранилище: `points` в `users` и логи задач, домовые баллы через `home_stats_window`.
 
 ## Важные утилиты
-- `utils/time.py`: local_date_str, format_time_local, format_date_display (DD.MM.YYYY).
-- `utils/texts.py`: register_text, gentle on/off/hint, общие формулировки.
-- `utils/tone.py`: tone_message, tone_ack, tone_error, tone_short_ack.
-- `utils/today.py`: сбор дашборда /today и inline-клавиатуры.
+- `utils/time.py`: `utc_now()`, `local_date_str`, `format_time_local`, `format_date_display` (`DD.MM.YYYY`).
+- `utils/texts.py`: `register_text`, `gentle` on/off/hint, общие формулировки.
+- `utils/tone.py`: `tone_message`, `tone_ack`, `tone_error`, `tone_short_ack`.
+- `utils/today.py`: сбор дашборда `/today` (детектор висяков, нагрузка календаря) и inline-клавиатуры.
 - `utils/mom_tips.py`: поиск карточек по тегам и категории.
 
 ## БД и репозитории
-- Файл схемы: `db/database.py`, миграции внутри (sqlite).
-- Рабочий слой: `db/repositories.py` — все CRUD: пользователи, рутины, регулярка, финансы, wellness, напоминания, кладовка и др.
-- Пользователи: хранится tz, подъём/отбой, goals, gentle/pause, adhd_mode, points, meal_profile, здоровье/вес.
-- Регулярка: `regular_tasks` (title, frequency_days, next_due_date, zone, points, active).
-- Рутины: `routines` + `routine_items` (шаблоны шагов), связывание в `user_routines` и `user_tasks`.
-- План дня: `day_plans` и `day_plan_items` (важные/дополнительные дела, связь с очками).
-- Напоминания: `custom_reminders` с last_sent/target_weekday, логи статусов в `custom_tasks`.
-- Финансы: `expenses`, `budgets`, `budget_categories`, `bills`.
-- Wellness: `wellness_settings` — вода/еда/фокус, тон, meal_profile.
-- Витамины/таблетки: `meds` и `med_logs`.
-- Кладовка: `pantry_items` (запасы и сроки годности) и `receipt_photos` (заглушка под OCR чеков).
-- Фокус‑сессии: `focus_sessions` (задача, длительность, check‑in/end).
-- Входящие и дневник: `inbox_messages` (сырые голосовые/текстовые с ключом идемпотентности `(user_id, chat_id, telegram_message_id)`), `journal_entries` (`diary`/`idea`/`done`, раздельное хранение `user_text` и `model_note`), `inbox_actions` (связь извлечённых пунктов с целевыми таблицами для правки и отмены).
+- Файл схемы и PRAGMA: `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, индексы в `init_db`).
+- Доменные репозитории: `db/repos/*` (`common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py`.
+- Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
 
 ## Планировщик
 - APScheduler в `scheduler/reminder.py`, джобы:
@@ -151,12 +137,13 @@
 - Даты для пользователя: DD.MM.YYYY; время: HH:MM локально.
 
 ## Где править что
-- Дом/уборка: `handlers/home_tasks.py`, планировщик `scheduler/reminder.py` (дом), данные в `regular_tasks`.
-- Рутины/сегодня: `handlers/today.py` (если есть), фактический текст/кнопки — `utils/today.py`.
-- Напоминания: `handlers/custom_reminders.py`, данные в `custom_reminders`.
-- Деньги: `handlers/finance.py`, данные в `expenses`, `budget`, `bills`.
-- Еда/рецепты: `handlers/guides.py`, `handlers/ask_mom.py`, контент — `mom_tips.json`.
-- Тон/тексты: `utils/texts.py`, `utils/tone.py`.
+- Дом/уборка/зоны: `handlers/home_tasks.py`, `handlers/household.py`, данные в `regular_tasks`, `household_requests`.
+- Рутины/сегодня: `utils/today.py`, `handlers/day_plan.py`, `services/antiparalysis_service.py`.
+- Напоминания и Пульс/Карма: `handlers/custom_reminders.py`, `handlers/pulse.py`, `services/pulse_service.py`, `services/karma_service.py`.
+- Деньги: `handlers/finance.py`, `services/inbox_service.py` (свободный ввод трат), таблицы `expenses`, `budget`, `bills`.
+- Еда/рецепты/КБЖУ: `handlers/kitchen.py`, `handlers/nutrition.py`, `handlers/ask_mom.py`, `services/kitchen_ai.py`, `services/fitness_nutrition.py`.
+- Гардероб и Память жизни: `handlers/wardrobe.py`, `services/wardrobe_service.py`, `handlers/life_vault.py`, `services/life_vault_service.py`.
+- Тон/время/тексты: `utils/texts.py`, `utils/tone.py`, `utils/time.py`.
 
 ## Дымовой тест (см. спринт)
 - /start → /today → Дом → Уборка сейчас → План по дому → Напоминания → Деньги → Мои очки.

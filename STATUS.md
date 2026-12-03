@@ -1,15 +1,13 @@
 # HIDL_bot — Статус
 
-- **Ветка:** `main` (после `3e3b536`)
-- **Спринт:** 16 (`sprints/sprint16_optimization_refactor.md`) — Ночная оптимизация и рефакторинг
-- **Сделано:**
-  - **SQLite PRAGMAs и индексы (`db/database.py`):** добавлены `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864` (для файловой БД) и 24 индекса `CREATE INDEX IF NOT EXISTS` на горячих таблицах.
-  - **Планировщик и graceful shutdown (`scheduler/reminder.py`, `main.py`):** быстрые `SELECT 1 ... LIMIT 1` выходы в `_tick_meds` и `_tick_household_snoozes`, добавлены `/wardrobe` и `/vault` в `set_my_commands`, корректная остановка `aiosqlite` и сессий при `SIGTERM`.
-  - **Delete-First (`handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` снесены):** `/talk` перенесён в `handlers/start.py`, `ZONES`/`/zones` в `handlers/home_tasks.py`, `food:pantry` в `handlers/kitchen.py`, удалена `settings_menu_keyboard()` в `keyboards/common.py`.
-  - **Модуляризация (`db/repos/*`):** выделены `common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py` со 100% реэкспортом 387 символов в `db/repositories.py`.
-  - **Чистота кода (`utils/time.py` + 41 файл):** добавлен `utc_now()`, удалены все продовые вызовы `.utcnow()`.
-- **Проверка:** `python -m unittest discover -s tests -p "test_*.py"` (`251` OK) + `python -m tests.smoke` (`[SMOKE] OK`).
+- **Ветка:** `main` (после Спринта 16 `91796c1`)
+- **Конфигурация рабочего пространства (Antigravity / Gemini):**
+  - Удалены устаревшие файлы правил и старый релизный handoff; добавлена актуальная инструкция деплоя на VPS [docs/deploy_rodnya.md](./docs/deploy_rodnya.md).
+  - Переписан [AGENTS.md](./AGENTS.md) под Antigravity / Gemini и стек HiDL v2 Life OS (`db/repos/*`, `utc_now()`, `:memory:` тесты, `rodnya`).
+  - Добавлены 2 проектных скилла: `.agents/skills/hidl-deploy-rodnya/SKILL.md` и `.agents/skills/hidl-qa-and-testing/SKILL.md`.
+  - Обновлены `README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/dev_notes.md` и добавлен архивный баннер в `docs/audit_current_state.md`.
+- **Состояние прода (`rodnya`):** работают `hidl.service` и `hidl-mcp.service` на релизе Спринта 16 (`91796c1`, 24 индекса, 251 тест локально, 19 тестов и `[SMOKE] OK` на проде).
 - **Следующие шаги:**
-  1. Дальнейшая декомпозиция `db/repositories.py` и `services/kitchen_ai.py` при развитии разделов.
-  2. Сведение оставшихся legacy-дублей (`handlers/guides.py`, `handlers/stats.py`) по `docs/hidl-object-map.md`.
+  1. Живой прогон в Telegram: `/wardrobe`, `/vault`, разбор висяка на `/today` и фото бардака.
+  2. Поэтапная декомпозиция оставшихся крупных блоков (`db/repositories.py`, `services/kitchen_ai.py`) и снос остаточных legacy-путей (`guides.py`, `stats.py`).
 - **Блокеры:** нет.

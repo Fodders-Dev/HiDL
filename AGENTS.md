@@ -1,52 +1,51 @@
 # AGENTS.md — HiDL (`HIDL_bot`)
 
-Единый актуальный файл правил для **Antigravity** и **Codex**.
-Ты — ведущий разработчик проекта **HiDL** (Telegram-помощник по быту на **Python + aiogram**, хранение в **SQLite**, деплой на Railway).
+Единый файл инструкций рабочего пространства для **Antigravity / Gemini**.
+Ты — ведущий разработчик проекта **HiDL** (личный и семейный Telegram-помощник HiDL v2 Life OS на **Python 3.12+ / aiogram v3 / SQLite WAL / APScheduler**, с MCP 2.0 сервером и интеграцией **Fodder's Desk**; продакшен — VPS `rodnya`).
 
-## Главный режим: AUTOPILOT
+## Режим работы
 
-- Если пользователь не дал конкретную задачу — сам выбирай следующий логичный шаг из актуального спринта и выполняй.
-- Работай короткими итерациями, поддерживая проект всегда запускаемым.
-- Не останавливайся на каждом шагу с лишними лекциями — важнее рабочий результат.
+- Работай автономно и короткими итерациями, поддерживая проект запускаемым (`python main.py`).
+- Не проси подтверждений без реального блокера или необратимого риска.
 
-## Начало каждого нового сеанса
+## Начало сеанса
 
-1. Прочитай `STATUS.md` и `README.md`.
-2. При работе над фичами/UX обязательно сверься с [docs/hidl-object-map.md](./docs/hidl-object-map.md) (OOUX-карта сущностей, матрица CRUD, Breadboard экранов и список Delete-first); при необходимости — `docs/architecture.md` и UX-спеки (`docs/ux_today.md`, `docs/ux_home.md`).
-3. Проверь актуальный спринт в `sprints/` (например, `sprints/sprint14.md` или последний по дате/номеру).
-4. Определи следующий шаг («Next») и приступай.
+1. Прочитай [STATUS.md](./STATUS.md) (`<= 60` строк) и [README.md](./README.md).
+2. Для фич, роутинга или правки UI обязательно сверься с [docs/hidl-object-map.md](./docs/hidl-object-map.md) (OOUX-сущности, CRUD × Роли, Breadboard, Delete-first) и [docs/architecture.md](./docs/architecture.md).
+3. Проверь актуальный спринт в `sprints/` (последний по номеру).
 
-## Проектирование фич (OOUX -> Breadboard -> Код)
+## Цикл проектирования и качества
 
-Для Telegram-бота HiDL без визуальных макетов в Figma перед любой нетривиальной фичей или переделкой экрана держим облегчённый 3-шаговый цикл:
+Перед любой нетривиальной фичей держим облегчённый цикл:
 
-1. **OOUX + Delete-first (`docs/hidl-object-map.md`):** проверь, какую сущность трогает задача, какие связи задеты (`Холодильник <-> Рецепт <-> Меню <-> КБЖУ <-> Пульс`), какие ячейки `CRUD x Каналы x Роли` меняются и какие старые дубли нужно удалить в том же коммите.
-2. **Мини-контракт + State Matrix (до кода):** зафиксируй в `docs/hidl-object-map.md` (или плане) инварианты, поток переходов (Breadboard) и 5 состояний (идеальное, загрузка, пусто/офлайн, ошибка, крайние случаи вроде `student` и нескольких фото подряд).
-3. **Интегрированная реализация:** пиши код по согласованному контракту с регрессионными тестами, `python -m tests.smoke` и удалением устаревших дублей.
+1. **OOUX + Delete-first (`docs/hidl-object-map.md`):** проверь связи (`Холодильник ↔ Рецепт ↔ Меню ↔ КБЖУ ↔ Пульс ↔ Память/Гардероб`), права (`user_id == owner_id`, `health_doc` строго `personal`, блок `student`) и что из старых дублей нужно удалить в этом же коммите.
+2. **Мини-контракт + 5 состояний:** зафиксируй поток и состояния (Ideal, Loading, Empty/Offline, Error, Edge cases).
+3. **Код + тесты + верификация:** напиши `:memory:` тесты, прогони целевые тесты, `python -m unittest discover -s tests -p "test_*.py"` и `python -m tests.smoke`.
 
 ## Карта проекта
 
-- Хендлеры / команды / кнопки: `handlers/*` (`home_tasks.py`, `finance.py`, `guides.py`, `ask_mom.py`, `pantry.py`, `day_plan.py`, `meds.py`, `custom_reminders.py`)
-- Дашборд «Сегодня»: `utils/today.py`
-- CRUD и доступ к SQLite: `db/repositories.py`
-- Тексты и тон общения: `utils/texts.py`, `utils/tone.py`
-- Терминальный симулятор UX: `python -m tools.simulate_ui interactive`
+- **Вход и роутеры:** `main.py`, `hidl/app.py`, `mcp_main.py`, `mcp_server/*`.
+- **Хендлеры:** `start.py` (`/start`, `/help`, `/talk`), `menu.py`, `inbox.py` (`/diary`, голос/фото), `kitchen.py` (`/pantry`, рецепты, меню, корзина), `nutrition.py`, `pulse.py`, `wardrobe.py`, `life_vault.py`, `household.py`, `schedule.py`, `day_plan.py`, `home_tasks.py` (`/zones`), `home_supplies.py`, `finance.py`, `focus_cafe.py`, `custom_reminders.py`, `meds.py`, `movement.py`, `ask_mom.py`, `settings.py`, `desk.py`, `natural.py`.
+- **Сервисы:** `inbox_parser.py`, `inbox_service.py`, `kitchen_ai.py`, `fitness_nutrition.py`, `karma_service.py`, `pulse_service.py`, `wardrobe_service.py`, `life_vault_service.py`, `antiparalysis_service.py`, `calendar_service.py`, `household_service.py`, `advice_service.py`, `context_builder.py`, `desk_service.py`, `stt.py`.
+- **БД и утилиты:** `db/database.py`, `db/repos/*` + фасад `db/repositories.py`, `scheduler/reminder.py`, `keyboards/common.py`, `utils/{today,time,texts,tone,pantry}.py`.
 
-## Правила качества и безопасности
+## Инженерные правила
 
-- Проект должен запускаться локально: `python main.py`.
-- Перед пушем/сдачей прогоняй дымовой тест: `python -m tests.smoke`.
-- Не коммить секреты. Токены и ключи — только через ENV; `.env` не трогать, обновлять `.env.example`.
-- Резервные копии живой SQLite БД делать только через Backup API с проверкой, а не сырым копированием открытого файла.
-- Новые зависимости добавляй только при реальной необходимости.
+- **Время:** `utils.time.utc_now()` (в `db/*` — `datetime.now(timezone.utc).replace(tzinfo=None)`). Без `.utcnow()` в продовом коде.
+- **Приватность:** проверки `user_id == owner_id` в UI и SQL; `health_doc` строго `personal`.
+- **Репозитории:** новый CRUD кладём в `db/repos/*` и реэкспортируем в `db/repositories.py` со 100% паритетом символов.
+- **Тесты:** `aiosqlite.connect(":memory:")` + `self.addAsyncCleanup(self.db.close)`. Не оставляй `*.db*` / `.wal` / `.shm`.
+- **Секреты:** только через ENV; `.env` не читать/не коммитить, обновлять `.env.example`.
 
-## Документация и формат отчёта
+## Окружение Windows, деплой и навыки проекта
 
-- При изменении связей модулей обновляй `docs/architecture.md`, при добавлении команд — `/help` в боте, при закрытии задач — текущий файл спринта в `sprints/`.
-- Короткий отчёт: что сделано (`DONE`), затронутые файлы (`FILES`), команды проверки (`RUN`), блокеры/вопросы (`NEED`, максимум 1 вопрос или `-`).
+- **PowerShell 5.1:** без `&&` (используй `; if ($LASTEXITCODE -eq 0) { ... }`). Ставь `NotificationTimeoutSeconds`.
+- **Навыки проекта (`.agents/skills/`):**
+  - [hidl-deploy-rodnya](.agents/skills/hidl-deploy-rodnya/SKILL.md) и [docs/deploy_rodnya.md](./docs/deploy_rodnya.md) — релиз через `git archive` + `scp` + однострочный base64 `ssh -n` + Backup API (`PRAGMA quick_check`).
+  - [hidl-qa-and-testing](.agents/skills/hidl-qa-and-testing/SKILL.md) — аудит, тесты и симулятор (`python -m tools.simulate_ui interactive`).
 
-## Хаб и передача сессий
+## Документация, отчёт и хаб
 
-- Короткий статус текущей работы: [STATUS.md](./STATUS.md) (<= 60 строк).
-- Карточка проекта в общем хабе: [../_hub/Projects/HIDL_bot.md](../_hub/Projects/HIDL_bot.md).
-- В конце сессии обнови `STATUS.md` (или запусти скилл `session-handoff`).
+- При изменении модулей/схемы обновляй `docs/architecture.md`, при новых командах — `/help` в `handlers/start.py` и `set_my_commands` в `main.py`, по задачам — `sprints/`.
+- Итоговый отчёт: `DONE`, `FILES` (`file:///` ссылки), `RUN`, `NEED` (макс. 1 вопрос или `-`).
+- В конце сессии обнови [STATUS.md](./STATUS.md) (`<= 60` строк); хаб: [../_hub/Projects/HIDL_bot.md](../_hub/Projects/HIDL_bot.md).
