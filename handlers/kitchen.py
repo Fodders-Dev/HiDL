@@ -79,6 +79,10 @@ class CookingState(StatesGroup):
     confirm = State()
 
 
+class FridgeExpiryState(StatesGroup):
+    waiting_date = State()
+
+
 _ADAPTED_RECIPES: Dict[Tuple[int, str], Tuple[float, Dict[str, Any]]] = {}
 _ADAPTED_TTL_SEC = 7200.0
 _ADAPTED_MAX_ITEMS = 200
@@ -373,7 +377,15 @@ def _parse_expires(text: str) -> Tuple[str | None, str | None]:
             return dt.isoformat(), None
         except Exception:
             continue
-    return None, "нужна дата в формате 2025-12-31 или 31.12.2025"
+    m_dm = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", raw)
+    if m_dm:
+        try:
+            cur_y = utc_now().year
+            dt = datetime.date(cur_y, int(m_dm.group(2)), int(m_dm.group(1)))
+            return dt.isoformat(), None
+        except Exception:
+            pass
+    return None, "нужна дата в формате 31.12.2026, 31.12 или 2026-12-31"
 
 # --- KEYBOARDS ---
 def kitchen_main_keyboard() -> InlineKeyboardMarkup:
@@ -2293,6 +2305,10 @@ def _render_meal_plan_payload(plan_data: dict) -> Tuple[str, InlineKeyboardMarku
             )
         ])
     other_days = 4 if days == 3 else 3
+    if any(s.get("status") != "cooked" for s in items):
+        kb_rows.append([
+            InlineKeyboardButton(text="✏️ Сменить / убрать блюдо", callback_data=f"kitchen:meal_plan:edit:{days}")
+        ])
     kb_rows.append([
         InlineKeyboardButton(text="🔄 Пересобрать меню", callback_data=f"kitchen:meal_plan:gen:{days}"),
         InlineKeyboardButton(text=f"📅 На {other_days} дня", callback_data=f"kitchen:meal_plan:days:{other_days}"),
@@ -2321,10 +2337,15 @@ async def mealplan_cmd(message: types.Message, db):
 async def mealplan_callbacks(callback: types.CallbackQuery, db):
     parts = (callback.data or "").split(":")
     action = parts[2] if len(parts) > 2 else "view"
-    days = _safe_int(parts[3], 3) if len(parts) > 3 else 3
+    if action in {"swap", "drop"}:
+        slot_id = _safe_int(parts[3], 0) if len(parts) > 3 else 0
+        days = _safe_int(parts[4], 3) if len(parts) > 4 else 3
+    else:
+        slot_id = 0
+        days = _safe_int(parts[3], 3) if len(parts) > 3 else 3
     days = 4 if days == 4 else 3
 
-    if action != "shop":
+    if action not in {"shop", "swap", "drop"}:
         early_toast = {
             "gen": "Меню обновлено ✨",
             "days": f"Собрала меню на {days} дн. 📅",
@@ -2335,6 +2356,71 @@ async def mealplan_callbacks(callback: types.CallbackQuery, db):
     tz = user.get("timezone") or "UTC"
     start_date = local_date_str(utc_now(), tz)
     end_date = (datetime.date.fromisoformat(start_date) + datetime.timedelta(days=days - 1)).isoformat()
+
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "В режиме «Ученик» меню кухни скрыто.", show_alert=True)
+        return
+
+    if action == "edit":
+        plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+        planned = [r for r in plan_rows if r.get("status") != "cooked"]
+        if not planned:
+            await safe_edit(
+                callback.message,
+                "Сейчас нет запланированных слотов для замены или удаления.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Пересобрать меню", callback_data=f"kitchen:meal_plan:gen:{days}")],
+                    [InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")],
+                ]),
+            )
+            return
+        slot_names = {"breakfast": "Завтрак", "lunch": "Обед", "dinner": "Ужин"}
+        rows_ed: list[list[InlineKeyboardButton]] = []
+        for s in planned[:12]:
+            d_disp = format_date_display(str(s.get("plan_date") or ""))[:5]
+            ms_lbl = slot_names.get(str(s.get("meal_slot") or ""), "Приём")
+            title_short = str(s.get("title") or "Блюдо")[:20]
+            sid = int(s["id"])
+            rows_ed.append([
+                InlineKeyboardButton(
+                    text=f"🔄 {d_disp} {ms_lbl}: {title_short}",
+                    callback_data=f"kitchen:meal_plan:swap:{sid}:{days}",
+                ),
+                InlineKeyboardButton(
+                    text="🗑",
+                    callback_data=f"kitchen:meal_plan:drop:{sid}:{days}",
+                ),
+            ])
+        rows_ed.append([InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")])
+        await safe_edit(
+            callback.message,
+            "✏️ <b>Сменить или убрать блюдо</b>\nНажми на блюдо, чтобы подобрать замену под холодильник, или 🗑 чтобы убрать слот:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_ed),
+            parse_mode="HTML",
+        )
+        return
+
+    if action == "swap":
+        sw = await kitchen_ai.swap_meal_plan_slot(db, user, slot_id)
+        if not sw.get("ok"):
+            err = sw.get("error")
+            msg = "Слот не найден." if err == "not_found" else "Нет других подходящих рецептов под профиль."
+            await _safe_answer_callback(callback, msg, show_alert=True)
+        else:
+            new_t = str((sw.get("new_slot") or {}).get("title") or "новое блюдо")
+            await _safe_answer_callback(callback, f"🔄 Заменила на «{new_t[:36]}»")
+        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
+        text, kb = _render_meal_plan_payload(plan_data)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if action == "drop":
+        deleted = await repo.delete_meal_plan_slot(db, int(user["id"]), slot_id)
+        await _safe_answer_callback(callback, "🗑 Слот убран из меню" if deleted else "Слот уже убран")
+        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
+        text, kb = _render_meal_plan_payload(plan_data)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        return
 
     if action == "shop":
         plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
@@ -2453,9 +2539,12 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
         ],
         [
             InlineKeyboardButton(text="⏰ Скоро истекает", callback_data="kitchen:fridge_expiring"),
-            InlineKeyboardButton(text="🗑 Удалить что-то", callback_data="kitchen:fridge_del_view"),
+            InlineKeyboardButton(text="📅 Править срок", callback_data="kitchen:fridge_expiry_view"),
         ],
-        [InlineKeyboardButton(text="🧺 Базовый минимум в покупки", callback_data="kitchen:shop_min:add")],
+        [
+            InlineKeyboardButton(text="🗑 Удалить что-то", callback_data="kitchen:fridge_del_view"),
+            InlineKeyboardButton(text="🧺 Базовый минимум", callback_data="kitchen:shop_min:add"),
+        ],
         [InlineKeyboardButton(text="⬅️ Меню кухни", callback_data="kitchen:main")],
     ])
     return text, kb
@@ -2582,6 +2671,153 @@ async def fridge_delete_item(callback: types.CallbackQuery, db):
     await repo.delete_pantry_item(db, user["id"], item_id)
     await callback.answer("Убрала")
     await fridge_view(callback, db)
+
+
+async def _render_fridge_expiry_list(target_msg: types.Message, db, user: Dict[str, Any], *, edit: bool = True) -> None:
+    items = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+    if not items:
+        text, kb = await _build_fridge_payload(db, int(user["telegram_id"]), str(user.get("name") or "Друг"))
+        if edit:
+            await safe_edit(target_msg, text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await target_msg.answer(text, reply_markup=kb, parse_mode="HTML")
+        return
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in items[:30]:
+        exp = str(item.get("expires_at") or "").strip()
+        exp_lbl = f"до {format_date_display(exp)[:5]}" if exp else "без срока"
+        label = f"📅 {str(item.get('name') or '')[:22]} · {exp_lbl}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"kitchen:fridge_exp_item:{item['id']}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge")])
+    msg_txt = "📅 <b>Править срок годности</b>\nВыбери продукт:"
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        await safe_edit(target_msg, msg_txt, reply_markup=kb, parse_mode="HTML")
+    else:
+        await target_msg.answer(msg_txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "kitchen:fridge_expiry_view")
+async def fridge_expiry_menu(callback: types.CallbackQuery, state: FSMContext, db):
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "В режиме «Ученик» холодильник скрыт.", show_alert=True)
+        return
+    items = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+    if not items:
+        await _safe_answer_callback(callback, "В холодильнике пусто.", show_alert=True)
+        await fridge_view(callback, db)
+        return
+    await _safe_answer_callback(callback)
+    await _render_fridge_expiry_list(callback.message, db, user, edit=True)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:fridge_exp_item:"))
+async def fridge_expiry_item_card(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "В режиме «Ученик» холодильник скрыт.", show_alert=True)
+        return
+    item_id = _safe_int(callback.data.split(":")[2], 0)
+    items = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+    item = next((i for i in items if int(i.get("id") or 0) == item_id), None)
+    if not item:
+        await _safe_answer_callback(callback, "Продукт не найден.", show_alert=True)
+        await _render_fridge_expiry_list(callback.message, db, user, edit=True)
+        return
+    exp = str(item.get("expires_at") or "").strip()
+    exp_s = format_date_display(exp) if exp else "не задан"
+    await _safe_answer_callback(callback)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="+3 дня", callback_data=f"kitchen:fridge_exp_set:{item_id}:3"),
+            InlineKeyboardButton(text="+7 дней", callback_data=f"kitchen:fridge_exp_set:{item_id}:7"),
+            InlineKeyboardButton(text="+14 дней", callback_data=f"kitchen:fridge_exp_set:{item_id}:14"),
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Своя дата", callback_data=f"kitchen:fridge_exp_custom:{item_id}"),
+            InlineKeyboardButton(text="🗑 Убрать срок", callback_data=f"kitchen:fridge_exp_set:{item_id}:clear"),
+        ],
+        [InlineKeyboardButton(text="⬅️ К продуктам", callback_data="kitchen:fridge_expiry_view")],
+    ])
+    await safe_edit(
+        callback.message,
+        f"📅 <b>{_h(item.get('name'))}</b> ({format_quantity(item.get('amount'), item.get('unit'))})\nТекущий срок годности: <b>{_h(exp_s)}</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:fridge_exp_set:"))
+async def fridge_expiry_quick_set(callback: types.CallbackQuery, db):
+    parts = callback.data.split(":")
+    item_id = _safe_int(parts[2], 0)
+    mode = parts[3] if len(parts) > 3 else ""
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "В режиме «Ученик» холодильник скрыт.", show_alert=True)
+        return
+    if mode == "clear":
+        await repo.update_pantry_item(db, int(user["id"]), item_id, clear_expires=True)
+        await _safe_answer_callback(callback, "Срок убран")
+    else:
+        days_delta = max(1, _safe_int(mode, 7))
+        tz = user.get("timezone") or "UTC"
+        base_d = datetime.date.fromisoformat(local_date_str(utc_now(), tz))
+        new_exp = (base_d + datetime.timedelta(days=days_delta)).isoformat()
+        await repo.update_pantry_item(db, int(user["id"]), item_id, expires_at=new_exp)
+        await _safe_answer_callback(callback, f"Обновила срок до {format_date_display(new_exp)}")
+    await _render_fridge_expiry_list(callback.message, db, user, edit=True)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:fridge_exp_custom:"))
+async def fridge_expiry_custom_start(callback: types.CallbackQuery, state: FSMContext, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await _safe_answer_callback(callback, "В режиме «Ученик» холодильник скрыт.", show_alert=True)
+        return
+    item_id = _safe_int(callback.data.split(":")[2], 0)
+    await state.set_state(FridgeExpiryState.waiting_date)
+    await state.update_data(expiry_item_id=item_id)
+    await _safe_answer_callback(callback)
+    await callback.message.answer(
+        "Введи новую дату срока годности в формате <code>ДД.ММ.ГГГГ</code>, <code>ДД.ММ</code> или <code>ГГГГ-ММ-ДД</code> (или <code>нет</code>, чтобы очистить):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="kitchen:fridge_expiry_view")]
+        ]),
+        parse_mode="HTML",
+    )
+
+
+@router.message(FridgeExpiryState.waiting_date)
+async def fridge_expiry_custom_input(message: types.Message, state: FSMContext, db):
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    item_id = _safe_int(data.get("expiry_item_id"), 0)
+    if not item_id:
+        await state.clear()
+        await send_fridge(message, db)
+        return
+    parsed_date, err = _parse_expires(raw)
+    if err:
+        await message.answer(f"Не распознала дату ({err}). Попробуй например <code>15.12.2026</code>.", parse_mode="HTML")
+        return
+    if parsed_date is None:
+        await repo.update_pantry_item(db, int(user["id"]), item_id, clear_expires=True)
+        note = "Срок годности убран."
+    else:
+        await repo.update_pantry_item(db, int(user["id"]), item_id, expires_at=parsed_date)
+        note = f"✅ Новый срок годности: <b>{format_date_display(parsed_date)}</b>"
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📅 К срокам", callback_data="kitchen:fridge_expiry_view"),
+            InlineKeyboardButton(text="❄️ Холодильник", callback_data="kitchen:fridge"),
+        ]
+    ])
+    await message.answer(note, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(lambda c: c.data == "kitchen:shop_min:add")

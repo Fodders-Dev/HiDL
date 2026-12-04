@@ -99,7 +99,7 @@
 
 ## БД и репозитории
 - Файл схемы и PRAGMA: `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, индексы в `init_db`).
-- Доменные репозитории: `db/repos/*` (`common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py`.
+- Доменные репозитории: `db/repos/*` (`common.py`, `day_plan_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py` (`< 4 000` строк).
 - Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
 
 ## Планировщик
@@ -204,6 +204,8 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 
 - **Репозитории `db/repos/*` + фасад `db/repositories.py`:** доменные модули `common.py`, `recipes_repo.py`, `calendar_repo.py`, `nutrition_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py` с 100% обратным реэкспортом через `db.repositories`.
 - **SQLite PRAGMAs и индексы (`db/database.py`):** `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864` (для файловой БД) и 24 индекса на горячих таблицах; быстрые `SELECT 1 ... LIMIT 1` выходы в `_tick_meds` и `_tick_household_snoozes`.
-- **Жизненный цикл и чистота кода (`main.py`, `utils/time.py`):** явный `db_conn.stop()` и закрытие сессий при `SIGTERM`, команды `/wardrobe` и `/vault` в `set_my_commands`, `utc_now()` вместо устаревшего `datetime.utcnow()`, снос `handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` и `settings_menu_keyboard`.
+## Жизненный цикл и чистота кода (`main.py`, `utils/time.py`)
+- **Оптимизация (Спринт 16):** `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864`, 24 горячих индекса, явный `db_conn.stop()` при `SIGTERM`, быстрые `SELECT 1 ... LIMIT 1` проверки в планировщике, `utc_now()` вместо `datetime.utcnow()`, снос `handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` и `settings_menu_keyboard`.
+- **Закрытие очереди и дальнейшая модуляризация (Спринт 17):** ручная замена/удаление 1 слота в «Меню на 3 дня» (`delete_meal_plan_slot`, `swap_meal_plan_slot`), inline-редактор срока годности холодильника (`FridgeExpiryState`, `clear_expires`), делегирование `food:*` -> `handlers/kitchen.py` и `move:focus` -> `handlers/focus_cafe.py`, перенос 7 доменов из `db/repositories.py` в `db/repos/*` (файл сокращён с `6 084` до `< 4 000` строк).
 
 

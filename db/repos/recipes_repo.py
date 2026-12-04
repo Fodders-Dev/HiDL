@@ -153,6 +153,29 @@ async def get_meal_plan_by_id(
     return _decode_meal_plan_row(row) if row else None
 
 
+async def delete_meal_plan_slot(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    plan_id: int,
+) -> bool:
+    """Удалить слот меню по ID с проверкой принадлежности пользователю/домохозяйству."""
+    hid = await get_or_create_household(conn, user_id)
+    house = await get_household(conn, hid)
+    share_plan = bool((house or {}).get("settings", {}).get("share_meal_plan", True))
+    if share_plan:
+        cur = await conn.execute(
+            "DELETE FROM meal_plans WHERE id = ? AND (household_id = ? OR user_id = ?)",
+            (int(plan_id), hid, int(user_id)),
+        )
+    else:
+        cur = await conn.execute(
+            "DELETE FROM meal_plans WHERE id = ? AND user_id = ?",
+            (int(plan_id), int(user_id)),
+        )
+    await conn.commit()
+    return (cur.rowcount or 0) > 0
+
+
 async def mark_meal_plan_status(
     conn: aiosqlite.Connection,
     user_id: int,

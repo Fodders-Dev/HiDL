@@ -2119,6 +2119,85 @@ async def generate_meal_plan(
     }
 
 
+async def swap_meal_plan_slot(
+    db,
+    user: Dict[str, Any],
+    plan_id: int,
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Подобрать и сохранить альтернативное блюдо для конкретного слота меню."""
+    now = now_utc or utc_now()
+    uid = int(user["id"])
+    slot = await repo.get_meal_plan_by_id(db, uid, int(plan_id))
+    if not slot:
+        return {"ok": False, "error": "not_found"}
+
+    profile = await get_user_meal_profile(db, uid)
+    all_recipes = [r for r in await load_recipes_for_user(db, uid) if recipe_allowed_for_profile(r, profile)]
+    cur_rid = str(slot.get("recipe_id") or "")
+    alternatives = [r for r in all_recipes if str(r.get("id") or "") != cur_rid]
+    if not alternatives:
+        return {"ok": False, "error": "no_alternatives", "slot": slot}
+
+    plan_date = str(slot.get("plan_date") or local_date_str(now, user.get("timezone") or "UTC"))
+    meal_slot = str(slot.get("meal_slot") or "lunch")
+    base_d = datetime.date.fromisoformat(plan_date)
+    win_rows = await repo.list_meal_plans_range(
+        db,
+        uid,
+        (base_d - datetime.timedelta(days=2)).isoformat(),
+        (base_d + datetime.timedelta(days=3)).isoformat(),
+    )
+    used_ids = {str(r.get("recipe_id") or "") for r in win_rows if r.get("recipe_id")}
+    if cur_rid:
+        used_ids.add(cur_rid)
+
+    pantry = rows_to_dicts(await repo.list_pantry_items(db, uid))
+    exp_ids = _expiring_pantry_id_set(pantry, base_d)
+    cov_m: Dict[str, float] = {}
+    miss_m: Dict[str, int] = {}
+    exp_m: Dict[str, int] = {}
+    for r in alternatives:
+        rk = str(r.get("id") or "")
+        m_res = match_recipe_to_pantry(r, pantry, servings=2)
+        cov_m[rk] = float(m_res["coverage"])
+        miss_m[rk] = len(m_res["missing"])
+        exp_m[rk] = sum(1 for h in m_res["have"] if int(h.get("pantry_id") or 0) in exp_ids)
+
+    picked = _pick_recipe_for_plan_slot(
+        alternatives,
+        meal_slot=meal_slot,
+        day_idx=0,
+        plan_date=plan_date,
+        pantry=pantry,
+        used_ids=used_ids,
+        exclude_ids=({cur_rid} if cur_rid else set()),
+        recent_ids=set(),
+        planned_ingredients=(),
+        coverage_by_id=cov_m,
+        missing_count_by_id=miss_m,
+        expiring_hits_by_id=exp_m,
+    )
+    if not picked:
+        return {"ok": False, "error": "no_alternatives", "slot": slot}
+
+    slot_owner_id = int(slot.get("user_id") or uid)
+    new_rid = str(picked.get("id") or "")
+    new_row = await repo.upsert_meal_plan_slot(
+        db,
+        slot_owner_id,
+        plan_date,
+        meal_slot,
+        title=str(picked.get("title") or "Блюдо"),
+        recipe_id=new_rid,
+        time_minutes=int(picked.get("time_minutes") or 20),
+        ingredients=list(picked.get("ingredients") or []),
+        status="planned",
+    )
+    return {"ok": True, "old_title": str(slot.get("title") or ""), "new_slot": new_row}
+
+
 def _consume_virtual_pool(
     pool: List[Dict[str, Any]],
     ingredients: List[Dict[str, Any]],

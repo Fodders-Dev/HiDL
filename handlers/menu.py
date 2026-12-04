@@ -198,26 +198,32 @@ async def points_menu(message: types.Message, db, state: FSMContext) -> None:
 async def food_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -> None:
     action = callback.data.split(":")[1]
     msg = _cb_msg(callback)
+    from handlers import kitchen
+
     if action == "plate":
         await guides.plate(msg, db)
+        await callback.answer()
     elif action == "recipes":
-        await guides.recipes_fast(msg, db)
+        await kitchen.show_recipes(callback, db)
     elif action == "meal_plan":
-        await guides.meal_plan(msg)
+        await kitchen.mealplan_callbacks(
+            callback.model_copy(update={"data": "kitchen:meal_plan:view:3"}), db
+        )
     elif action == "shoplist":
-        await guides.shoplist(msg)
+        await kitchen._render_shoplist(callback, db, scope="household", page=0)  # noqa: SLF001
+        await callback.answer()
     elif action == "pantry":
-        from handlers import kitchen
-
         text, kb = await kitchen._build_fridge_payload(  # noqa: SLF001
             db,
             callback.from_user.id,
             callback.from_user.full_name,
         )
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
     elif action == "expiring_recipes":
-        await guides._suggest_from_expiring(msg, db)  # noqa: SLF001
-    await callback.answer()
+        await kitchen.fridge_expiring_view(callback, db)
+    else:
+        await callback.answer()
 
 
 
@@ -294,8 +300,15 @@ async def move_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -
     elif action == "long":
         await guides.walk_quests(callback.message)
     elif action == "focus":
-        from handlers import movement
-        await movement.focus_start(callback, db=db, state=state)
+        from handlers import focus_cafe
+
+        await focus_cafe.cafe_start(
+            callback.message,
+            state=state,
+            db=db,
+            tg_user_id=callback.from_user.id,
+            tg_full_name=callback.from_user.full_name,
+        )
     elif action == "warmup":
         from handlers import movement
         await movement.move_warmup(callback)

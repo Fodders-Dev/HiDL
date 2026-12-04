@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import secrets
 from typing import Any, Dict, List, Optional
 
@@ -118,3 +119,47 @@ async def get_or_create_household(conn: aiosqlite.Connection, user_id: int) -> i
     await conn.commit()
     return household_id
 
+
+_RU_ENDINGS = (
+    "иями", "ями", "ами", "ого", "ему", "ыми", "ими", "ться", "тся",
+    "ее", "ие", "ые", "ое", "ей", "ой", "ий", "ый",
+    "ам", "ям", "ах", "ях", "ом", "ем", "ым", "им",
+    "ую", "юю", "ая", "яя", "ою", "ею",
+    "ть", "ти", "ов", "ев", "ия", "ья", "ье",
+    "ла", "ло", "ли",
+    "а", "я", "у", "ю", "е", "о", "ы", "и", "ь", "й",
+)
+
+
+def _ru_stem(word: str) -> str:
+    """Упрощённый стеммер для русских слов (оставляет не менее 3 символов)."""
+    w = (word or "").strip().casefold().replace("ё", "е")
+    if len(w) < 4:
+        return w
+    for end in _RU_ENDINGS:
+        if w.endswith(end) and len(w) - len(end) >= 3:
+            return w[: -len(end)]
+    return w
+
+
+def _haystack_matches_query(haystack: str, query: str) -> bool:
+    """Проверить, что основы всех токенов запроса встречаются в тексте."""
+    needle = (query or "").strip().casefold().replace("ё", "е")
+    if not needle:
+        return True
+    hay_norm = (haystack or "").casefold().replace("ё", "е")
+    if needle in hay_norm:
+        return True
+    tokens = re.findall(r"[a-zа-я0-9]+", needle)
+    if not tokens:
+        return False
+    hay_words = re.findall(r"[a-zа-я0-9]+", hay_norm)
+    for tok in tokens:
+        if len(tok) <= 3:
+            if tok not in hay_norm:
+                return False
+        else:
+            stem = _ru_stem(tok)
+            if tok not in hay_norm and not any(w.startswith(stem) for w in hay_words):
+                return False
+    return True

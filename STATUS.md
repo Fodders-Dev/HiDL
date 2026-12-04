@@ -1,13 +1,11 @@
 # HIDL_bot — Статус
 
-- **Ветка:** `main` (после Спринта 16 `91796c1`)
-- **Конфигурация рабочего пространства (Antigravity / Gemini):**
-  - Удалены устаревшие файлы правил и старый релизный handoff; добавлена актуальная инструкция деплоя на VPS [docs/deploy_rodnya.md](./docs/deploy_rodnya.md).
-  - Переписан [AGENTS.md](./AGENTS.md) под Antigravity / Gemini и стек HiDL v2 Life OS (`db/repos/*`, `utc_now()`, `:memory:` тесты, `rodnya`).
-  - Добавлены 2 проектных скилла: `.agents/skills/hidl-deploy-rodnya/SKILL.md` и `.agents/skills/hidl-qa-and-testing/SKILL.md`.
-  - Обновлены `README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/dev_notes.md` и добавлен архивный баннер в `docs/audit_current_state.md`.
-- **Состояние прода (`rodnya`):** работают `hidl.service` и `hidl-mcp.service` на релизе Спринта 16 (`91796c1`, 24 индекса, 251 тест локально, 19 тестов и `[SMOKE] OK` на проде).
-- **Следующие шаги:**
-  1. Живой прогон в Telegram: `/wardrobe`, `/vault`, разбор висяка на `/today` и фото бардака.
-  2. Поэтапная декомпозиция оставшихся крупных блоков (`db/repositories.py`, `services/kitchen_ai.py`) и снос остаточных legacy-путей (`guides.py`, `stats.py`).
+- **Ветка:** `main` (Спринт 17: закрытие OOUX-очереди + модуляризация `db/repos/*`)
+- **Сделано в Спринте 17:**
+  - `meal_plans`: ручная замена 1 слота (`swap_meal_plan_slot`) и удаление без авто-пересборки (`delete_meal_plan_slot`), кнопка `✏️ Сменить / убрать блюдо` в `handlers/kitchen.py` с защитой `household_id` и `student`-режима.
+  - `pantry_items`: inline-редактор срока годности (`📅 Править срок` -> `+3/+7/+14 дн.`, своя дата `FridgeExpiryState.waiting_date`, `clear_expires`).
+  - Delete-first роутинг (`handlers/menu.py`): `food:*` переведён в `handlers/kitchen.py`, `move:focus` — в `focus_cafe.cafe_start`.
+  - Модуляризация БД: выделены `day_plan_repo`, `pantry_repo`, `weights_repo`, `wellness_repo`, `inbox_repo`, `household_repo`, `mcp_auth_repo`; `db/repositories.py` сокращён с `6 084` до `3 879` строк со 100% паритетом символов.
+  - Локальные проверки: `256` тестов `OK` + `[SMOKE] OK`.
+- **Состояние прода (`rodnya`):** выполняется выкатка Спринта 17 и живое QA в Telegram Web (`@HiDL_bot`).
 - **Блокеры:** нет.
