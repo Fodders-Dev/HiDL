@@ -52,7 +52,11 @@ def infer_vault_kind_offline(raw_text: str, *, default: str = "place") -> str:
     return default if default in VAULT_KIND_META else "place"
 
 
-def _extract_event_date(raw_text: str, now_utc: Optional[datetime.datetime] = None) -> str:
+def _extract_event_date(
+    raw_text: str,
+    now_utc: Optional[datetime.datetime] = None,
+    tz_str: str = "UTC",
+) -> str:
     txt = str(raw_text or "")
     m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", txt)
     if m_iso:
@@ -65,16 +69,21 @@ def _extract_event_date(raw_text: str, now_utc: Optional[datetime.datetime] = No
         except ValueError:
             pass
     now = now_utc or utc_now()
-    resolved = resolve_temporal_expression(txt, now, "UTC")
-    if resolved and resolved.get("due_date"):
-        return str(resolved["due_date"])
+    resolved = resolve_temporal_expression(None, None, txt, now, tz_str or "UTC")
+    if resolved and resolved.resolved_date:
+        return str(resolved.resolved_date)
     return ""
 
 
-def parse_vault_input_offline(raw_text: str, *, kind_hint: str = "") -> Dict[str, Any]:
+def parse_vault_input_offline(
+    raw_text: str,
+    *,
+    kind_hint: str = "",
+    tz_str: str = "UTC",
+) -> Dict[str, Any]:
     clean = re.sub(r"\s+", " ", str(raw_text or "").strip())
     kind = kind_hint if kind_hint in VAULT_KIND_META else infer_vault_kind_offline(clean)
-    event_date = _extract_event_date(clean)
+    event_date = _extract_event_date(clean, tz_str=tz_str)
 
     # Отделяем префикс вида "Где лежит: ..." или "В аптечку: ..."
     body = re.sub(
@@ -118,10 +127,11 @@ async def parse_vault_input(
     image_bytes: Optional[bytes] = None,
     image_mime: str = "image/jpeg",
     kind_hint: str = "",
+    tz_str: str = "UTC",
     llm_client_instance: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
     """Распознать фото/запись для Памяти жизни (Vision + офлайн fallback)."""
-    offline = parse_vault_input_offline(raw_text, kind_hint=kind_hint)
+    offline = parse_vault_input_offline(raw_text, kind_hint=kind_hint, tz_str=tz_str)
     client = llm_client_instance or default_llm_client
     if not image_bytes or not client.is_configured():
         return {"ok": True, "used_llm": False, "entry": offline}
@@ -148,7 +158,7 @@ async def parse_vault_input(
             k = offline["kind"]
         ev_date = str(d.get("event_date") or offline["event_date"] or "").strip()
         if ev_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", ev_date):
-            ev_date = _extract_event_date(ev_date)
+            ev_date = _extract_event_date(ev_date, tz_str=tz_str)
         return {
             "ok": True,
             "used_llm": True,

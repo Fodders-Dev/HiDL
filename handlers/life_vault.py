@@ -202,6 +202,7 @@ async def handle_vault_photo_from_chat(
         raw_text=caption,
         image_bytes=img_bytes,
         kind_hint=kind_hint,
+        tz_str=str(user.get("timezone") or "UTC"),
     )
     entry = parsed["entry"]
     saved = await repo.create_life_vault_item(
@@ -322,7 +323,11 @@ async def vault_add_text_msg(message: types.Message, state: FSMContext, db) -> N
         txt, kb = await render_vault_hub(db, user)
         await message.answer(txt, reply_markup=kb, parse_mode="HTML")
         return
-    parsed = await life_vault_service.parse_vault_input(raw_text=raw, kind_hint=kind_hint)
+    parsed = await life_vault_service.parse_vault_input(
+        raw_text=raw,
+        kind_hint=kind_hint,
+        tz_str=str(user.get("timezone") or "UTC"),
+    )
     entry = parsed["entry"]
     saved = await repo.create_life_vault_item(
         db,

@@ -19,8 +19,8 @@ from db.repos import (
     weights_repo,
     wellness_repo,
 )
-from handlers import kitchen, menu
-from services import kitchen_ai
+from handlers import kitchen, life_vault, menu
+from services import kitchen_ai, life_vault_service
 from utils.time import utc_now
 from utils.user import ensure_user
 
@@ -303,3 +303,25 @@ class Sprint17QueueOouxAndRefactorTests(unittest.IsolatedAsyncioTestCase):
         for folder in ("db", "handlers", "services", "scheduler", "utils", "keyboards", "mcp_server", "hidl"):
             for p in (root / folder).rglob("*.py"):
                 self.assertNotIn("utcnow(", p.read_text(encoding="utf-8"), str(p))
+
+    async def test_life_vault_text_add_dateless_and_verbal_date(self) -> None:
+        state = _FakeState()
+        await state.set_state(life_vault.VaultAddState.waiting_input)
+        await state.update_data(vault_kind_hint="place")
+
+        msg_plain = _FakeMessage(97001, "Владелец", text="QA Запасной ключ S17 на верхней полке")
+        await life_vault.vault_add_text_msg(msg_plain, state, self.db)
+        self.assertTrue(msg_plain.answers)
+        self.assertIn("Сохранила в Память жизни", msg_plain.answers[-1][0])
+        self.assertIsNone(state.state)
+
+        found = await repo.search_life_vault_items(self.db, int(self.owner["id"]), "Запасной ключ S17")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["event_date"], "")
+
+        verbal = life_vault_service.parse_vault_input_offline(
+            "Папа хочет термос, ДР 15 декабря",
+            kind_hint="person_gift",
+            tz_str="Europe/Moscow",
+        )
+        self.assertTrue(str(verbal["event_date"]).endswith("-12-15"), verbal)

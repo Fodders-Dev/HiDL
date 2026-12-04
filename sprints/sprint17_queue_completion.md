@@ -26,3 +26,8 @@
 ### Волна D — Автотесты и документация
 - Добавлен `tests/test_sprint17_queue_ooux_and_refactor.py` (`:memory:` SQLite, `addAsyncCleanup`, проверка прав, FSM, Delete-first роутинга и паритета `db/repos/*`).
 - Обновлены `docs/hidl-object-map.md`, `docs/architecture.md`, `STATUS.md`.
+
+### Волна E — Живое QA в Telegram Web и хотфикс `/vault`
+- Проверены живьём `/wardrobe`, `/today`, `/kitchen` (`Меню на 3 дня -> ✏️ Сменить / убрать блюдо`, `Холодильник -> 📅 Править срок`) и `/vault`.
+- При живом тесте `/vault` выявлен `TypeError` в `services/life_vault_service.py` (`_extract_event_date` вызывал `resolve_temporal_expression(txt, now, "UTC")` с неверной арностью и читал `due_date` вместо `resolved_date`): исправлено в `services/life_vault_service.py` и `handlers/life_vault.py`, покрыто регрессионным тестом.
+
