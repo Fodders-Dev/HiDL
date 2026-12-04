@@ -144,8 +144,9 @@ _TASK_ACTION_START_RE = re.compile(
 
 _SUPPORT_TRIGGER_RE = re.compile(
     r"(?iu)(?:\bтревож\w*|\bтревог\w*|\bпаник\w*|\bне\s+могу\s+заснуть\b|\bбессонниц\w*|"
-    r"\bплохо\s+сп(?:ал[аи]?|лю)\b|\bнет\s+сил\b|\bмало\s+сил\b|\bвыжат[аы]?\b|"
-    r"\bвыгорел[аи]?\b|\bтяжело\b|\bгрустн\w*|\bпережива\w*|\bбоюсь\b|\bстрашно\b|\bодиноко\b)"
+    r"\bплохо\s+сп(?:ал[аи]?|лю)\b|\bнет\s+сил\b|\bмало\s+сил\b|\bсил\s+ноль\b|\bвыжат[аы]?\b|"
+    r"\bвыгор\w*|\bтяжело\b|\bгрустн\w*|\bпережива\w*|\bбоюсь\b|\bстрашно\b|\bодиноко\b|"
+    r"\bзаебал\w*|\bдостал[оаи]?\b|\bне\s+могу\s+(?:начать|заставить\w*)\b)"
 )
 
 _SICK_SIGNAL_RE = re.compile(
@@ -231,7 +232,7 @@ _SECONDARY_SPLIT_RE = re.compile(
 
 _AND_ACTION_SPLIT_RE = re.compile(
     r"\s+и\s+(?=(?:позвонить|написать|сделать|забрать|оплатить|купить|убрать|помыть|"
-    r"напомн\w*|записаться|отправить|потратил\w*)\b)",
+    r"напомн\w*|записаться|отправить|потратил\w*|(?:ещё\s+)?иде[яю]\b|а\s+ещё\b|кстати\b))",
     re.IGNORECASE,
 )
 
@@ -878,9 +879,23 @@ def _extract_bedtime_hhmm(raw: str) -> Optional[str]:
 def _clean_idea_title(raw: str) -> str:
     txt = (raw or "").strip()
     txt = re.sub(r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:придумал[аи]?\s+)", "", txt).strip()
+    txt = re.sub(r"(?iu)^(?:а\s+)?(?:ещё\s+)?иде[яю]\b(?:\s*[:\-–—]\s*|\s+)(?=\S)", "", txt).strip()
     txt = re.sub(r"(?iu)^(?:хочу\s+когда-?нибудь\s+|когда-?нибудь\s+хочу\s+|когда-?нибудь\s+)", "", txt).strip()
     txt = re.sub(r"(?iu)^идею\b", "Идея", txt)
     return _capitalize_first(txt) or _capitalize_first(raw)
+
+
+def _split_shopping_items(clause: str) -> list[str]:
+    """Разбить короткую покупку с запятыми/'и' (например 'купить овсяное молоко и бананы') на позиции."""
+    cleaned = _clean_shopping_title(clause)
+    if not cleaned:
+        return []
+    parts = [p.strip(" ,.;") for p in re.split(r",|\s+и\s+", cleaned) if p.strip(" ,.;")]
+    if len(parts) <= 1:
+        return [cleaned]
+    if all(1 <= len(p.split()) <= 4 for p in parts):
+        return [_capitalize_first(_nominative_shopping_phrase(p)) for p in parts if p]
+    return [cleaned]
 
 
 def _clean_shopping_remove_title(raw: str) -> str:
@@ -951,6 +966,13 @@ def _clean_reminder_title(raw: str, resolved_time: Optional[str]) -> str:
     return _capitalize_first(txt) or "Напоминание"
 
 
+_IMPLICIT_APPT_DATE_RE = re.compile(
+    r"(?iu)\b(?:сегодня|завтра|послезавтра)\b.*\bв\s+\d{1,2}:\d{2}\b|\bв\s+\d{1,2}:\d{2}\b.*\b(?:сегодня|завтра|послезавтра)\b"
+)
+_IMPLICIT_APPT_EXCLUDE_RE = re.compile(
+    r"(?iu)\b(?:вчера|напомн\w*|потратил\w*|купил\w*|съел\w*|поел\w*|выпил\w*|"
+    r"проснул\w*|встал\w*|лёг\w*|легла|ложусь|взвесил\w*|пробежал\w*|сделал\w*|отмен\w*|удал\w*)\b"
+)
 _CALENDAR_EVENT_TRIGGER_RE = re.compile(
     r"(?iu)(?:\b(?:запиш[иь]|добав[иь]|постав[иь]|внес[иь]|занес[иь]|сохран[иь])\s+в\s+(?:google\s+|гугл\s+)?календар\w*|"
     r"\bв\s+(?:google\s+|гугл\s+)?календар\w*\s+(?:на|в|завтра|сегодня|послезавтра|\d)|"
@@ -1329,7 +1351,11 @@ def parse_inbox_fallback(
                 )
                 continue
 
-        if _CALENDAR_EVENT_TRIGGER_RE.search(clause):
+        if _CALENDAR_EVENT_TRIGGER_RE.search(clause) or (
+            _IMPLICIT_APPT_DATE_RE.search(clause)
+            and not _IMPLICIT_APPT_EXCLUDE_RE.search(clause)
+            and not _REMINDER_TRIGGER_RE.search(clause)
+        ):
             rng = _extract_time_range(clause)
             schedule = resolve_temporal_expression(
                 date_hint="",
@@ -1400,6 +1426,23 @@ def parse_inbox_fallback(
                 source_quote=clause,
             )
         elif _SHOPPING_TRIGGER_RE.search(clause):
+            split_titles = _split_shopping_items(clause)
+            if len(split_titles) > 1:
+                for st in split_titles:
+                    items.append(
+                        _apply_guardrails(
+                            ParsedInboxItem(
+                                kind="shopping",
+                                title=st,
+                                source_quote=clause,
+                                quantity=1.0,
+                                unit="шт",
+                            ),
+                            now_utc=now_utc,
+                            tz_str=tz_str,
+                        )
+                    )
+                continue
             qty, unit = _extract_shopping_qty_unit(clause)
             item = ParsedInboxItem(
                 kind="shopping",
@@ -1468,7 +1511,7 @@ def parse_inbox_fallback(
                 title=_capitalize_first(clause),
                 source_quote=clause,
             )
-        elif _DIARY_FEELING_RE.search(clause) and not _EXPLICIT_OBLIGATION_RE.search(clause):
+        elif (_DIARY_FEELING_RE.search(clause) or _SUPPORT_TRIGGER_RE.search(clause)) and not _EXPLICIT_OBLIGATION_RE.search(clause):
             item = ParsedInboxItem(
                 kind="diary",
                 title=_capitalize_first(clause),
@@ -1614,10 +1657,10 @@ _QUERY_VAULT_RE = re.compile(
 )
 
 _QUERY_AGENT_RE = re.compile(
-    r"(?iu)(?:\b(?:личный|мой)\s+агент\b|\bагент\s+дня\b|"
+    r"(?iu)(?:\b(?:личный|мой)\s+агент\b|\bагент\s+дня\b|^\s*агент[\s,:]|"
     r"\b(?:что|чем)\s+(?:мне\s+)?сейчас\s+(?:нужно\s+|надо\s+)?(?:делать|заняться)\b|"
     r"\bкакой\s+(?:у\s+меня\s+)?сейчас\s+(?:блок|план)\b|"
-    r"\b(?:составь|покажи|собери|распиши)\s+(?:мне\s+)?расписание(?:\s+на\s+день|\s+дня)?\b|"
+    r"\b(?:составь|покажи|собери|распиши|пересобер[иь]|пересобрать|обнов[иь]|перепланируй)\s+(?:мне\s+)?(?:расписан\w*|план\b(?:\s+на\s+(?:остаток\s+дня|день|сегодня))?)\b|"
     r"\bпомоги\s+вкатиться\b)"
 )
 

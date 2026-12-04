@@ -513,8 +513,7 @@ def get_current_and_next_block(
         )
         return upcoming, nxt, max(0, _to_min(upcoming["start_time"]) - now_m)
 
-    fallback = next((b for b in ordered if b.get("status") == "planned"), None)
-    return fallback, None, 0
+    return None, None, 0
 
 
 def _build_offline_playbook(
@@ -739,6 +738,7 @@ async def suggest_cultural_events(
     *,
     now_utc: Optional[datetime.datetime] = None,
     exclude_titles: Optional[Sequence[str]] = None,
+    user_request: str = "",
     llm_client_instance: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
     """Подобрать 3 культурные и досуговые идеи под город, интересы и свободные окна пользователя."""
@@ -751,24 +751,36 @@ async def suggest_cultural_events(
     interests = list(profile.get("culture_interests") or ["выставки", "кино", "театр", "концерты", "лекции"])
     hobbies = list(profile.get("hobbies") or [])
     excluded = {str(x).strip().casefold() for x in (exclude_titles or []) if str(x or "").strip()}
+    req_low = str(user_request or "").casefold()
+    wants_weekend = any(w in req_low for w in ("выходн", "суббот", "воскрес", "уикенд"))
+    wants_unusual = any(w in req_low for w in ("необыч", "оригиналь", "редк", "иммерсив", "секрет", "атмосфер"))
 
-    # Оценим свободное вечернее/выходное окно
+    # Учитываем ВСЕ занятые слоты дня (включая workout, meal, chore, leisure), чтобы не наслаиваться на спорт/ужин
     blocks = await repo.list_agent_blocks(db, uid, local_date)
-    busy = [(_to_min(b["start_time"]), _to_min(b["end_time"])) for b in blocks if b.get("block_kind") in {"event", "task"}]
+    busy = [
+        (_to_min(b["start_time"]), _to_min(b["end_time"]))
+        for b in blocks
+        if b.get("block_kind") != "rest"
+    ]
     wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, local_date)
-    free_evening = _free_windows(max(_to_min(wake_str), 17 * 60), _to_min(sleep_str, 23 * 60), busy)
-    slot_hint = (
-        f"сегодня {_from_min(free_evening[0][0])}–{_from_min(min(free_evening[0][0] + 120, free_evening[0][1]))}"
-        if free_evening and (free_evening[0][1] - free_evening[0][0]) >= 60
-        else "ближайший свободный вечер 19:00–21:00"
-    )
+    now_m = _now_local_min(now, tz)
+    min_start_today = max(_to_min(wake_str), 14 * 60, _round_up_5(now_m) + 15)
+    if min_start_today >= _to_min(sleep_str, 23 * 60) - 60:
+        min_start_today = max(_to_min(wake_str), 14 * 60)
+    free_today = _free_windows(min_start_today, _to_min(sleep_str, 23 * 60), busy)
+    big_free = [w for w in free_today if (w[1] - w[0]) >= 60]
+    if big_free:
+        w0 = big_free[0]
+        slot_hint = f"сегодня {_from_min(w0[0])}–{_from_min(min(w0[0] + 120, w0[1]))}"
+    else:
+        slot_hint = "воскресенье 16:00–18:00" if wants_weekend else "ближайший свободный вечер 19:00–21:00"
 
     couple_wishes = await repo.list_life_vault_items(db, uid, kind="couple_wish", status="active")
     wish_hint = ", ".join(str(w.get("title") or "") for w in couple_wishes[:3] if w.get("title"))
 
     catalog = [
         {
-            "title": f"Вечерняя выставка или арт-галерея ({city})",
+            "title": f"Вечерняя выставка или иммерсивная галерея ({city})",
             "category": "выставки",
             "duration_min": 90,
             "suggested_slot": slot_hint,
@@ -780,56 +792,64 @@ async def suggest_cultural_events(
             "title": f"Авторское кино / ретроспектива в уютном зале ({city})",
             "category": "кино",
             "duration_min": 120,
-            "suggested_slot": slot_hint,
+            "suggested_slot": "воскресенье 18:00–20:00" if wants_weekend else slot_hint,
             "why": "Готовый сценарий переключения вечером, если хочется отдохнуть головой.",
             "how_to_go": "Возьми вечерний сеанс после основного ужина и отключи уведомления на 2 часа.",
             "check_note": "Проверь расписание сеансов на сегодня перед выходом.",
         },
         {
-            "title": f"Открытая лекция, книжный клуб или камерный концерт ({city})",
+            "title": f"Виниловый бар, джаз-клуб или ночной планетарий ({city})",
             "category": "концерты/лекции",
             "duration_min": 90,
-            "suggested_slot": "выходные 18:00–19:30",
-            "why": "Мягкий культурный выход с новой темой и живой атмосферой.",
-            "how_to_go": "Выбери один формат под текущее настроение: джаз/квартет, лекторий или малая сцена театра.",
+            "suggested_slot": "суббота 20:00–21:30" if wants_weekend else "выходные 18:00–19:30",
+            "why": "Необычный камерный формат с живой атмосферой вместо стандартного кино.",
+            "how_to_go": "Выбери один формат под настроение: джаз/квартет, вечерний лекторий или ночной сеанс под куполом.",
             "check_note": "Уточни наличие мест и время входа на странице площадки.",
         },
         {
-            "title": f"Малая сцена театра или стендап-концерт ({city})",
+            "title": f"Иммерсивный спектакль или лабораторная сцена ({city})",
             "category": "театр",
             "duration_min": 110,
-            "suggested_slot": "пятница/суббота 19:30",
+            "suggested_slot": "воскресенье 19:00–20:50" if wants_weekend else "пятница/суббота 19:30",
             "why": "Живые эмоции и чёткая смена обстановки после рабочей недели.",
-            "how_to_go": "Для камерных залов часто хватает билетов за 1–2 дня.",
+            "how_to_go": "Для камерных сцен и малых залов обычно хватает билетов за 1–2 дня.",
             "check_note": "Сверь точный адрес сцены и время начала спектакля.",
         },
         {
-            "title": f"Тематическая прогулка по историческому маршруту ({city})",
+            "title": f"Вечерняя архитектурная экскурсия по дворам/крышам ({city})",
             "category": "прогулка",
-            "duration_min": 75,
-            "suggested_slot": "суббота 15:00–16:15",
-            "why": "Совмещает свежий воздух, движение и культурный маршрут.",
-            "how_to_go": "Возьми горячий напиток с собой и выбери 3–4 точки: архитектура, переулки, книжный.",
-            "check_note": "Посмотри погоду и тёплую одежду в /wardrobe.",
+            "duration_min": 90,
+            "suggested_slot": "суббота 15:00–16:30" if wants_weekend else "суббота 15:00–16:15",
+            "why": "Нестандартный маршрут с историями города вместо обычной прогулки.",
+            "how_to_go": "Возьми горячий напиток с собой и подбери тёплую одежду в /wardrobe.",
+            "check_note": "Уточни точку сбора группы перед выходом.",
         },
     ]
 
     interest_cf = {i.casefold() for i in interests}
     filtered = [c for c in catalog if c["title"].casefold() not in excluded]
-    filtered.sort(key=lambda c: (0 if c["category"].casefold() in interest_cf else 1))
+    filtered.sort(
+        key=lambda c: (
+            0 if (wants_unusual and c["category"] in {"концерты/лекции", "театр", "прогулка"}) else 1,
+            0 if c["category"].casefold() in interest_cf else 1,
+        )
+    )
     picks = filtered[:3] if filtered else catalog[:3]
 
     client = llm_client_instance or default_llm_client
     if client.is_configured():
         prompt = (
             f"Город: {city}\n"
+            f"Запрос пользователя: {user_request or 'подборка досуга и культуры'}\n"
             f"Культурные интересы: {', '.join(interests)}\n"
             f"Хобби: {', '.join(hobbies)}\n"
-            f"Свободное окно: {slot_hint}\n"
+            f"Свободное окно сегодня (без наложения на спорт и дела): {slot_hint}\n"
             f"Идеи пользователя из Досуга пары: {wish_hint or 'нет'}\n"
             f"Исключить названия: {', '.join(sorted(excluded)) or 'нет'}\n"
             "Предложи 3 конкретных, реалистичных культурных/досуговых формата в этом городе. "
-            "НЕ выдумывай URL-ссылки и точные цены; честно укажи формат и совет сверить расписание площадки."
+            + ("Обязательно предложи НЕОБЫЧНЫЕ, камерные или нетипичные форматы (не банальные музеи/крупные кинотеатры, а иммерсив, джаз/винил, ночной планетарий, инди-лаборатория, прогулка по скрытым дворам). " if wants_unusual else "")
+            + ("Распредели варианты на оба выходных дня (суббота и воскресенье) в разные окна. " if wants_weekend else "")
+            + "НЕ выдумывай URL-ссылки, конкретные цены и несуществующие названия текущих выставок; честно укажи совет сверить расписание площадки."
         )
         sys_prompt = (
             "Ты культурный консьерж HiDL. Верни СТРОГО JSON:\n"

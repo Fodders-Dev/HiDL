@@ -92,13 +92,22 @@ async def render_agent_hub(
     ]
     if active_blk:
         a_icon = svc.KIND_ICONS.get(str(active_blk.get("block_kind")), "🎯")
-        st_lbl = "идёт" if active_blk.get("status") == "in_progress" else f"осталось/до старта ~{mins_left} мин"
+        now_m = svc._to_min(now_hhmm, 12 * 60)  # noqa: SLF001
+        s_m = svc._to_min(active_blk["start_time"])  # noqa: SLF001
+        if active_blk.get("status") == "in_progress" or s_m <= now_m:
+            st_lbl = f"идёт, осталось ~{mins_left} мин"
+        else:
+            st_lbl = f"старт через ~{mins_left} мин"
         lines.append(
             f"\n🔥 <b>Сейчас в фокусе ({_esc(active_blk['start_time'])}–{_esc(active_blk['end_time'])}, {st_lbl}):</b>\n"
             f"{a_icon} <b>{_esc(active_blk['title'])}</b>"
         )
     elif total_cnt > 0:
-        lines.append("\n✅ <b>Все блоки на сегодня закрыты!</b> Можно переключиться на отдых или культуру.")
+        has_planned = any(b.get("status") == "planned" for b in blocks)
+        if has_planned:
+            lines.append("\n🌙 <b>На сегодня запланированные слоты уже прошли — отдыхай</b> (можно нажать «🔄 Пересобрать день» или добавить вечерний блок).")
+        else:
+            lines.append("\n✅ <b>Все блоки на сегодня закрыты!</b> Можно переключиться на отдых или культуру.")
 
     if next_blk:
         n_icon = svc.KIND_ICONS.get(str(next_blk.get("block_kind")), "🎯")
@@ -218,12 +227,13 @@ async def render_culture_picks(
     *,
     now_utc: Optional[datetime.datetime] = None,
     exclude_prev: bool = False,
+    user_request: str = "",
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Собрать экран культурного консьержа (3 идеи под город, интересы и свободные окна)."""
     uid = int(user["id"])
     prev_titles = [str(x.get("title") or "") for x in _CULTURE_CACHE.get(uid, [])] if exclude_prev else []
     res = await svc.suggest_cultural_events(
-        db, user, now_utc=now_utc, exclude_titles=prev_titles
+        db, user, now_utc=now_utc, exclude_titles=prev_titles, user_request=user_request
     )
     items = list(res.get("items") or [])
     _CULTURE_CACHE[uid] = items

@@ -3802,6 +3802,7 @@ from db.repos.nutrition_repo import (  # noqa: F401
     delete_workout_log,
     find_user_food_product,
     get_active_pending_meal,
+    get_latest_meal_check,
     get_meal_log,
     get_nutrition_cache,
     get_pending_meal_by_id,

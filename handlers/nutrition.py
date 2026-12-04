@@ -1069,6 +1069,44 @@ async def kbju_label_add_start_cb(callback: types.CallbackQuery, state: FSMConte
     await callback.answer()
 
 
+async def _save_and_reply_user_label(
+    message: types.Message,
+    state: FSMContext,
+    db,
+    user: dict,
+    *,
+    name_key: str,
+    title: str,
+    brand: str,
+    per_100g: dict,
+    default_serving_g: float,
+    source: str,
+) -> None:
+    """Сохранить или обновить пользовательскую этикетку и показать карточку."""
+    existing_items = await repo.list_user_food_products(db, int(user["id"]), limit=100)
+    was_existing = any(it.get("name_key") == name_key for it in existing_items)
+    await repo.upsert_user_food_product(
+        db,
+        int(user["id"]),
+        name_key,
+        title,
+        brand=brand,
+        per_100g=per_100g,
+        default_serving_g=default_serving_g,
+        source=source,
+    )
+    items = await repo.list_user_food_products(db, int(user["id"]), limit=100)
+    saved = next((it for it in items if it.get("name_key") == name_key), items[0] if items else None)
+    await state.clear()
+    prefix = "🔄 Обновила существующую этикетку" if was_existing else "✅ Этикетка сохранена"
+    if not saved:
+        text, kb = await render_labels_list(db, user, page=0)
+        await message.answer(f"{prefix}.\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+    card_text, card_kb = render_label_card(saved, page=0)
+    await message.answer(f"{prefix}!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
+
+
 @router.message(LabelEditState.add_input, F.photo)
 async def kbju_label_add_photo(message: types.Message, state: FSMContext, db) -> None:
     user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
@@ -1101,25 +1139,18 @@ async def kbju_label_add_photo(message: types.Message, state: FSMContext, db) ->
     if not title or title.lower().startswith("продукт ("):
         title = (message.caption or "Продукт с этикетки").strip()[:65]
     nkey = nutrition_web.normalize_food_query(title) or title.casefold()
-    await repo.upsert_user_food_product(
+    await _save_and_reply_user_label(
+        message,
+        state,
         db,
-        int(user["id"]),
-        nkey,
-        title,
+        user,
+        name_key=nkey,
+        title=title,
         brand=str(parsed.get("brand") or ""),
         per_100g=per_100g,
         default_serving_g=float(parsed.get("serving_g") or 100.0),
         source="label",
     )
-    items = await repo.list_user_food_products(db, int(user["id"]), limit=20)
-    saved = next((it for it in items if it.get("name_key") == nkey), items[0] if items else None)
-    await state.clear()
-    if not saved:
-        text, kb = await render_labels_list(db, user, page=0)
-        await message.answer(f"✅ Этикетка сохранена.\n\n{text}", reply_markup=kb, parse_mode="HTML")
-        return
-    card_text, card_kb = render_label_card(saved, page=0)
-    await message.answer(f"✅ Этикетка сохранена!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
 
 
 @router.message(LabelEditState.add_input, lambda m: bool(m.text and not m.text.startswith("/")))
@@ -1147,25 +1178,18 @@ async def kbju_label_add_text(message: types.Message, state: FSMContext, db) -> 
             parse_mode="HTML",
         )
         return
-    await repo.upsert_user_food_product(
+    await _save_and_reply_user_label(
+        message,
+        state,
         db,
-        int(user["id"]),
-        parsed["name_key"],
-        parsed["title"],
+        user,
+        name_key=parsed["name_key"],
+        title=parsed["title"],
         brand=parsed.get("brand") or "",
         per_100g=parsed["per_100g"],
         default_serving_g=parsed["default_serving_g"],
         source="manual_label",
     )
-    items = await repo.list_user_food_products(db, int(user["id"]), limit=20)
-    saved = next((it for it in items if it.get("name_key") == parsed["name_key"]), items[0] if items else None)
-    await state.clear()
-    if not saved:
-        text, kb = await render_labels_list(db, user, page=0)
-        await message.answer(f"✅ Этикетка сохранена.\n\n{text}", reply_markup=kb, parse_mode="HTML")
-        return
-    card_text, card_kb = render_label_card(saved, page=0)
-    await message.answer(f"✅ Этикетка сохранена!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("kbju:label_edit:"))

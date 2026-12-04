@@ -22,7 +22,7 @@ from services import advice_service, antiparalysis_service, coach_knowledge, fit
 from services.inbox_parser import resolve_temporal_expression
 from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
-from utils.sender import safe_edit
+from utils.sender import clamp_telegram_text, safe_edit
 from utils.time import format_date_display, local_date_str, utc_now
 from utils.user import ensure_user
 
@@ -128,7 +128,7 @@ async def handle_free_text_inbox(message: types.Message, db) -> None:
     await _send_outcome_media(message, getattr(outcome, "media_file_ids", None))
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
-        reply_text,
+        clamp_telegram_text(reply_text),
         reply_markup=outcome.reply_markup or main_menu_keyboard(user),
     )
 
@@ -164,7 +164,7 @@ async def handle_voice_inbox(message: types.Message, state: FSMContext, db) -> N
     await _send_outcome_media(message, getattr(outcome, "media_file_ids", None))
     reply_text = f"{night_notice}\n\n{outcome.reply_text}" if night_notice else outcome.reply_text
     await message.answer(
-        reply_text,
+        clamp_telegram_text(reply_text),
         reply_markup=outcome.reply_markup or main_menu_keyboard(user),
     )
 

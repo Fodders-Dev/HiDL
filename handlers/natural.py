@@ -1,4 +1,5 @@
 import datetime
+import html as _html
 import re
 
 from aiogram import Router, types
@@ -8,23 +9,13 @@ from aiogram.fsm.context import FSMContext
 from db import repositories as repo
 from handlers.inbox import handle_free_text_inbox
 from keyboards.common import main_menu_keyboard
-from utils.menu_match import is_single_clause_reminder, looks_like_expense
+from utils.menu_match import is_single_clause_reminder
 from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 from utils.nlp import match_simple_intent
 from utils.profile import is_student_mode
 
 router = Router()
-
-
-def _extract_amount(text: str):
-    m = re.search(r"(\d+(?:[.,]\d+)?)", text)
-    if not m:
-        return None
-    try:
-        return float(m.group(1).replace(",", "."))
-    except Exception:
-        return None
 
 
 def _extract_time(text: str):
@@ -53,6 +44,45 @@ async def natural_handler(message: types.Message, db, state: FSMContext) -> None
     if not student and await repo.get_active_pending_meal(db, int(profile["id"])) is not None:
         await handle_free_text_inbox(message, db)
         return
+    # Короткое подтверждение или отказ после примерки еды (meal_check: "ок, съел", "полпорции", "не буду")
+    if not student:
+        norm_confirm = re.sub(r"[^а-яёa-z0-9\s]", " ", text).strip()
+        norm_confirm = re.sub(r"\s+", " ", norm_confirm)
+        commit_phrases = {
+            "ок съел", "ок съела", "ок я съел", "ок я съела", "съел", "съела",
+            "я съел", "я съела", "ок беру", "ок буду", "беру", "ем", "буду", "поел", "поела",
+        }
+        half_phrases = {
+            "ок полпорции", "полпорции", "половину", "половина", "съем половину", "возьму половину",
+        }
+        cancel_phrases = {
+            "не буду", "не буду есть", "передумал", "передумала", "пропущу",
+        }
+        if norm_confirm in (commit_phrases | half_phrases | cancel_phrases):
+            check_pending = await repo.get_latest_meal_check(db, int(profile["id"]))
+            if check_pending is not None:
+                if norm_confirm in cancel_phrases:
+                    await repo.resolve_pending_meal(db, int(check_pending["id"]), status="cancelled")
+                    await message.answer(
+                        f"Окей, «{check_pending.get('title') or 'блюдо'}» не записываю 👍",
+                        reply_markup=main_menu_keyboard(profile),
+                    )
+                    return
+                mult = 0.5 if norm_confirm in half_phrases else 1.0
+                from services import inbox_service
+
+                res = await inbox_service.commit_pending_meal(db, dict(profile), check_pending, mult=mult)
+                rem = (res.get("advice") or {}).get("remaining") or {}
+                rem_kcal = rem.get("kcal", "?")
+                rem_p = rem.get("protein_g", "?")
+                await message.answer(
+                    f"🍽 Записала: <b>{_html.escape(str(res['title']))}</b> — ~{res['kcal']} ккал "
+                    f"(Б {res['protein_g']:g} / Ж {res['fat_g']:g} / У {res['carbs_g']:g})\n"
+                    f"Остаток на сегодня: <b>{rem_kcal} ккал</b> · белка {rem_p} г",
+                    parse_mode="HTML",
+                    reply_markup=main_menu_keyboard(profile),
+                )
+                return
     # быстрые намерения (только для legacy-режима; голые "ок"/"ok"/"👍" не перехватываем)
     legacy_pings_on = (
         int(profile.get("pulse_enabled") if profile.get("pulse_enabled") is not None else 1) == 0
@@ -147,34 +177,5 @@ async def natural_handler(message: types.Message, db, state: FSMContext) -> None
             )
             return
 
-    # траты
-    if not student and looks_like_expense(text_original):
-        amount = _extract_amount(text)
-        if amount is None:
-            await handle_free_text_inbox(message, db)
-            return
-        
-        # Извлекаем категорию: ищем слово после "на" 
-        # "потратила 500 на еду" → "еду"
-        # "потратила 500 рублей на такси" → "такси"
-        category = "другое"
-        na_match = re.search(r"\bна\s+(\w+)", text)
-        if na_match:
-            category = na_match.group(1)
-        else:
-            # Fallback: ищем существительное после числа
-            words = text.split()
-            for i, w in enumerate(words):
-                if re.match(r"\d", w) and i + 1 < len(words):
-                    next_word = words[i + 1]
-                    if next_word.isalpha() and next_word not in ("рублей", "руб", "р", "на"):
-                        category = next_word
-                        break
-        
-        user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-        await repo.add_expense(db, user["id"], amount, category)
-        await message.answer(f"Записала трату: {amount:.0f} ₽ ({category}).", reply_markup=main_menu_keyboard(profile))
-        return
-
-    # Все остальные свободные сообщения разбираем через единый голосовой/текстовый inbox
+    # Все остальные свободные сообщения (включая траты) разбираем через единый голосовой/текстовый inbox
     await handle_free_text_inbox(message, db)

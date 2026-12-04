@@ -16,6 +16,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def clamp_telegram_text(text: str, limit: int = 3950) -> str:
+    """Безопасно ограничить длину текста под лимит Telegram (4096 символов) без обрыва HTML-тегов."""
+    raw = str(text or "")
+    if len(raw) <= limit:
+        return raw
+    suffix = "\n…(обрезано для Telegram)"
+    cut = raw[: max(100, limit - len(suffix) - 24)]
+    nl = cut.rfind("\n")
+    if nl >= int(len(cut) * 0.6):
+        cut = cut[:nl]
+    last_lt = cut.rfind("<")
+    last_gt = cut.rfind(">")
+    if last_lt > last_gt:
+        cut = cut[:last_lt]
+    for tag in ("b", "i", "code", "pre", "u", "s"):
+        opens = cut.count(f"<{tag}>")
+        closes = cut.count(f"</{tag}>")
+        if opens > closes:
+            cut += f"</{tag}>" * (opens - closes)
+    return cut.rstrip() + suffix
+
+
 async def safe_edit(
     message: types.Message,
     text: str,
@@ -23,16 +45,17 @@ async def safe_edit(
     parse_mode: Optional[str] = None,
 ) -> None:
     """Попробовать отредактировать сообщение, если не получилось — отправить новое."""
+    safe_txt = clamp_telegram_text(text)
     kwargs: dict[str, object] = {"reply_markup": reply_markup}
     if parse_mode is not None:
         kwargs["parse_mode"] = parse_mode
     try:
-        await message.edit_text(text, **kwargs)
+        await message.edit_text(safe_txt, **kwargs)
     except Exception as exc:
         if "message is not modified" in str(exc).lower():
             return
         logger.debug("safe_edit failed; sending fallback message (%s)", type(exc).__name__)
-        await message.answer(text, **kwargs)
+        await message.answer(safe_txt, **kwargs)
 
 
 async def safe_edit_markup(

@@ -105,7 +105,7 @@ async def refresh_user_portrait_if_needed(
     if not is_student_mode(user) and (night_catches >= 1 or sleep_ignores >= 1 or sleep_debt >= 2):
         patterns.append("late_night_drift")
         bullets.append(
-            f"• Сон: бывали срывы/поздний онлайн (ночных поимок: {night_catches}, долг сна: {sleep_debt})."
+            f"• Сон: бывали срывы/поздний онлайн (ночных поимок: {night_catches}, долг сна: {sleep_debt} проп.)."
         )
     elif sleep_streak >= 3:
         patterns.append("sleep_steady")

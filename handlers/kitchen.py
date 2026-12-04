@@ -380,8 +380,14 @@ def _parse_expires(text: str) -> Tuple[str | None, str | None]:
     m_dm = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", raw)
     if m_dm:
         try:
-            cur_y = utc_now().year
-            dt = datetime.date(cur_y, int(m_dm.group(2)), int(m_dm.group(1)))
+            today_d = utc_now().date()
+            day_i, month_i = int(m_dm.group(1)), int(m_dm.group(2))
+            dt = datetime.date(today_d.year, month_i, day_i)
+            if dt < today_d - datetime.timedelta(days=1):
+                try:
+                    dt = datetime.date(today_d.year + 1, month_i, day_i)
+                except ValueError:
+                    dt = datetime.date(today_d.year + 1, month_i, 28)
             return dt.isoformat(), None
         except Exception:
             pass

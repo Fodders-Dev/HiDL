@@ -39,6 +39,7 @@ from services.inbox_parser import (
 )
 from utils.pantry import format_quantity
 from utils.rows import rows_to_dicts
+from utils.sender import clamp_telegram_text
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 from utils.profile import is_student_mode
 
@@ -114,7 +115,10 @@ def _format_amount(amount: Any) -> str:
 def _format_action_line(action: dict[str, Any]) -> str:
     kind = action.get("item_kind") or "diary"
     icon, label = KIND_LABELS.get(kind, ("📝", "Запись"))
-    title = _esc(action.get("title") or "")
+    raw_title = str(action.get("title") or "").strip()
+    if len(raw_title) > 240:
+        raw_title = raw_title[:239].rstrip() + "…"
+    title = _esc(raw_title)
     payload = _load_payload(action)
 
     if kind == "reminder":
@@ -137,7 +141,10 @@ def _format_action_line(action: dict[str, Any]) -> str:
     if kind == "expense":
         amt_str = _format_amount(payload.get("amount", 0))
         cat = _esc(payload.get("category") or action.get("title") or "другое")
-        return f"💸 Трата: {amt_str} ₽ ({cat})"
+        over_note = ""
+        if payload.get("limit_exceeded"):
+            over_note = f" ⚠️ (лимит {_format_amount(payload.get('cat_limit', 0))} ₽ превышен: {_format_amount(payload.get('spent_month', 0))} ₽)"
+        return f"💸 Трата: {amt_str} ₽ ({cat}){over_note}"
     if kind == "shopping_remove":
         if action.get("status") == "skipped" or payload.get("not_found"):
             return f"ℹ️ Не нашла «{title}» в покупках"
@@ -528,7 +535,7 @@ def render_inbox_summary(
         raw_text=raw_text,
         user=user,
     )
-    return "\n".join(lines), (kb if kb.inline_keyboard else None)
+    return clamp_telegram_text("\n".join(lines), limit=3900), (kb if kb.inline_keyboard else None)
 
 
 _PANTRY_KG_G_RE = re.compile(
@@ -970,6 +977,24 @@ async def _persist_parsed_items(
             cat = (item.category or item.title or "другое").strip().lower()
             if amt > 0:
                 exp_id = await repo.add_expense(db, user["id"], amt, cat)
+                limit_payload: dict[str, Any] = {}
+                try:
+                    cats = await repo.list_budget_categories(db, user["id"])
+                    match_cat = next(
+                        (dict(c) for c in cats if str(c["category"] or "").strip().casefold() == cat.casefold()),
+                        None,
+                    )
+                    if match_cat and float(match_cat.get("limit_amount") or 0) > 0:
+                        cat_lim = float(match_cat["limit_amount"])
+                        spent_30 = float(await repo.category_expense_sum(db, user["id"], cat, days=30))
+                        if spent_30 > cat_lim:
+                            limit_payload = {
+                                "limit_exceeded": True,
+                                "cat_limit": cat_lim,
+                                "spent_month": spent_30,
+                            }
+                except Exception:
+                    pass
                 action_id = await repo.create_inbox_action(
                     db,
                     user_id=user["id"],
@@ -979,7 +1004,7 @@ async def _persist_parsed_items(
                     target_id=exp_id,
                     title=item.title or cat.capitalize(),
                     source_quote=item.source_quote,
-                    payload={"amount": amt, "category": cat, "model_note": item.model_note},
+                    payload={"amount": amt, "category": cat, "model_note": item.model_note, **limit_payload},
                     status="active",
                 )
             else:
@@ -2569,7 +2594,7 @@ async def _build_query_response(
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🍽 Всё-таки съел(а)", callback_data=f"kbju:pcommit:{pid}:1"),
+                    InlineKeyboardButton(text="✅ Съел(а)", callback_data=f"kbju:pcommit:{pid}:1"),
                     InlineKeyboardButton(text="🍽 Полпорции", callback_data=f"kbju:pcommit:{pid}:0.5"),
                 ],
                 [
@@ -2657,26 +2682,37 @@ async def _build_query_response(
     if qt == "culture":
         from handlers import day_agent as day_agent_handler
 
-        txt, kb = await day_agent_handler.render_culture_picks(db, user, now_utc=now_utc)
+        txt, kb = await day_agent_handler.render_culture_picks(
+            db, user, now_utc=now_utc, user_request=raw_text
+        )
         return txt, kb, {"query_type": "culture"}
 
     if qt == "agent":
         from handlers import day_agent as day_agent_handler
 
         low_q = (raw_text or "").casefold()
-        want_full_hub = any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))
+        want_rebuild = any(k in low_q for k in ("остаток дня", "до сна", "на остаток", "на вечер", "пересобер"))
+        want_full_hub = want_rebuild or any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))
         tz_str = str(user.get("timezone") or "UTC")
         local_d = local_date_str(now_utc, tz_str)
         now_hhmm = format_time_local(now_utc, tz_str)
-        if not want_full_hub:
+        local_hour = int(now_hhmm.split(":")[0]) if ":" in now_hhmm else 12
+        if not want_full_hub and local_hour >= 5:
             plan = await day_agent_service.build_day_schedule(db, user, local_date=local_d, now_utc=now_utc)
             active_blk, _, _ = day_agent_service.get_current_and_next_block(plan["blocks"], now_hhmm)
             if active_blk:
                 card = await day_agent_handler.render_block_playbook_card(db, user, int(active_blk["id"]))
                 if card:
                     return card[0], card[1], {"query_type": "agent", "block_id": int(active_blk["id"])}
-        txt, kb = await day_agent_handler.render_agent_hub(db, user, now_utc=now_utc)
-        return txt, kb, {"query_type": "agent"}
+        txt, kb = await day_agent_handler.render_agent_hub(
+            db, user, now_utc=now_utc, force_rebuild=want_rebuild
+        )
+        if 0 <= local_hour < 5:
+            txt = (
+                f"🌙 <i>Сейчас {now_hhmm} ночи — лучше отдохнуть и поспать; на наступивший день график готов ниже:</i>\n\n"
+                + txt
+            )
+        return clamp_telegram_text(txt), kb, {"query_type": "agent"}
 
     fallback_reply = _esc(parsed.reply_text) if parsed.reply_text else (
         "Не совсем поняла, где искать. Могу открыть план на сегодня или дневник."

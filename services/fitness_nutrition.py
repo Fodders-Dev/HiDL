@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import coach_knowledge, karma_service, nutrition_web
-from utils.time import local_date_str, utc_now
+from utils.time import local_date_str, tzinfo_from_string, utc_now
 
 EQUIPMENT_CATALOG: Tuple[Tuple[str, str, str], ...] = (
     ("smart_scales", "⚖", "Умные весы (% жира/мышц)"),
@@ -1683,6 +1683,17 @@ async def evaluate_meal_check(
     if coach_mode not in COACH_MODES:
         coach_mode = "balanced"
     mins_left = _mins_until_sleep_for_user(user, now)
+    local_hour = now.replace(tzinfo=datetime.timezone.utc).astimezone(
+        tzinfo_from_string(str(user.get("timezone") or "UTC"))
+    ).hour
+    is_late_night = local_hour >= 22 or local_hour < 4 or mins_left <= 65
+    is_caffeine = bool(
+        re.search(
+            r"(?iu)\b(?:кофе\w*|латте|капучино|эспрессо|американо|раф|энергетик\w*|матч[аиу])\b",
+            f"{clean_meal} {dish.get('title') or ''}",
+        )
+    )
+    caffeine_night_warn = is_caffeine and (local_hour >= 22 or local_hour < 4 or mins_left <= 90)
 
     d_kcal = int(round(float(dish.get("kcal") or 0)))
     d_p = float(dish.get("protein_g") or 0)
@@ -1754,8 +1765,9 @@ async def evaluate_meal_check(
             + (f"{coach_hint}\n" if coach_hint else "")
             + f"Кандидат: {dish['title']} — ~{d_kcal} ккал (Б {d_p:g}г / Ж {d_f:g}г / У {d_c:g}г).\n"
             f"Остаток дня ДО этого блюда: {rem['kcal']} ккал, белка добрать {rem['protein_g']} г, лимит жиров {rem['fat_g']} г.\n"
-            f"До отбоя: {mins_left} мин.\n"
-            f"Дома в холодильнике: {pantry_line}.\n"
+            f"До отбоя: {mins_left} мин (местное время ~{local_hour:02d}:00).\n"
+            + ("Внимание: сейчас позднее время суток, кофеин может ухудшить засыпание.\n" if caffeine_night_warn else "")
+            + f"Дома в холодильнике: {pantry_line}.\n"
             "Скажи, стоит ли есть целиком, взять полпорции или чем заменить/дополнить."
         )
         res = await client.complete_text(sys_p, usr_p, temperature=0.3, max_tokens=260)
@@ -1764,7 +1776,7 @@ async def evaluate_meal_check(
             advice_body = _llm_text_to_safe_html(res.text)
 
     if not advice_body:
-        late_note = " Уже поздно (до отбоя меньше часа) — тяжёлое перед сном хуже ложится." if mins_left <= 65 else ""
+        late_note = " Уже поздно (до отбоя меньше часа) — тяжёлое перед сном хуже ложится." if is_late_night else ""
         alt_note = f" Дома есть: {', '.join(pantry_names[:4])}." if pantry_names else ""
         if mindful:
             advice_body = (
@@ -1805,6 +1817,11 @@ async def evaluate_meal_check(
                 advice_body = (
                     f"Целиком выйдет за дневной коридор (+{over_k} ккал). Если хочется — бери полпорции (~{half_kcal} ккал) или замени на вариант с высоким белком.{alt_note}{late_note}"
                 )
+
+    if caffeine_night_warn and not re.search(r"(?iu)кофеин|декоф|сбить\s+сон|помешать\s+сну", advice_body):
+        advice_body = (
+            f"{advice_body} ☕ Поздний кофеин может сбить сон — лучше декоф или перенести на утро."
+        ).strip()
 
     from html import escape as _esc
     header = (

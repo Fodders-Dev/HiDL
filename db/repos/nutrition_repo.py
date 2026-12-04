@@ -767,6 +767,29 @@ async def get_active_pending_meal(
     return _decode_pending_meal(await cur.fetchone())
 
 
+async def get_latest_meal_check(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    *,
+    max_age_minutes: int = 30,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Вернуть последнюю активную примерку еды (status='check') для короткого подтверждения в чате."""
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    cutoff = (now - datetime.timedelta(minutes=max(5, int(max_age_minutes or 30)))).isoformat()
+    cur = await conn.execute(
+        """
+        SELECT * FROM pending_meal_clarifications
+        WHERE user_id = ? AND status = 'check' AND datetime(created_at) >= datetime(?)
+        ORDER BY id DESC LIMIT 1
+        """,
+        (int(user_id), cutoff),
+    )
+    return _decode_pending_meal(await cur.fetchone())
+
+
 async def get_pending_meal_by_id(
     conn: aiosqlite.Connection, user_id: int, pending_id: int
 ) -> Optional[Dict[str, Any]]:
