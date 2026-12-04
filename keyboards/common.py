@@ -32,29 +32,32 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"),
+                InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            ],
+            [
                 InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"),
-            ],
-            [
                 InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
+            ],
+            [
                 InlineKeyboardButton(text="🧠 Память дома", callback_data="vault:hub"),
-            ],
-            [
                 InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+            ],
+            [
                 InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"),
-            ],
-            [
                 InlineKeyboardButton(text="💰 Деньги", callback_data="more:money"),
+            ],
+            [
                 InlineKeyboardButton(text="🏋️ Спорт", callback_data="more:sport"),
-            ],
-            [
                 InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
-                InlineKeyboardButton(text="🤒 Болею / ЧП (24ч)", callback_data="pulse:sick:prompt:more"),
             ],
             [
+                InlineKeyboardButton(text="🤒 Болею / ЧП (24ч)", callback_data="pulse:sick:prompt:more"),
                 InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
-                InlineKeyboardButton(text="💬 Баг / идея автору", callback_data="fb:start"),
             ],
-            [InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu")],
+            [
+                InlineKeyboardButton(text="💬 Баг / идея автору", callback_data="fb:start"),
+                InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+            ],
         ]
     )
 

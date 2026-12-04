@@ -19,6 +19,7 @@ from services import (
     advice_service,
     calendar_service,
     context_builder,
+    day_agent_service,
     fitness_nutrition,
     karma_service,
     kitchen_ai,
@@ -2652,6 +2653,30 @@ async def _build_query_response(
             InlineKeyboardMarkup(inline_keyboard=rows_kb),
             {"query_type": "vault", "media_file_ids": ([top_fid] if top_fid else [])},
         )
+
+    if qt == "culture":
+        from handlers import day_agent as day_agent_handler
+
+        txt, kb = await day_agent_handler.render_culture_picks(db, user, now_utc=now_utc)
+        return txt, kb, {"query_type": "culture"}
+
+    if qt == "agent":
+        from handlers import day_agent as day_agent_handler
+
+        low_q = (raw_text or "").casefold()
+        want_full_hub = any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))
+        tz_str = str(user.get("timezone") or "UTC")
+        local_d = local_date_str(now_utc, tz_str)
+        now_hhmm = format_time_local(now_utc, tz_str)
+        if not want_full_hub:
+            plan = await day_agent_service.build_day_schedule(db, user, local_date=local_d, now_utc=now_utc)
+            active_blk, _, _ = day_agent_service.get_current_and_next_block(plan["blocks"], now_hhmm)
+            if active_blk:
+                card = await day_agent_handler.render_block_playbook_card(db, user, int(active_blk["id"]))
+                if card:
+                    return card[0], card[1], {"query_type": "agent", "block_id": int(active_blk["id"])}
+        txt, kb = await day_agent_handler.render_agent_hub(db, user, now_utc=now_utc)
+        return txt, kb, {"query_type": "agent"}
 
     fallback_reply = _esc(parsed.reply_text) if parsed.reply_text else (
         "Не совсем поняла, где искать. Могу открыть план на сегодня или дневник."

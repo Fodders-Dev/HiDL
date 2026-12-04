@@ -5,7 +5,7 @@ from typing import Tuple
 from aiogram import types
 
 from db import repositories as repo
-from services import antiparalysis_service, calendar_service, fitness_nutrition, karma_service
+from services import antiparalysis_service, calendar_service, day_agent_service, fitness_nutrition, karma_service
 from utils.finance import payday_summary
 from utils.time import local_date_str, format_date_display, format_time_local, utc_now
 from utils.formatting import format_money
@@ -258,6 +258,18 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             f"🎯 План на день: выполнено {len(plan_done)}/{len(plan_items)} дел "
             f"(важных {len(important_plan)}, доп. {len(extra_plan)})."
         )
+    try:
+        agent_blocks_today = await repo.list_agent_blocks(db, user["id"], local_date)
+    except Exception:
+        agent_blocks_today = []
+    if agent_blocks_today:
+        cur_blk, _, _ = day_agent_service.get_current_and_next_block(
+            agent_blocks_today, format_time_local(now_utc, user["timezone"])
+        )
+        if cur_blk:
+            summary_lines.append(
+                f"🎬 Сейчас ({cur_blk['start_time']}–{cur_blk['end_time']}): {cur_blk['title']}"
+            )
     if (soon_pantry_d or expired_pantry_d) and not student:
         names = [p.get("name") for p in soon_pantry_d[:2] + expired_pantry_d[:2] if p.get("name")]
         listed = ", ".join(names)
@@ -414,7 +426,10 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             types.InlineKeyboardButton(text="😴 Сон и пауза", callback_data="pause:menu"),
             types.InlineKeyboardButton(text="Мои очки", callback_data="stats:view"),
         ])
-        kb_buttons.append([types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu")])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+        ])
     else:
         kb_buttons.append([
             types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
@@ -435,7 +450,10 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             extra_row.append(types.InlineKeyboardButton(text="Продукты", callback_data="pantry:expiring"))
         if extra_row:
             kb_buttons.append(extra_row)
-        kb_buttons.append([types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu")])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+        ])
     if stale_tasks:
         top_s = stale_tasks[0]
         kb_buttons.append([

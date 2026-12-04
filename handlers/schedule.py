@@ -166,6 +166,7 @@ def _schedule_keyboard(local_date: str, connected: bool = False, user: dict | No
         gcal_row.append(InlineKeyboardButton(text="🔄 Синхр.", callback_data="sched:sync"))
     student = is_student_mode(user)
     rows = [
+            [InlineKeyboardButton(text="🎬 Агент дня (таймлайн + коуч)", callback_data="agent:hub")],
             [
                 InlineKeyboardButton(text="◀️ Пред.", callback_data=f"sched:date:{prev_d}"),
                 InlineKeyboardButton(text="📅 Сегодня", callback_data=f"sched:date:{today_d}"),

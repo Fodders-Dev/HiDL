@@ -2145,6 +2145,46 @@ async def seed_knowledge(conn: aiosqlite.Connection) -> None:
             ON life_vault_items(user_id, kind, status);
         CREATE INDEX IF NOT EXISTS idx_life_vault_hh_kind
             ON life_vault_items(household_id, kind, status);
+
+        CREATE TABLE IF NOT EXISTS agent_profiles (
+            user_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            proactive_enabled INTEGER NOT NULL DEFAULT 0,
+            city TEXT NOT NULL DEFAULT 'Москва',
+            hobbies_json TEXT NOT NULL DEFAULT '["чтение","прогулка","музыка"]',
+            culture_interests_json TEXT NOT NULL DEFAULT '["выставки","кино","театр","концерты","лекции"]',
+            pace TEXT NOT NULL DEFAULT 'balanced',
+            focus_block_min INTEGER NOT NULL DEFAULT 50,
+            rest_block_min INTEGER NOT NULL DEFAULT 20,
+            last_morning_brief_date TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_day_blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            plan_date TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
+            duration_min INTEGER NOT NULL DEFAULT 30,
+            block_kind TEXT NOT NULL DEFAULT 'task',
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'planned',
+            source_type TEXT NOT NULL DEFAULT '',
+            source_id TEXT NOT NULL DEFAULT '',
+            playbook_json TEXT NOT NULL DEFAULT '{}',
+            notified_at TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_blocks_user_date
+            ON agent_day_blocks(user_id, plan_date, start_time);
+        CREATE INDEX IF NOT EXISTS idx_agent_blocks_notify
+            ON agent_day_blocks(plan_date, status, notified_at);
         """
     )
 

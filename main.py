@@ -44,6 +44,7 @@ async def _register_bot_commands(bot) -> None:
     """Register clean Russian Telegram command menu."""
     commands = [
         BotCommand(command="today", description="План дня и прогресс"),
+        BotCommand(command="agent", description="Личный агент и расписание дня"),
         BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="wardrobe", description="Умный гардероб и образы"),
         BotCommand(command="vault", description="Память дома и жизни"),

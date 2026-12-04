@@ -3,6 +3,7 @@
 from db.repos import (
     calendar_repo,
     common,
+    day_agent_repo,
     day_plan_repo,
     household_repo,
     inbox_repo,
@@ -19,6 +20,7 @@ from db.repos import (
 __all__ = [
     "calendar_repo",
     "common",
+    "day_agent_repo",
     "day_plan_repo",
     "household_repo",
     "inbox_repo",

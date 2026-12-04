@@ -3876,4 +3876,20 @@ from db.repos.life_vault_repo import (  # noqa: F401
     toggle_life_vault_scope,
     update_life_vault_item,
 )
+from db.repos.day_agent_repo import (  # noqa: F401
+    AGENT_BLOCK_KINDS,
+    AGENT_BLOCK_STATUSES,
+    AGENT_PACES,
+    create_agent_block,
+    delete_agent_block,
+    get_agent_block,
+    get_or_create_agent_profile,
+    list_agent_blocks,
+    list_proactive_agent_user_ids,
+    mark_agent_block_notified,
+    replace_planned_agent_blocks,
+    set_agent_block_status,
+    update_agent_block,
+    update_agent_profile,
+)
 

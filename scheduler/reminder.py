@@ -12,7 +12,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from db import repositories as repo
-from services import calendar_service, coach_knowledge, fitness_nutrition, inbox_service, karma_service, pulse_service
+from services import calendar_service, coach_knowledge, day_agent_service, fitness_nutrition, inbox_service, karma_service, pulse_service
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, should_trigger, tzinfo_from_string, utc_now
 from utils.gender import done_button_label, button_label, g
 from utils.logger import log_debug
@@ -134,6 +134,7 @@ class ReminderScheduler:
         self.scheduler.add_job(self._tick_nutrition_evening, "interval", minutes=15, id="nutrition_evening_checkin", next_run_time=stagger(40))
         self.scheduler.add_job(self._tick_household_snoozes, "interval", seconds=60, id="household_snooze_tick", next_run_time=stagger(48))
         self.scheduler.add_job(self._tick_life_vault_alerts, "interval", minutes=60, id="life_vault_alerts_tick", next_run_time=stagger(65))
+        self.scheduler.add_job(self._tick_day_agent, "interval", seconds=60, id="day_agent_tick", next_run_time=stagger(32))
         self.scheduler.start()
 
     @staticmethod
@@ -1825,4 +1826,97 @@ class ReminderScheduler:
             if sent:
                 await repo.mark_vault_alert_sent(self.conn, int(row["id"]), alert_key)
                 sent_count += 1
+        return sent_count
+
+    async def _tick_day_agent(self, now_utc: Optional[datetime.datetime] = None) -> int:
+        """Проактивные пинки Личного Агента дня: утренний график + старт каждого блока."""
+        pre = await self.conn.execute(
+            "SELECT 1 FROM agent_profiles WHERE enabled = 1 AND proactive_enabled = 1 LIMIT 1"
+        )
+        if not await pre.fetchone():
+            return 0
+        now = now_utc or utc_now()
+        user_ids = await repo.list_proactive_agent_user_ids(self.conn)
+        sent_count = 0
+
+        for uid in user_ids:
+            user_row = await repo.get_user(self.conn, uid)
+            if not user_row:
+                continue
+            user = dict(user_row)
+            tz = str(user.get("timezone") or "UTC")
+            local_today = local_date_str(now, tz)
+            if user.get("quiet_mode") or (user.get("pause_until") and local_today <= str(user["pause_until"])):
+                continue
+            if _sleep_window_active(user, now):
+                continue
+
+            now_hhmm = format_time_local(now, tz)
+            now_m = day_agent_service._to_min(now_hhmm, 12 * 60)  # noqa: SLF001
+
+            # Не дёргаем во время активной занятой встречи календаря
+            busy_now = False
+            try:
+                events = await calendar_service.get_unified_events_for_date(self.conn, uid, local_today)
+                for ev in events:
+                    if ev.get("is_all_day") or not ev.get("is_busy", 1):
+                        continue
+                    s_m = day_agent_service._to_min(ev.get("start_time"), -1)  # noqa: SLF001
+                    e_m = day_agent_service._to_min(ev.get("end_time"), -1)  # noqa: SLF001
+                    if 0 <= s_m <= now_m < e_m:
+                        busy_now = True
+                        break
+            except Exception:
+                busy_now = False
+            if busy_now:
+                continue
+
+            profile = await repo.get_or_create_agent_profile(self.conn, uid)
+            wake_str, _, _ = pulse_service.get_effective_schedule(user, local_today)
+
+            # 1. Утренний брифинг дня (1 раз за день после подъёма)
+            if (
+                str(profile.get("last_morning_brief_date") or "") != local_today
+                and should_trigger(now, tz, wake_str, window_minutes=15)
+            ):
+                from handlers.day_agent import render_agent_hub
+
+                txt, kb = await render_agent_hub(self.conn, user, now_utc=now)
+                sent = await self._safe_send_message(user, local_today, txt, reply_markup=kb, parse_mode="HTML")
+                if sent:
+                    await repo.update_agent_profile(self.conn, uid, last_morning_brief_date=local_today)
+                    sent_count += 1
+                    continue
+
+            # 2. Старт-коуч для запланированных блоков (в окне 0..5 мин от start_time)
+            blocks = await repo.list_agent_blocks(self.conn, uid, local_today)
+            for blk in blocks:
+                if blk.get("status") != "planned" or str(blk.get("notified_at") or "").strip():
+                    continue
+                b_start = day_agent_service._to_min(blk.get("start_time"), -1)  # noqa: SLF001
+                if b_start < 0 or not (0 <= now_m - b_start <= 5):
+                    continue
+                pb = await day_agent_service.get_or_build_playbook(self.conn, user, blk)
+                bid = int(blk["id"])
+                k_icon = day_agent_service.KIND_ICONS.get(str(blk.get("block_kind")), "🎯")
+                msg_txt = (
+                    f"🎬 <b>Пора вкатиться ({_html_mod.escape(str(blk['start_time']))}–{_html_mod.escape(str(blk['end_time']))}):</b>\n"
+                    f"{k_icon} <b>{_html_mod.escape(str(blk['title']))}</b>\n\n"
+                    f"🚀 <b>Старт за 2 мин:</b> {_html_mod.escape(str(pb.get('start_step') or ''))}"
+                )
+                kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="▶️ Вкатываюсь", callback_data=f"agent:start:{bid}"),
+                        InlineKeyboardButton(text="✅ Готово", callback_data=f"agent:done:{bid}"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="⏰ +15 мин", callback_data=f"agent:shift:{bid}:15"),
+                        InlineKeyboardButton(text="📋 Шаги 100%", callback_data=f"agent:view:{bid}"),
+                    ],
+                ])
+                sent = await self._safe_send_message(user, local_today, msg_txt, reply_markup=kb, parse_mode="HTML")
+                if sent:
+                    await repo.mark_agent_block_notified(self.conn, uid, bid)
+                    sent_count += 1
+                break
         return sent_count

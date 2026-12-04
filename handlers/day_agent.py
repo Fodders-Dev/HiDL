@@ -1,0 +1,792 @@
+"""Хендлер Личного Агента / Продюсера дня (`/agent`, таймлайн, плейбуки и культурный досуг)."""
+
+from __future__ import annotations
+
+import datetime
+import html
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from aiogram import Router, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from db import repositories as repo
+from keyboards.common import main_menu_keyboard
+from services import day_agent_service as svc
+from utils.menu_match import match_menu_label
+from utils.sender import safe_edit
+from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
+from utils.user import ensure_user
+
+router = Router()
+
+_CULTURE_CACHE: Dict[int, List[Dict[str, Any]]] = {}
+
+
+class DayAgentState(StatesGroup):
+    add_block = State()
+    edit_block_title = State()
+    edit_block_time = State()
+    edit_city = State()
+    edit_hobbies = State()
+    edit_culture = State()
+
+
+def _safe_int(raw: Any, default: int = 0) -> int:
+    try:
+        return int(raw)
+    except Exception:
+        return default
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val or ""))
+
+
+def _parse_hhmm_range(raw: str) -> Optional[Tuple[int, int, str]]:
+    m = re.match(
+        r"^\s*(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})(?:\s+(.*))?$",
+        str(raw or "").strip(),
+    )
+    if not m:
+        return None
+    t1 = parse_hhmm(m.group(1))
+    t2 = parse_hhmm(m.group(2))
+    if not t1 or not t2:
+        return None
+    s_m = t1.hour * 60 + t1.minute
+    e_m = t2.hour * 60 + t2.minute
+    if e_m <= s_m:
+        return None
+    return s_m, e_m, str(m.group(3) or "").strip()
+
+
+async def render_agent_hub(
+    db,
+    user: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+    force_rebuild: bool = False,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Собрать главный экран Личного Агента дня."""
+    now = now_utc or utc_now()
+    tz = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(now, tz)
+    now_hhmm = format_time_local(now, tz)
+
+    plan = await svc.build_day_schedule(db, user, local_date=local_d, now_utc=now, force_rebuild=force_rebuild)
+    blocks = list(plan.get("blocks") or [])
+    profile = dict(plan.get("profile") or {})
+    active_blk, next_blk, mins_left = svc.get_current_and_next_block(blocks, now_hhmm)
+
+    done_cnt = sum(1 for b in blocks if b.get("status") == "done")
+    total_cnt = len(blocks)
+    pace_lbl = svc.PACE_LABELS.get(str(profile.get("pace") or "balanced"), "⚖️ Сбалансированный")
+
+    lines = [
+        f"🎬 <b>Личный Агент дня · {format_date_display(local_d)}</b>",
+        f"<i>Сейчас {now_hhmm} · {pace_lbl} · {done_cnt}/{total_cnt} блоков</i>",
+    ]
+    if active_blk:
+        a_icon = svc.KIND_ICONS.get(str(active_blk.get("block_kind")), "🎯")
+        st_lbl = "идёт" if active_blk.get("status") == "in_progress" else f"осталось/до старта ~{mins_left} мин"
+        lines.append(
+            f"\n🔥 <b>Сейчас в фокусе ({_esc(active_blk['start_time'])}–{_esc(active_blk['end_time'])}, {st_lbl}):</b>\n"
+            f"{a_icon} <b>{_esc(active_blk['title'])}</b>"
+        )
+    elif total_cnt > 0:
+        lines.append("\n✅ <b>Все блоки на сегодня закрыты!</b> Можно переключиться на отдых или культуру.")
+
+    if next_blk:
+        n_icon = svc.KIND_ICONS.get(str(next_blk.get("block_kind")), "🎯")
+        lines.append(
+            f"⏭ <b>Дальше ({_esc(next_blk['start_time'])}–{_esc(next_blk['end_time'])}):</b> "
+            f"{n_icon} {_esc(next_blk['title'])}"
+        )
+
+    lines.append("\n<b>Расписание дня:</b>")
+    if not blocks:
+        lines.append("• Свободный день — нажми «➕ Добавить блок» или «🔄 Пересобрать день».")
+    else:
+        for b in blocks[:14]:
+            k_icon = svc.KIND_ICONS.get(str(b.get("block_kind")), "🎯")
+            s_icon = svc.STATUS_ICONS.get(str(b.get("status")), "⏳")
+            is_cur = active_blk and int(b["id"]) == int(active_blk["id"])
+            mark = " 👈" if is_cur else ""
+            lines.append(
+                f"{s_icon} <code>{_esc(b['start_time'])}–{_esc(b['end_time'])}</code> "
+                f"{k_icon} {_esc(b['title'])}{mark}"
+            )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if active_blk:
+        rows.append([
+            InlineKeyboardButton(text="🚀 Вкатиться сейчас", callback_data=f"agent:view:{int(active_blk['id'])}"),
+            InlineKeyboardButton(text="✅ Закрыть сейчас", callback_data=f"agent:done:{int(active_blk['id'])}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🎭 Культура и досуг", callback_data="agent:culture"),
+        InlineKeyboardButton(text="🔄 Пересобрать день", callback_data="agent:rebuild"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="➕ Добавить блок", callback_data="agent:add"),
+        InlineKeyboardButton(text="📋 Все блоки (править)", callback_data="agent:list"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⚙ Настройки агента", callback_data="agent:prefs"),
+        InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def render_block_playbook_card(
+    db,
+    user: Dict[str, Any],
+    block_id: int,
+    *,
+    refresh: bool = False,
+) -> Optional[Tuple[str, InlineKeyboardMarkup]]:
+    """Собрать карточку блока с пошаговым плейбуком 100% выполнения."""
+    uid = int(user["id"])
+    block = await repo.get_agent_block(db, uid, int(block_id))
+    if not block:
+        return None
+    pb = await svc.get_or_build_playbook(db, user, block, refresh=refresh)
+    kind = str(block.get("block_kind") or "task")
+    k_icon = svc.KIND_ICONS.get(kind, "🎯")
+    k_label = svc.KIND_LABELS.get(kind, "Блок")
+    s_icon = svc.STATUS_ICONS.get(str(block.get("status")), "⏳")
+
+    lines = [
+        f"{k_icon} <b>{_esc(block['title'])}</b>",
+        f"<i>{s_icon} {_esc(block['start_time'])}–{_esc(block['end_time'])} ({int(block['duration_min'])} мин) · {k_label}</i>",
+        "",
+        f"🚀 <b>С чего начать (первые 2 мин):</b>\n{_esc(pb.get('start_step'))}",
+        "",
+        "📋 <b>Как сделать на 100%:</b>",
+    ]
+    for idx, step in enumerate(list(pb.get("steps") or [])[:5], 1):
+        lines.append(f"{idx}. {_esc(step)}")
+
+    if pb.get("watch_out"):
+        lines.append(f"\n⚠️ <b>На что обратить внимание:</b> {_esc(pb['watch_out'])}")
+    if pb.get("done_criteria"):
+        lines.append(f"🏁 <b>Критерий 100% готово:</b> {_esc(pb['done_criteria'])}")
+    if pb.get("action_hint"):
+        lines.append(f"<i>💡 {_esc(pb['action_hint'])}</i>")
+
+    bid = int(block["id"])
+    rows: List[List[InlineKeyboardButton]] = []
+    cta_type = str(pb.get("cta_type") or "none")
+    cta_payload = str(pb.get("cta_payload") or "")
+    if cta_type == "recipe":
+        cb_cta = f"kitchen:cook_view:{cta_payload}:1:plan:0" if cta_payload else "kitchen:quick_pick"
+        rows.append([InlineKeyboardButton(text="🍳 Открыть рецепт / подбор", callback_data=cb_cta)])
+    elif cta_type == "workout":
+        cb_w = f"move:{cta_payload}" if cta_payload in {"home10", "home20", "warmup"} else "move:home20"
+        rows.append([InlineKeyboardButton(text="🏋️ Старт тренировки", callback_data=cb_w)])
+    elif cta_type == "focus":
+        rows.append([InlineKeyboardButton(text="☕ Запустить Фокус-кафе", callback_data="more:focus")])
+    elif cta_type == "culture":
+        rows.append([InlineKeyboardButton(text="🎭 Идеи культуры и досуга", callback_data="agent:culture")])
+
+    rows.append([
+        InlineKeyboardButton(text="▶️ Вкатываюсь", callback_data=f"agent:start:{bid}"),
+        InlineKeyboardButton(text="✅ Сделано", callback_data=f"agent:done:{bid}"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⏰ +15 мин", callback_data=f"agent:shift:{bid}:15"),
+        InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"agent:skip:{bid}"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="✏️ Править", callback_data=f"agent:edit:{bid}"),
+        InlineKeyboardButton(text="🗑 Убрать", callback_data=f"agent:del_ask:{bid}"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="✨ Обновить план шагов", callback_data=f"agent:pb_refresh:{bid}"),
+        InlineKeyboardButton(text="⬅️ К графику", callback_data="agent:hub"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def render_culture_picks(
+    db,
+    user: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+    exclude_prev: bool = False,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Собрать экран культурного консьержа (3 идеи под город, интересы и свободные окна)."""
+    uid = int(user["id"])
+    prev_titles = [str(x.get("title") or "") for x in _CULTURE_CACHE.get(uid, [])] if exclude_prev else []
+    res = await svc.suggest_cultural_events(
+        db, user, now_utc=now_utc, exclude_titles=prev_titles
+    )
+    items = list(res.get("items") or [])
+    _CULTURE_CACHE[uid] = items
+
+    lines = [
+        f"🎭 <b>Культура и досуг · {_esc(res.get('city'))}</b>",
+        f"<i>Свободное окно: {_esc(res.get('slot_hint'))} · Интересы: {_esc(', '.join(res.get('interests') or []))}</i>",
+    ]
+    rows: List[List[InlineKeyboardButton]] = []
+    for idx, it in enumerate(items[:3]):
+        lines.append(
+            f"\n<b>{idx + 1}. {_esc(it['title'])}</b> ({_esc(it['category'])}, ~{int(it.get('duration_min') or 90)} мин)\n"
+            f"🕒 Окно: {_esc(it.get('suggested_slot'))}\n"
+            f"✨ {_esc(it.get('why'))}\n"
+            f"👣 Как пойти: {_esc(it.get('how_to_go'))}\n"
+            f"<i>🔎 {_esc(it.get('check_note'))}</i>"
+        )
+        rows.append([
+            InlineKeyboardButton(text=f"📌 #{idx + 1} в график", callback_data=f"agent:culture_pin:{idx}"),
+            InlineKeyboardButton(text=f"💾 #{idx + 1} в Досуг пары", callback_data=f"agent:culture_save:{idx}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🔄 Другие идеи", callback_data="agent:culture_more"),
+        InlineKeyboardButton(text="⚙ Город и интересы", callback_data="agent:prefs"),
+    ])
+    rows.append([InlineKeyboardButton(text="⬅️ Агент дня", callback_data="agent:hub")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_prefs(db, user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
+    profile = await repo.get_or_create_agent_profile(db, int(user["id"]))
+    pro_on = bool(profile.get("proactive_enabled"))
+    pace_lbl = svc.PACE_LABELS.get(str(profile.get("pace") or "balanced"), "⚖️ Сбалансированный")
+    lines = [
+        "⚙ <b>Настройки Личного Агента дня</b>",
+        f"• <b>Город:</b> {_esc(profile.get('city'))}",
+        f"• <b>Темп дня:</b> {pace_lbl}",
+        f"• <b>Увлечения / досуг:</b> {_esc(', '.join(profile.get('hobbies') or []))}",
+        f"• <b>Культурные интересы:</b> {_esc(', '.join(profile.get('culture_interests') or []))}",
+        f"• <b>Авто-пинки расписания и старта блока:</b> {'🔔 Включены' if pro_on else '🔕 Выключены'}",
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"{'🔕 Выключить' if pro_on else '🔔 Включить'} авто-пинки агента",
+            callback_data="agent:prefs_proactive",
+        )],
+        [InlineKeyboardButton(text=f"Темп: {pace_lbl}", callback_data="agent:prefs_pace")],
+        [
+            InlineKeyboardButton(text="🏙 Город", callback_data="agent:prefs_city"),
+            InlineKeyboardButton(text="🎨 Увлечения", callback_data="agent:prefs_hobbies"),
+        ],
+        [InlineKeyboardButton(text="🎭 Культурные интересы", callback_data="agent:prefs_culture")],
+        [InlineKeyboardButton(text="⬅️ Агент дня", callback_data="agent:hub")],
+    ])
+    return "\n".join(lines), kb
+
+
+@router.message(Command("agent", "producer"))
+@router.message(lambda m: match_menu_label(m.text, {"агент дня", "личный агент", "мой агент"}))
+async def cmd_agent(message: types.Message, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    txt, kb = await render_agent_hub(db, user)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:hub")
+async def agent_hub_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    txt, kb = await render_agent_hub(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:rebuild")
+async def agent_rebuild_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    await callback.answer("Пересобираю график дня…")
+    txt, kb = await render_agent_hub(db, user, force_rebuild=True)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:now")
+async def agent_now_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    now = utc_now()
+    tz = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(now, tz)
+    plan = await svc.build_day_schedule(db, user, local_date=local_d, now_utc=now)
+    active_blk, _, _ = svc.get_current_and_next_block(plan["blocks"], format_time_local(now, tz))
+    if not active_blk:
+        await callback.answer("На сегодня активных блоков больше нет — можно отдыхать!", show_alert=True)
+        return
+    card = await render_block_playbook_card(db, user, int(active_blk["id"]))
+    if card:
+        await safe_edit(callback.message, card[0], reply_markup=card[1], parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:list")
+async def agent_list_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    tz = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(utc_now(), tz)
+    blocks = await repo.list_agent_blocks(db, int(user["id"]), local_d)
+    rows: List[List[InlineKeyboardButton]] = []
+    for b in blocks[:20]:
+        s_icon = svc.STATUS_ICONS.get(str(b.get("status")), "⏳")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{s_icon} {b['start_time']}–{b['end_time']} · {str(b['title'])[:24]}",
+                callback_data=f"agent:view:{int(b['id'])}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(text="➕ Добавить блок", callback_data="agent:add"),
+        InlineKeyboardButton(text="⬅️ К графику", callback_data="agent:hub"),
+    ])
+    await safe_edit(
+        callback.message,
+        "📋 <b>Все блоки расписания</b>\nНажми на любой блок, чтобы открыть шаги, сдвинуть время или удалить:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and (c.data.startswith("agent:view:") or c.data.startswith("agent:pb_refresh:")))
+async def agent_view_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else "view"
+    bid = _safe_int(parts[2] if len(parts) > 2 else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if action == "pb_refresh":
+        await callback.answer("Обновляю шаги…")
+    card = await render_block_playbook_card(db, user, bid, refresh=(action == "pb_refresh"))
+    if not card:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    await safe_edit(callback.message, card[0], reply_markup=card[1], parse_mode="HTML")
+    if action != "pb_refresh":
+        await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:start:"))
+async def agent_start_cb(callback: types.CallbackQuery, db) -> None:
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    updated = await repo.set_agent_block_status(db, int(user["id"]), bid, "in_progress")
+    if not updated:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    await callback.answer("Погнали! Статус: ▶️ В процессе")
+    card = await render_block_playbook_card(db, user, bid)
+    if card:
+        await safe_edit(callback.message, card[0], reply_markup=card[1], parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:done:"))
+async def agent_done_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    res = await svc.complete_agent_block(db, user, bid)
+    if not res:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    pts = int(res.get("points_awarded") or 0)
+    synced = str(res.get("synced_target") or "")
+    note = "✅ Блок закрыт" + (f" (+{pts} очк.)" if pts else "") + (f" · синхр.: {synced}" if synced else "")
+    await callback.answer(note)
+    txt, kb = await render_agent_hub(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:skip:"))
+async def agent_skip_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    updated = await repo.set_agent_block_status(db, int(user["id"]), bid, "skipped")
+    if not updated:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    await callback.answer("⏭ Пропущено")
+    txt, kb = await render_agent_hub(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:shift:"))
+async def agent_shift_cb(callback: types.CallbackQuery, db) -> None:
+    parts = (callback.data or "").split(":")
+    bid = _safe_int(parts[2] if len(parts) > 2 else 0)
+    delta = _safe_int(parts[3] if len(parts) > 3 else 15, 15)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    updated = await svc.shift_agent_block(db, int(user["id"]), bid, delta_min=delta)
+    if not updated:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    await callback.answer(f"⏰ Сдвинула на {updated['start_time']}–{updated['end_time']}")
+    card = await render_block_playbook_card(db, user, bid)
+    if card:
+        await safe_edit(callback.message, card[0], reply_markup=card[1], parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:add")
+async def agent_add_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    await state.set_state(DayAgentState.add_block)
+    await callback.message.answer(
+        "➕ <b>Новый блок в график дня</b>\n"
+        "Напиши интервал и название (или просто название — я сама найду свободное окно 45 мин):\n"
+        "• <code>16:00-17:00 Доделать сайт</code>\n"
+        "• <code>Почитать книгу</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="agent:hub")]]),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(DayAgentState.add_block, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_add_input_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    if raw.lower() in {"отмена", "назад"}:
+        await state.clear()
+        txt, kb = await render_agent_hub(db, user)
+        await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+        return
+
+    now = utc_now()
+    tz = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(now, tz)
+    parsed = _parse_hhmm_range(raw)
+    if parsed:
+        s_m, e_m, title = parsed
+        title = title or "Новый блок"
+    else:
+        title = raw[:140]
+        existing = await repo.list_agent_blocks(db, int(user["id"]), local_d)
+        busy = [(svc._to_min(b["start_time"]), svc._to_min(b["end_time"])) for b in existing]  # noqa: SLF001
+        now_m = max(8 * 60, svc._round_up_5(svc._now_local_min(now, tz)))  # noqa: SLF001
+        free = svc._free_windows(now_m, 23 * 60, busy)  # noqa: SLF001
+        alloc = svc._allocate_window(free, 45) or svc._allocate_window(free, 25)  # noqa: SLF001
+        if alloc:
+            s_m, e_m, _ = alloc
+        else:
+            s_m, e_m = now_m, min(23 * 60 + 50, now_m + 45)
+
+    created = await repo.create_agent_block(
+        db,
+        int(user["id"]),
+        local_d,
+        start_time=svc._from_min(s_m),  # noqa: SLF001
+        end_time=svc._from_min(e_m),  # noqa: SLF001
+        duration_min=max(10, e_m - s_m),
+        block_kind="task",
+        title=title,
+        source_type="manual",
+    )
+    await state.clear()
+    card = await render_block_playbook_card(db, user, int(created["id"]))
+    if card:
+        await message.answer(f"✅ Добавила в график!\n\n{card[0]}", reply_markup=card[1], parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:edit:"))
+async def agent_edit_menu_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    blk = await repo.get_agent_block(db, int(user["id"]), bid)
+    if not blk:
+        await callback.answer("Блок не найден.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✏️ Название", callback_data=f"agent:edit_title:{bid}"),
+            InlineKeyboardButton(text="🕒 Время", callback_data=f"agent:edit_time:{bid}"),
+        ],
+        [InlineKeyboardButton(text="⬅️ Назад к блоку", callback_data=f"agent:view:{bid}")],
+    ])
+    await safe_edit(
+        callback.message,
+        f"✏️ <b>Редактирование блока</b>\n<code>{_esc(blk['start_time'])}–{_esc(blk['end_time'])}</code> · {_esc(blk['title'])}",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:edit_title:"))
+async def agent_edit_title_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    await state.set_state(DayAgentState.edit_block_title)
+    await state.update_data(edit_block_id=bid)
+    await callback.message.answer(
+        "Введи новое название блока:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=f"agent:view:{bid}")]]),
+    )
+    await callback.answer()
+
+
+@router.message(DayAgentState.edit_block_title, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_edit_title_input_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    data = await state.get_data()
+    bid = _safe_int(data.get("edit_block_id"))
+    raw = (message.text or "").strip()
+    if raw.lower() not in {"отмена", "назад"}:
+        await repo.update_agent_block(db, int(user["id"]), bid, title=raw, playbook={})
+    await state.clear()
+    card = await render_block_playbook_card(db, user, bid)
+    if card:
+        await message.answer(card[0], reply_markup=card[1], parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:edit_time:"))
+async def agent_edit_time_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    await state.set_state(DayAgentState.edit_block_time)
+    await state.update_data(edit_block_id=bid)
+    await callback.message.answer(
+        "Введи новое время в формате <code>HH:MM-HH:MM</code>, например <code>17:00-17:45</code>:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=f"agent:view:{bid}")]]),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(DayAgentState.edit_block_time, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_edit_time_input_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    data = await state.get_data()
+    bid = _safe_int(data.get("edit_block_id"))
+    raw = (message.text or "").strip()
+    if raw.lower() in {"отмена", "назад"}:
+        await state.clear()
+        card = await render_block_playbook_card(db, user, bid)
+        if card:
+            await message.answer(card[0], reply_markup=card[1], parse_mode="HTML")
+        return
+    parsed = _parse_hhmm_range(raw)
+    if not parsed:
+        await message.answer("Не распознала интервал. Пример: <code>17:00-17:45</code>", parse_mode="HTML")
+        return
+    s_m, e_m, _ = parsed
+    await repo.update_agent_block(
+        db,
+        int(user["id"]),
+        bid,
+        start_time=svc._from_min(s_m),  # noqa: SLF001
+        end_time=svc._from_min(e_m),  # noqa: SLF001
+        duration_min=e_m - s_m,
+    )
+    await state.clear()
+    card = await render_block_playbook_card(db, user, bid)
+    if card:
+        await message.answer(card[0], reply_markup=card[1], parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:del_ask:"))
+async def agent_del_ask_cb(callback: types.CallbackQuery, db) -> None:
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    blk = await repo.get_agent_block(db, int(user["id"]), bid)
+    if not blk:
+        await callback.answer("Блок уже удалён.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Да, убрать", callback_data=f"agent:del_do:{bid}"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data=f"agent:view:{bid}"),
+    ]])
+    await safe_edit(
+        callback.message,
+        f"🗑 Убрать из графика «<b>{_esc(blk['title'])}</b>» ({_esc(blk['start_time'])}–{_esc(blk['end_time'])})?",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:del_do:"))
+async def agent_del_do_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    bid = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    deleted = await repo.delete_agent_block(db, int(user["id"]), bid)
+    await callback.answer("Удалено 🗑" if deleted else "Уже удалено")
+    txt, kb = await render_agent_hub(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data in {"agent:culture", "agent:culture_more"})
+async def agent_culture_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    exclude_prev = callback.data == "agent:culture_more"
+    if exclude_prev:
+        await callback.answer("Подбираю свежие идеи…")
+    txt, kb = await render_culture_picks(db, user, exclude_prev=exclude_prev)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    if not exclude_prev:
+        await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:culture_pin:"))
+async def agent_culture_pin_cb(callback: types.CallbackQuery, db) -> None:
+    idx = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    uid = int(user["id"])
+    picks = _CULTURE_CACHE.get(uid)
+    if not picks:
+        res = await svc.suggest_cultural_events(db, user)
+        picks = list(res.get("items") or [])
+        _CULTURE_CACHE[uid] = picks
+    if idx < 0 or idx >= len(picks):
+        await callback.answer("Идея не найдена, обнови список.", show_alert=True)
+        return
+    pick = picks[idx]
+    now = utc_now()
+    tz = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(now, tz)
+    existing = await repo.list_agent_blocks(db, uid, local_d)
+    busy = [(svc._to_min(b["start_time"]), svc._to_min(b["end_time"])) for b in existing]  # noqa: SLF001
+    free = svc._free_windows(max(18 * 60, svc._round_up_5(svc._now_local_min(now, tz))), 23 * 60, busy)  # noqa: SLF001
+    dur = min(120, int(pick.get("duration_min") or 90))
+    alloc = svc._allocate_window(free, dur) or svc._allocate_window(free, 60)  # noqa: SLF001
+    s_m, e_m = (alloc[0], alloc[1]) if alloc else (19 * 60, 19 * 60 + 60)
+    await repo.create_agent_block(
+        db,
+        uid,
+        local_d,
+        start_time=svc._from_min(s_m),  # noqa: SLF001
+        end_time=svc._from_min(e_m),  # noqa: SLF001
+        duration_min=e_m - s_m,
+        block_kind="culture",
+        title=str(pick.get("title") or "Культурное событие"),
+        source_type="culture_pick",
+    )
+    await callback.answer(f"📌 Поставила на {svc._from_min(s_m)}–{svc._from_min(e_m)}!")  # noqa: SLF001
+    txt, kb = await render_agent_hub(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("agent:culture_save:"))
+async def agent_culture_save_cb(callback: types.CallbackQuery, db) -> None:
+    idx = _safe_int((callback.data or "").split(":")[2] if ":" in (callback.data or "") else 0)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    uid = int(user["id"])
+    picks = _CULTURE_CACHE.get(uid)
+    if not picks:
+        res = await svc.suggest_cultural_events(db, user)
+        picks = list(res.get("items") or [])
+        _CULTURE_CACHE[uid] = picks
+    if idx < 0 or idx >= len(picks):
+        await callback.answer("Идея не найдена, обнови список.", show_alert=True)
+        return
+    pick = picks[idx]
+    await repo.create_life_vault_item(
+        db,
+        uid,
+        kind="couple_wish",
+        title=str(pick.get("title") or "Культурная идея"),
+        subject=str(pick.get("category") or ""),
+        details=f"{pick.get('why', '')} {pick.get('how_to_go', '')}".strip(),
+        tags=["агент", "культура"],
+    )
+    await callback.answer("💾 Сохранила в «Досуг пары» (/vault)!", show_alert=True)
+
+
+@router.callback_query(lambda c: c.data == "agent:prefs")
+async def agent_prefs_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    txt, kb = await _render_prefs(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:prefs_proactive")
+async def agent_prefs_proactive_cb(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    uid = int(user["id"])
+    cur = await repo.get_or_create_agent_profile(db, uid)
+    nxt = 0 if cur.get("proactive_enabled") else 1
+    await repo.update_agent_profile(db, uid, proactive_enabled=nxt)
+    await callback.answer("🔔 Авто-пинки включены" if nxt else "🔕 Авто-пинки выключены")
+    txt, kb = await _render_prefs(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:prefs_pace")
+async def agent_prefs_pace_cb(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    uid = int(user["id"])
+    cur = await repo.get_or_create_agent_profile(db, uid)
+    order = ["calm", "balanced", "intense"]
+    idx = order.index(cur["pace"]) if cur.get("pace") in order else 1
+    nxt = order[(idx + 1) % len(order)]
+    await repo.update_agent_profile(db, uid, pace=nxt)
+    await callback.answer(f"Темп: {svc.PACE_LABELS[nxt]}")
+    txt, kb = await _render_prefs(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data in {"agent:prefs_city", "agent:prefs_hobbies", "agent:prefs_culture"})
+async def agent_prefs_input_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    prompts = {
+        "agent:prefs_city": (DayAgentState.edit_city, "Напиши твой город (для культурной афиши и идей):"),
+        "agent:prefs_hobbies": (DayAgentState.edit_hobbies, "Напиши увлечения через запятую (например: <code>чтение, гитара, прогулка</code>):"),
+        "agent:prefs_culture": (DayAgentState.edit_culture, "Напиши культурные интересы через запятую (например: <code>выставки, кино, джаз, лекции</code>):"),
+    }
+    st, msg = prompts[callback.data]
+    await state.set_state(st)
+    await callback.message.answer(
+        msg,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="agent:prefs")]]),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(DayAgentState.edit_city, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_edit_city_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    if raw.lower() not in {"отмена", "назад"}:
+        await repo.update_agent_profile(db, int(user["id"]), city=raw)
+    await state.clear()
+    txt, kb = await _render_prefs(db, user)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.message(DayAgentState.edit_hobbies, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_edit_hobbies_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    if raw.lower() not in {"отмена", "назад"}:
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        if items:
+            await repo.update_agent_profile(db, int(user["id"]), hobbies=items)
+    await state.clear()
+    txt, kb = await _render_prefs(db, user)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.message(DayAgentState.edit_culture, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_edit_culture_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    if raw.lower() not in {"отмена", "назад"}:
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        if items:
+            await repo.update_agent_profile(db, int(user["id"]), culture_interests=items)
+    await state.clear()
+    txt, kb = await _render_prefs(db, user)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")

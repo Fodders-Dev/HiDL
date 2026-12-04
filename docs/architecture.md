@@ -99,8 +99,8 @@
 
 ## БД и репозитории
 - Файл схемы и PRAGMA: `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, индексы в `init_db`).
-- Доменные репозитории: `db/repos/*` (`common.py`, `day_plan_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py` (`< 4 000` строк).
-- Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
+- Доменные репозитории: `db/repos/*` (`common.py`, `day_plan_repo.py`, `day_agent_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py` (`< 4 000` строк).
+- Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `agent_profiles`/`agent_day_blocks`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
 
 ## Планировщик
 - APScheduler в `scheduler/reminder.py`, джобы:
@@ -110,6 +110,7 @@
   - _tick_weekly_finance (отчёт)
   - _weekly_home_plan (план по дому пуш)
   - _tick_focus (чек‑ины и итоги фокус‑сессий)
+  - _tick_day_agent (утренний график и старт-коуч блоков Агента дня)
   - _reset_points_month, _tick_care, _tick_weight_prompt
 - Все джобы запускаются в `main.py` при старте.
 
@@ -207,5 +208,11 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 ## Жизненный цикл и чистота кода (`main.py`, `utils/time.py`)
 - **Оптимизация (Спринт 16):** `temp_store=MEMORY`, `cache_size=-16000`, `mmap_size=67108864`, 24 горячих индекса, явный `db_conn.stop()` при `SIGTERM`, быстрые `SELECT 1 ... LIMIT 1` проверки в планировщике, `utc_now()` вместо `datetime.utcnow()`, снос `handlers/talk.py`, `handlers/zones.py`, `handlers/pantry.py` и `settings_menu_keyboard`.
 - **Закрытие очереди и дальнейшая модуляризация (Спринт 17):** ручная замена/удаление 1 слота в «Меню на 3 дня» (`delete_meal_plan_slot`, `swap_meal_plan_slot`), inline-редактор срока годности холодильника (`FridgeExpiryState`, `clear_expires`), делегирование `food:*` -> `handlers/kitchen.py` и `move:focus` -> `handlers/focus_cafe.py`, перенос 7 доменов из `db/repositories.py` в `db/repos/*` (файл сокращён с `6 084` до `< 4 000` строк).
+
+## Личный Агент / Продюсер дня (`Day Agent`, Спринт 18)
+
+- **Точки входа:** `/agent` (`/producer`), кнопки «🎬 Агент дня» в `/today`, `⚙ Ещё` и `🗓 Расписание`, а также свободные запросы чата («что мне сейчас делать», «чем сейчас заняться», «составь расписание», «куда сходить вечером / на выходных», «культурные мероприятия»).
+- **Модули:** `db/repos/day_agent_repo.py` (`agent_profiles`, `agent_day_blocks`), `services/day_agent_service.py`, `handlers/day_agent.py`, `ReminderScheduler._tick_day_agent`.
+- **Возможности:** непересекающийся тайм-блокированный график дня (`HH:MM–HH:MM`) поверх календаря, `meal_plans`, `day_plan_items`, спорта, быта и обязательных окон досуга/отдыха; пошаговые плейбуки («С чего начать за 2 мин», «Как сделать на 100%», «На что обратить внимание», «Критерий готово») с прямыми переходами к рецептам, тренировкам и Кафе фокуса; культурный консьерж с сохранением в расписание или «Досуг пары» (`/vault`) и опциональными авто-пинками.
 
 
