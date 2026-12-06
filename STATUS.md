@@ -1,6 +1,6 @@
 # HIDL_bot — Статус
 
-- **Ветка:** `main` (после Спринта 19 `b5da960` — приоритетный рефакторинг и оптимизация M1–M4)
+- **Ветка:** `main` (`a76fbe7` — приоритетный рефакторинг и оптимизация M1–M4)
 - **M1 (`db/database.py`, `db/repos/*`, `db/repositories.py`):**
   - Единый источник DDL в `init_db()` (индексы строго после `ensure_columns()`), идемпотентный `_ensure_table_columns()`, 4 новых индекса, быстрый `seed_routines` / `seed_knowledge`.
   - Завершена модуляризация `db/repos/*` (`common`, `users_repo`, `routines_repo`, `planning_repo`, `karma_pulse_repo`); `db/repositories.py` — тонкий фасад с 100% паритетом символов.
@@ -13,5 +13,5 @@
   - Кэш каталога `recipes_core.json` + O(1) `get_recipe`, Delete-first делегаты в `handlers/kitchen.py`, предвычисленный индекс `generate_meal_plan`, кэш стемов КБЖУ, модульные `re.compile` и `wellness=` в `get_daily_nutrition_advice`.
 - **M4 (`services/inbox_service.py`, `services/inbox_parser.py`):**
   - Декомпозиция `_persist_parsed_items`, `_build_query_response`, `_analyze_and_persist`, `_delete_action_target`, `parse_inbox_fallback`, `_apply_guardrails`; модульная компиляция всех инлайновых `re.*`.
-- **Проверки:** `python -m unittest discover -s tests -p "test_*.py"` -> `293/293 OK` (`183.8s`), `[SMOKE] OK`; замеры B1–B4: `init_db` fresh `-81.6%` мс (`-35.3%` SQL), батч БД `-67.8%` SQL (`-85.2%` записей), тики планировщика `-96%..-98%` SQL, `render_today` `-36.0%` SQL (`-32.1%` мс), рецепты `-92.8%` мс, `generate_meal_plan` `-59.1%` мс, парсер `-16.3%` мс (`100%` паритет). Готовится деплой на `rodnya`.
+- **Проверки и прод (`rodnya`):** `python -m unittest discover -s tests -p "test_*.py"` -> `293/293 OK` (`183.8s`), `[SMOKE] OK`; замеры B1–B4: `init_db` fresh `-81.6%` мс (`-35.3%` SQL), батч БД `-67.8%` SQL (`-85.2%` записей), тики планировщика `-96%..-98%` SQL, `render_today` `-36.0%` SQL (`-32.1%` мс), рецепты `-92.8%` мс, `generate_meal_plan` `-59.1%` мс, парсер `-16.3%` мс (`100%` паритет). На `rodnya` активны `hidl.service` и `hidl-mcp.service`, `BACKUP_QUICK_CHECK: ok`, `36` прод-тестов `OK`, `[SMOKE] OK`, `PROD_DB_QUICK_CHECK: ok`; живое QA `/today`, `/agent`, `/pantry` на `@HiDL_bot` (`3/3 PASS`, чистый `journalctl`).
 - **Блокеры:** нет.
