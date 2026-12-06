@@ -2,7 +2,7 @@ import datetime
 import pathlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 
@@ -231,78 +231,84 @@ class Sprint18DayAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handlers_culture_prefs_today_and_natural_queries(self) -> None:
         state = _FakeState()
-        msg_cmd = _FakeMessage(98001, "Продюсер", text="/agent")
-        await day_agent.cmd_agent(msg_cmd, state, self.db)
-        self.assertTrue(msg_cmd.answers)
-        self.assertIn("Личный Агент дня", msg_cmd.answers[-1][0])
+        day_mid = datetime.datetime(2026, 12, 5, 11, 0, 0)  # 14:00 MSK
+        with (
+            patch("handlers.day_agent.utc_now", return_value=day_mid),
+            patch("services.day_agent_service.utc_now", return_value=day_mid),
+            patch("utils.today.utc_now", return_value=day_mid),
+        ):
+            msg_cmd = _FakeMessage(98001, "Продюсер", text="/agent")
+            await day_agent.cmd_agent(msg_cmd, state, self.db)
+            self.assertTrue(msg_cmd.answers)
+            self.assertIn("Личный Агент дня", msg_cmd.answers[-1][0])
 
-        # /today integrates active block + button (for matching today's date)
-        today_txt, today_kb = await render_today(self.db, self.owner)
-        self.assertIn("Сейчас (", today_txt)
-        cb_datas = [btn.callback_data for row in today_kb.inline_keyboard for btn in row]
-        self.assertIn("agent:hub", cb_datas)
+            # /today integrates active block + button (for matching today's date)
+            today_txt, today_kb = await render_today(self.db, self.owner)
+            self.assertIn("Сейчас (", today_txt)
+            cb_datas = [btn.callback_data for row in today_kb.inline_keyboard for btn in row]
+            self.assertIn("agent:hub", cb_datas)
 
-        # Add manual block -> shift -> delete
-        cb_add = _FakeCallback(98001, "Продюсер", "agent:add")
-        await day_agent.agent_add_start_cb(cb_add, state, self.db)
-        self.assertEqual(state.state, day_agent.DayAgentState.add_block)
+            # Add manual block -> shift -> delete
+            cb_add = _FakeCallback(98001, "Продюсер", "agent:add")
+            await day_agent.agent_add_start_cb(cb_add, state, self.db)
+            self.assertEqual(state.state, day_agent.DayAgentState.add_block)
 
-        msg_add = _FakeMessage(98001, "Продюсер", text="21:15-21:45 Тестовый вечерний блок")
-        await day_agent.agent_add_input_msg(msg_add, state, self.db)
-        self.assertIn("Добавила в график", msg_add.answers[-1][0])
-        blocks_after = await repo.list_agent_blocks(self.db, int(self.owner["id"]), day_agent.local_date_str(day_agent.utc_now(), "Europe/Moscow"))
-        added_blk = next(b for b in blocks_after if "Тестовый вечерний блок" in b["title"])
+            msg_add = _FakeMessage(98001, "Продюсер", text="21:15-21:45 Тестовый вечерний блок")
+            await day_agent.agent_add_input_msg(msg_add, state, self.db)
+            self.assertIn("Добавила в график", msg_add.answers[-1][0])
+            blocks_after = await repo.list_agent_blocks(self.db, int(self.owner["id"]), day_agent.local_date_str(day_agent.utc_now(), "Europe/Moscow"))
+            added_blk = next(b for b in blocks_after if "Тестовый вечерний блок" in b["title"])
 
-        cb_shift = _FakeCallback(98001, "Продюсер", f"agent:shift:{added_blk['id']}:15")
-        await day_agent.agent_shift_cb(cb_shift, self.db)
-        shifted = await repo.get_agent_block(self.db, int(self.owner["id"]), int(added_blk["id"]))
-        self.assertEqual(shifted["start_time"], "21:30")
+            cb_shift = _FakeCallback(98001, "Продюсер", f"agent:shift:{added_blk['id']}:15")
+            await day_agent.agent_shift_cb(cb_shift, self.db)
+            shifted = await repo.get_agent_block(self.db, int(self.owner["id"]), int(added_blk["id"]))
+            self.assertEqual(shifted["start_time"], "21:30")
 
-        cb_del = _FakeCallback(98001, "Продюсер", f"agent:del_do:{added_blk['id']}")
-        await day_agent.agent_del_do_cb(cb_del, state, self.db)
-        self.assertIsNone(await repo.get_agent_block(self.db, int(self.owner["id"]), int(added_blk["id"])))
+            cb_del = _FakeCallback(98001, "Продюсер", f"agent:del_do:{added_blk['id']}")
+            await day_agent.agent_del_do_cb(cb_del, state, self.db)
+            self.assertIsNone(await repo.get_agent_block(self.db, int(self.owner["id"]), int(added_blk["id"])))
 
-        # Cultural concierge -> pin into schedule + save to couple_wish vault
-        cb_cult = _FakeCallback(98001, "Продюсер", "agent:culture")
-        await day_agent.agent_culture_cb(cb_cult, state, self.db)
-        self.assertIn("Культура и досуг", cb_cult.message.edits[-1][0])
+            # Cultural concierge -> pin into schedule + save to couple_wish vault
+            cb_cult = _FakeCallback(98001, "Продюсер", "agent:culture")
+            await day_agent.agent_culture_cb(cb_cult, state, self.db)
+            self.assertIn("Культура и досуг", cb_cult.message.edits[-1][0])
 
-        cb_pin = _FakeCallback(98001, "Продюсер", "agent:culture_pin:0")
-        await day_agent.agent_culture_pin_cb(cb_pin, self.db)
-        cb_save = _FakeCallback(98001, "Продюсер", "agent:culture_save:0")
-        await day_agent.agent_culture_save_cb(cb_save, self.db)
-        vault_wishes = await repo.list_life_vault_items(self.db, int(self.owner["id"]), kind="couple_wish")
-        self.assertTrue(vault_wishes)
+            cb_pin = _FakeCallback(98001, "Продюсер", "agent:culture_pin:0")
+            await day_agent.agent_culture_pin_cb(cb_pin, self.db)
+            cb_save = _FakeCallback(98001, "Продюсер", "agent:culture_save:0")
+            await day_agent.agent_culture_save_cb(cb_save, self.db)
+            vault_wishes = await repo.list_life_vault_items(self.db, int(self.owner["id"]), kind="couple_wish")
+            self.assertTrue(vault_wishes)
 
-        # Prefs toggle proactive + pace + city
-        cb_pro = _FakeCallback(98001, "Продюсер", "agent:prefs_proactive")
-        await day_agent.agent_prefs_proactive_cb(cb_pro, self.db)
-        cb_pace = _FakeCallback(98001, "Продюсер", "agent:prefs_pace")
-        await day_agent.agent_prefs_pace_cb(cb_pace, self.db)
-        prof = await repo.get_or_create_agent_profile(self.db, int(self.owner["id"]))
-        self.assertEqual(prof["proactive_enabled"], 1)
-        self.assertEqual(prof["pace"], "intense")
+            # Prefs toggle proactive + pace + city
+            cb_pro = _FakeCallback(98001, "Продюсер", "agent:prefs_proactive")
+            await day_agent.agent_prefs_proactive_cb(cb_pro, self.db)
+            cb_pace = _FakeCallback(98001, "Продюсер", "agent:prefs_pace")
+            await day_agent.agent_prefs_pace_cb(cb_pace, self.db)
+            prof = await repo.get_or_create_agent_profile(self.db, int(self.owner["id"]))
+            self.assertEqual(prof["proactive_enabled"], 1)
+            self.assertEqual(prof["pace"], "intense")
 
-        # Natural query parser + inbox_service response
-        p_agent = await inbox_parser.analyze_inbox_text("что мне сейчас делать?", self.now_morning, "Europe/Moscow")
-        self.assertEqual(p_agent.intent, "query")
-        self.assertEqual(p_agent.query_type, "agent")
+            # Natural query parser + inbox_service response
+            p_agent = await inbox_parser.analyze_inbox_text("что мне сейчас делать?", self.now_morning, "Europe/Moscow")
+            self.assertEqual(p_agent.intent, "query")
+            self.assertEqual(p_agent.query_type, "agent")
 
-        p_cult = await inbox_parser.analyze_inbox_text("куда сходить на выходных?", self.now_morning, "Europe/Moscow")
-        self.assertEqual(p_cult.intent, "query")
-        self.assertEqual(p_cult.query_type, "culture")
+            p_cult = await inbox_parser.analyze_inbox_text("куда сходить на выходных?", self.now_morning, "Europe/Moscow")
+            self.assertEqual(p_cult.intent, "query")
+            self.assertEqual(p_cult.query_type, "culture")
 
-        ans_txt, ans_kb, ans_meta = await inbox_service._build_query_response(  # noqa: SLF001
-            self.db, self.owner, p_agent, "что мне сейчас делать?", now_utc=self.now_morning
-        )
-        self.assertEqual(ans_meta.get("query_type"), "agent")
-        self.assertIn("С чего начать", ans_txt)
+            ans_txt, ans_kb, ans_meta = await inbox_service._build_query_response(  # noqa: SLF001
+                self.db, self.owner, p_agent, "что мне сейчас делать?", now_utc=self.now_morning
+            )
+            self.assertEqual(ans_meta.get("query_type"), "agent")
+            self.assertIn("С чего начать", ans_txt)
 
-        c_txt, c_kb, c_meta = await inbox_service._build_query_response(  # noqa: SLF001
-            self.db, self.owner, p_cult, "куда сходить на выходных?", now_utc=self.now_morning
-        )
-        self.assertEqual(c_meta.get("query_type"), "culture")
-        self.assertIn("Культура и досуг", c_txt)
+            c_txt, c_kb, c_meta = await inbox_service._build_query_response(  # noqa: SLF001
+                self.db, self.owner, p_cult, "куда сходить на выходных?", now_utc=self.now_morning
+            )
+            self.assertEqual(c_meta.get("query_type"), "culture")
+            self.assertIn("Культура и досуг", c_txt)
 
     async def test_scheduler_tick_day_agent_morning_block_and_dedup(self) -> None:
         bot = _FakeBot()

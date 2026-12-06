@@ -330,19 +330,15 @@ async def _gather_slot_context(
     return ctx
 
 
-def build_pulse_message(
+def _build_pulse_slot_text(
     checkin: Dict[str, Any],
     karma_state: Dict[str, Any],
     *,
     level: int,
-    is_snooze_reminder: bool = False,
-    context: Optional[Dict[str, Any]] = None,
-    user: Optional[Dict[str, Any]] = None,
-) -> Tuple[str, InlineKeyboardMarkup]:
-    """Собрать текст и кнопки для чек-ина Пульса с учётом кармы и уровня эскалации."""
-    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
-    cid = int(checkin["id"])
+    is_snooze_reminder: bool,
+    context: Optional[Dict[str, Any]],
+    user: Optional[Dict[str, Any]],
+) -> str:
     slot_key = str(checkin.get("slot_key") or "")
     domain = str(checkin.get("domain") or "tasks")
     meta = _load_meta(checkin)
@@ -368,7 +364,9 @@ def build_pulse_message(
         )
         if level >= 2 or mode_code in {"strict", "alarm"}:
             text += "\nХватит откладывать — потом сложнее разгребать."
-    elif slot_key == "wake":
+        return text
+
+    if slot_key == "wake":
         if level == 1:
             if mode_code == "proud":
                 intro = "☀️ <b>Доброе утро!</b> Ты в отличной форме — поднимаемся мягко и держим темп."
@@ -390,18 +388,18 @@ def build_pulse_message(
             if isinstance(planned_bf, dict) and planned_bf.get("title"):
                 t_bf = int(planned_bf.get("time_minutes") or 10)
                 lines.append(f"🥣 Завтрак по плану: <b>{html.escape(str(planned_bf['title']))}</b> ({t_bf} мин)")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"⏰ <b>Просыпайся! Ты ещё не отметился в Пульсе подъёма.</b> ({header_badge})\n"
                 f"Нажми кнопку, умойся и выпей воды — не скатывай день с утра."
             )
-        else:
-            text = (
-                f"🚨 <b>ТРЕТИЙ СИГНАЛ: ВСТАВАЙ НЕМЕДЛЕННО!</b> ({header_badge})\n"
-                f"ЕСЛИ ПРОИГНОРИРУЕШЬ И ЭТО — ЗАФИКСИРУЮ ПРОПУСК И СРЕЖУ КАРМУ."
-            )
-    elif slot_key == "breakfast":
+        return (
+            f"🚨 <b>ТРЕТИЙ СИГНАЛ: ВСТАВАЙ НЕМЕДЛЕННО!</b> ({header_badge})\n"
+            f"ЕСЛИ ПРОИГНОРИРУЕШЬ И ЭТО — ЗАФИКСИРУЮ ПРОПУСК И СРЕЖУ КАРМУ."
+        )
+
+    if slot_key == "breakfast":
         if level == 1:
             intro = (
                 "🥣 <b>Время завтрака!</b> Закинь что-нибудь в топку, чтобы день пошёл бодрее."
@@ -415,18 +413,18 @@ def build_pulse_message(
                 lines.append(f"🥣 По плану на завтрак: <b>{html.escape(str(planned_bf['title']))}</b> ({t_bf} мин)")
             if debt_note:
                 lines.append(f"💬 {html.escape(debt_note)}")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"🥣 <b>Мягко напоминаю про завтрак</b> ({header_badge})\n"
                 f"Если уже поел(а) — отметь или занеси в КБЖУ в 1 тап."
             )
-        else:
-            text = (
-                f"🚨 <b>ЗАВТРАК ПРОПУЩЕН!</b> ({header_badge})\n"
-                f"Отметься сейчас или перенеси, чтобы не терять карму."
-            )
-    elif slot_key == "lunch":
+        return (
+            f"🚨 <b>ЗАВТРАК ПРОПУЩЕН!</b> ({header_badge})\n"
+            f"Отметься сейчас или перенеси, чтобы не терять карму."
+        )
+
+    if slot_key == "lunch":
         if level == 1:
             intro = (
                 "🍲 <b>Обед!</b> Ты поел или хотя бы собираешься поесть?"
@@ -440,18 +438,18 @@ def build_pulse_message(
                 lines.append(f"🍽 По плану на обед: <b>{html.escape(str(planned_lunch['title']))}</b> ({t_lu} мин)")
             if debt_note:
                 lines.append(f"💬 {html.escape(debt_note)}")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"🍽 <b>Я жду ответа по обеду!</b> ({header_badge})\n"
                 f"Голодный мозг всё равно тормозит — поешь или нажми перенос."
             )
-        else:
-            text = (
-                f"🚨 <b>ПОСЛЕДНЕЕ ПРЕДУПРЕЖДЕНИЕ ПО ОБЕДУ!</b> ({header_badge})\n"
-                f"ИДЁШЬ ЕСТЬ ИЛИ ФИКСИРУЮ ИГНОР И МИНУС КАРМУ?"
-            )
-    elif slot_key == "afternoon":
+        return (
+            f"🚨 <b>ПОСЛЕДНЕЕ ПРЕДУПРЕЖДЕНИЕ ПО ОБЕДУ!</b> ({header_badge})\n"
+            f"ИДЁШЬ ЕСТЬ ИЛИ ФИКСИРУЮ ИГНОР И МИНУС КАРМУ?"
+        )
+
+    if slot_key == "afternoon":
         if level == 1:
             intro = (
                 "💧 <b>Дневная сверка курса:</b> выпей стакан воды и проверь главное дело."
@@ -465,18 +463,18 @@ def build_pulse_message(
                     lines.append(f"• {html.escape(t)}")
                 if len(pending_titles) > 3:
                     lines.append(f"<i>…и ещё {len(pending_titles) - 3} в плане дня</i>")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"💧 <b>Вода и сверка дня!</b> Ты не ответил(а). ({header_badge})\n"
                 f"Глотнул воды, сделал 5 минут по делу — и поехали дальше."
             )
-        else:
-            text = (
-                f"🚨 <b>ЭЙ! СВЕРКА ДНЯ ВИСИТ БЕЗ ОТВЕТА!</b> ({header_badge})\n"
-                f"ВЫПЕЙ ВОДЫ И НАЖМИ КНОПКУ, ИНАЧЕ ЗАСЧИТАЮ ИГНОР."
-            )
-    elif slot_key == "dinner":
+        return (
+            f"🚨 <b>ЭЙ! СВЕРКА ДНЯ ВИСИТ БЕЗ ОТВЕТА!</b> ({header_badge})\n"
+            f"ВЫПЕЙ ВОДЫ И НАЖМИ КНОПКУ, ИНАЧЕ ЗАСЧИТАЮ ИГНОР."
+        )
+
+    if slot_key == "dinner":
         if level == 1:
             intro = (
                 "🥗 <b>Время ужина.</b> Что будешь есть вечером?"
@@ -492,18 +490,18 @@ def build_pulse_message(
                 lines.append(f"🛒 В списке покупок сейчас пунктов: {unbought_count}.")
             if debt_note:
                 lines.append(f"💬 {html.escape(debt_note)}")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"🥗 <b>Напоминаю про ужин!</b> ({header_badge})\n"
                 f"Поешь сейчас, чтобы не жевать в полночь."
             )
-        else:
-            text = (
-                f"🚨 <b>УЖИН ПРОИГНОРИРОВАН!</b> ({header_badge})\n"
-                f"ОТМЕТЬСЯ ПО УЖИНУ СЕЙЧАС ИЛИ ПОЛУЧИШЬ ШТРАФ ПО КАРМЕ."
-            )
-    elif slot_key == "winddown":
+        return (
+            f"🚨 <b>УЖИН ПРОИГНОРИРОВАН!</b> ({header_badge})\n"
+            f"ОТМЕТЬСЯ ПО УЖИНУ СЕЙЧАС ИЛИ ПОЛУЧИШЬ ШТРАФ ПО КАРМЕ."
+        )
+
+    if slot_key == "winddown":
         if pending_count:
             top_list = "\n".join(f"• {html.escape(t)}" for t in pending_titles[:3])
             more = f"\n<i>…и ещё {pending_count - 3}</i>" if pending_count > 3 else ""
@@ -514,21 +512,21 @@ def build_pulse_message(
         else:
             tail_line = "\n✅ Хвостов в плане дня нет — красавчик."
         if level == 1:
-            text = (
+            return (
                 f"🌇 <b>За час до отбоя — сворачиваем день.</b> ({header_badge})\n"
                 f"Почисти зубы, сгрузи хвосты и начинай тормозить.{tail_line}"
             )
-        elif level == 2:
-            text = (
+        if level == 2:
+            return (
                 f"😠 <b>До сна меньше часа!</b> ({header_badge})\n"
                 f"Пора закругляться с делами и идти в ванную.{tail_line}"
             )
-        else:
-            text = (
-                f"🚨 <b>ЗАКРЫВАЙ НОУТ / ДЕЛА, СКОРО ОТБОЙ!</b> ({header_badge})\n"
-                f"ПЕРЕНОСИ ХВОСТЫ НА ЗАВТРА И ЧИСТИ ЗУБЫ.{tail_line}"
-            )
-    elif slot_key == "bedtime":
+        return (
+            f"🚨 <b>ЗАКРЫВАЙ НОУТ / ДЕЛА, СКОРО ОТБОЙ!</b> ({header_badge})\n"
+            f"ПЕРЕНОСИ ХВОСТЫ НА ЗАВТРА И ЧИСТИ ЗУБЫ.{tail_line}"
+        )
+
+    if slot_key == "bedtime":
         if level == 1:
             if mode_code == "proud":
                 intro = "🌙 <b>Пора спать!</b> Молодец за сегодняшний день — убирай мобилу и отдыхай."
@@ -541,25 +539,27 @@ def build_pulse_message(
             lines = [intro, header_badge]
             if debt_note:
                 lines.append(f"💬 {html.escape(debt_note)}")
-            text = "\n".join(lines)
-        elif level == 2:
-            text = (
+            return "\n".join(lines)
+        if level == 2:
+            return (
                 f"😠 <b>Ты всё ещё не лёг!</b> ({header_badge})\n"
                 f"Каждый лишний час залипания украдёт завтрашние силы. Убирай телефон!"
             )
-        else:
-            text = (
-                f"🚨 <b>НОЧНАЯ ТРЕВОГА: УБЕРИ ТЕЛЕФОН И СПИ СЕЙЧАС ЖЕ!</b> ({header_badge})\n"
-                f"ПОСЛЕДНИЙ ШАНС ОТМЕТИТЬ ОТБОЙ БЕЗ ЖЁСТКОГО ШТРАФА КАРМЫ!"
-            )
-    else:
-        title = html.escape(str(meta.get("title") or "Чек-ин"))
-        text = (
-            f"🔔 <b>{title}</b> ({header_badge})\n"
-            f"Проверяем статус — закрой сейчас или честно перенеси."
+        return (
+            f"🚨 <b>НОЧНАЯ ТРЕВОГА: УБЕРИ ТЕЛЕФОН И СПИ СЕЙЧАС ЖЕ!</b> ({header_badge})\n"
+            f"ПОСЛЕДНИЙ ШАНС ОТМЕТИТЬ ОТБОЙ БЕЗ ЖЁСТКОГО ШТРАФА КАРМЫ!"
         )
 
-    # Клавиатура слота
+    title = html.escape(str(meta.get("title") or "Чек-ин"))
+    return (
+        f"🔔 <b>{title}</b> ({header_badge})\n"
+        f"Проверяем статус — закрой сейчас или честно перенеси."
+    )
+
+
+def _build_pulse_slot_keyboard(cid: int, slot_key: str) -> InlineKeyboardMarkup:
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
     if slot_key == "wake":
         rows = [
             [InlineKeyboardButton(text="☀️ Я встал", callback_data=f"pulse:done:{cid}")],
@@ -654,8 +654,31 @@ def build_pulse_message(
                 InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"pulse:skip:{cid}"),
             ],
         ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+def build_pulse_message(
+    checkin: Dict[str, Any],
+    karma_state: Dict[str, Any],
+    *,
+    level: int,
+    is_snooze_reminder: bool = False,
+    context: Optional[Dict[str, Any]] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Собрать текст и кнопки для чек-ина Пульса с учётом кармы и уровня эскалации."""
+    cid = int(checkin["id"])
+    slot_key = str(checkin.get("slot_key") or "")
+    text = _build_pulse_slot_text(
+        checkin,
+        karma_state,
+        level=level,
+        is_snooze_reminder=is_snooze_reminder,
+        context=context,
+        user=user,
+    )
+    kb = _build_pulse_slot_keyboard(cid, slot_key)
+    return text, kb
 
 
 def build_wake_checklist_keyboard(
@@ -1415,6 +1438,276 @@ async def _safe_bot_send(
         return None
 
 
+async def _ensure_due_pulse_slots(
+    db,
+    user: Dict[str, Any],
+    now: datetime.datetime,
+    wellness: Optional[Dict[str, Any]],
+) -> None:
+    uid = int(user["id"])
+    tz = user.get("timezone") or "UTC"
+    local_date = local_date_str(now, tz)
+    prev_date = (datetime.date.fromisoformat(local_date) - datetime.timedelta(days=1)).isoformat()
+    prev_slots = compute_daily_slots(user, wellness, prev_date)
+    slots = compute_daily_slots(user, wellness, local_date)
+    wake_slot = next((s for s in slots if s["slot_key"] == "wake"), None)
+
+    # Сброс подтверждённого ночного сна при наступлении нового времени подъёма.
+    confirmed_at = _parse_iso_utc(user.get("sleep_confirmed_at"))
+    if confirmed_at and wake_slot:
+        wake_utc = wake_slot["scheduled_at_utc"]
+        if wake_utc > confirmed_at and now >= wake_utc:
+            await repo.clear_user_sleep_confirmed(db, uid)
+            user["sleep_confirmed_at"] = None
+            user["sleep_confirmed_date"] = None
+
+    sleep_locked = _confirmed_sleep_active(user, now)
+    day_off_today = is_day_off(user, local_date)
+    day_off_prev = is_day_off(user, prev_date)
+    candidate_groups = (
+        (prev_date, prev_slots, day_off_prev),
+        (local_date, slots, day_off_today),
+    )
+    due_candidates: List[Tuple[str, Dict[str, Any], datetime.datetime]] = []
+    window_delta = datetime.timedelta(minutes=120)
+    for slot_date, group_slots, group_day_off in candidate_groups:
+        for slot in group_slots:
+            if group_day_off and slot["slot_key"] == "wake":
+                continue
+            if sleep_locked and slot["slot_key"] != "wake":
+                continue
+            sched_utc = slot["scheduled_at_utc"]
+            # Окно создания 120 минут защищает от шквала просроченных утренних пингов при рестарте вечером.
+            if sched_utc <= now <= sched_utc + window_delta:
+                due_candidates.append((slot_date, slot, sched_utc))
+
+    if not due_candidates:
+        return
+
+    existing_rows = await repo.list_pulse_checkins_range(db, uid, prev_date, local_date)
+    existing_keys = {
+        (str(r.get("local_date") or ""), str(r.get("slot_key") or ""))
+        for r in existing_rows
+    }
+    for slot_date, slot, sched_utc in due_candidates:
+        key = (slot_date, str(slot["slot_key"]))
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        sched_iso = sched_utc.isoformat()
+        await repo.upsert_pulse_checkin(
+            db,
+            uid,
+            slot_date,
+            slot["slot_key"],
+            slot["domain"],
+            sched_iso,
+            sched_iso,
+        )
+
+
+async def _process_due_pulse_checkin(
+    db,
+    bot: Bot,
+    checkin: Dict[str, Any],
+    user_map: Dict[int, Dict[str, Any]],
+    now: datetime.datetime,
+) -> int:
+    uid = int(checkin["user_id"])
+    user = user_map.get(uid)
+    if not user:
+        row = await repo.get_user(db, uid)
+        if not row:
+            return 0
+        user = dict(row)
+        user_map[uid] = user
+
+    if not user.get("pulse_enabled", 1) or user.get("quiet_mode"):
+        return 0
+    tz = user.get("timezone") or "UTC"
+    local_date = local_date_str(now, tz)
+    if user.get("pause_until") and local_date <= str(user["pause_until"] or ""):
+        return 0
+
+    slot_key = str(checkin.get("slot_key") or "")
+    chk_local_date = str(checkin.get("local_date") or "")
+    sched_dt = _parse_iso_utc(checkin.get("scheduled_at_utc"))
+    if (
+        chk_local_date
+        and chk_local_date < local_date
+        and sched_dt is not None
+        and (now - sched_dt) > datetime.timedelta(hours=6)
+    ):
+        changed, _ = await repo.transition_pulse_checkin(
+            db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+    if is_student_mode(user) and slot_key in {"breakfast", "lunch", "dinner"}:
+        changed, _ = await repo.transition_pulse_checkin(
+            db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+    if _confirmed_sleep_active(user, now) and slot_key != "wake":
+        return 0
+
+    if slot_key in {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown"}:
+        busy_ev = await calendar_service.get_upcoming_or_active_busy_event(
+            db,
+            user,
+            now,
+            lookahead_minutes=15 if slot_key == "wake" else 0,
+        )
+        if busy_ev and busy_ev.get("end_utc"):
+            end_utc = busy_ev["end_utc"]
+            defer_utc = end_utc + datetime.timedelta(minutes=5)
+            if defer_utc > now:
+                await repo.transition_pulse_checkin(
+                    db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
+                    expected_fields=_transition_snapshot(checkin), next_ping_at_utc=defer_utc.isoformat()
+                )
+                return 0
+
+    status = str(checkin.get("status") or "pending")
+    ping_count = int(checkin.get("ping_count") or 0)
+    if is_student_mode(user) and status == "pending" and ping_count >= 1:
+        changed, _ = await repo.transition_pulse_checkin(
+            db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending",),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+    sick_active = karma_service.is_sick_freeze_active(user, now)
+    cid = int(checkin["id"])
+
+    # В заморозке «Болею» эскалация мягкая: не дожимаем 2-м и 3-м уровнями и не штрафуем за игнор.
+    if status == "pending" and ping_count >= 1 and sick_active:
+        changed, _ = await repo.transition_pulse_checkin(
+            db, cid, user_id=uid, allowed_statuses=("pending",),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+
+    # Мягкий завтрак после подъёма не дожимаем 3-м сигналом и не штрафуем по карме.
+    meta_chk = _load_meta(checkin)
+    if status == "pending" and slot_key == "breakfast" and meta_chk.get("gentle") and ping_count >= 2:
+        changed, _ = await repo.transition_pulse_checkin(
+            db, cid, user_id=uid, allowed_statuses=("pending",),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+
+    if status == "pending" and ping_count >= 3:
+        domain = str(checkin.get("domain") or "tasks")
+        meta = _load_meta(checkin)
+        title = meta.get("title") or SLOT_TITLES.get(slot_key, slot_key)
+        old_card = _card_ref(checkin)
+        eff_local_date = chk_local_date or local_date
+        cur_ign = await db.execute(
+            "SELECT COUNT(*) FROM pulse_checkins WHERE user_id = ? AND local_date = ? AND status = 'ignored'",
+            (uid, eff_local_date),
+        )
+        ign_row = await cur_ign.fetchone()
+        ignored_today = int(ign_row[0] or 0) if ign_row else 0
+        if ignored_today >= 2:
+            changed, _ = await repo.transition_pulse_checkin(
+                db, cid, user_id=uid, allowed_statuses=("pending",),
+                expected_fields=_transition_snapshot(checkin), status="skipped",
+                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+            )
+            if changed:
+                await _clear_saved_card(bot, old_card)
+            return 0
+
+        changed, _ = await repo.transition_pulse_checkin(
+            db, cid, user_id=uid, allowed_statuses=("pending",),
+            expected_fields=_transition_snapshot(checkin), status="ignored",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if not changed:
+            return 0
+        await _clear_saved_card(bot, old_card)
+        karma_res = await karma_service.record_karma_event(
+            db,
+            user,
+            domain=domain,
+            event_type="checkin_ignored",
+            delta=-10,
+            reason=f"Игнор чек-ина «{title}»",
+            now_utc=now,
+            local_date_override=eff_local_date,
+        )
+        quiet_midnight_bedtime = bool(
+            slot_key == "bedtime" and chk_local_date and chk_local_date < local_date
+        )
+        if not quiet_midnight_bedtime:
+            msg = (
+                f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
+                f"Карма: <b>{karma_res['delta']}</b> → <b>{karma_res['score_after']}/100</b>. Я это запомнила."
+            )
+            await _safe_bot_send(bot, user, local_date, msg, db=db)
+            return 1
+        return 0
+
+    karma_state = await repo.get_or_create_karma_state(db, uid)
+    slot_ctx = await _gather_slot_context(db, user, str(checkin.get("local_date") or local_date), slot_key)
+    is_snooze = status == "snoozed"
+    level = min(3, max(1, ping_count + 1))
+
+    text, kb = build_pulse_message(
+        checkin,
+        karma_state,
+        level=level,
+        is_snooze_reminder=is_snooze,
+        context=slot_ctx,
+        user=user,
+    )
+    old_card = _card_ref(checkin)
+    sent_msg = await _safe_bot_send(bot, user, local_date, text, reply_markup=kb, db=db)
+    if sent_msg is None:
+        return 0
+
+    new_ping_count = max(1, ping_count + 1)
+    step_min = 15 if (slot_key in {"wake", "bedtime"} and new_ping_count == 1) else 20
+    next_due = now + datetime.timedelta(minutes=step_min)
+    sent_chat_id = getattr(getattr(sent_msg, "chat", None), "id", None)
+    sent_message_id = getattr(sent_msg, "message_id", None)
+    changed, _ = await repo.transition_pulse_checkin(
+        db,
+        cid,
+        user_id=uid,
+        allowed_statuses=("pending", "snoozed"),
+        expected_fields=_transition_snapshot(checkin),
+        status="pending",
+        ping_count=new_ping_count,
+        last_ping_at_utc=now.isoformat(),
+        next_ping_at_utc=next_due.isoformat(),
+        card_chat_id=sent_chat_id,
+        card_message_id=sent_message_id,
+    )
+    if not changed:
+        await _clear_saved_card(bot, (sent_chat_id, sent_message_id))
+        return 0
+    if old_card[1] is not None and old_card[1] != sent_message_id:
+        await _clear_saved_card(bot, old_card)
+    return 1
+
+
 async def process_pulse_tick(
     db,
     bot: Bot,
@@ -1425,6 +1718,9 @@ async def process_pulse_tick(
     users = await repo.list_users(db)
     user_map: Dict[int, Dict[str, Any]] = {}
     sent_or_resolved = 0
+
+    use_wellness_map = getattr(repo.get_wellness, "__module__", "") == "db.repos.wellness_repo"
+    wellness_map = await repo.list_wellness_map(db) if (users and use_wellness_map) else None
 
     for user_row in users:
         user = dict(user_row)
@@ -1439,242 +1735,16 @@ async def process_pulse_tick(
         if user.get("pause_until") and local_date <= str(user["pause_until"] or ""):
             continue
 
-        wellness_row = await repo.get_wellness(db, uid)
-        wellness = dict(wellness_row) if wellness_row else None
-        prev_date = (datetime.date.fromisoformat(local_date) - datetime.timedelta(days=1)).isoformat()
-        prev_slots = compute_daily_slots(user, wellness, prev_date)
-        slots = compute_daily_slots(user, wellness, local_date)
-        wake_slot = next((s for s in slots if s["slot_key"] == "wake"), None)
+        if wellness_map is not None:
+            wellness = wellness_map.get(uid)
+        else:
+            wellness_row = await repo.get_wellness(db, uid)
+            wellness = dict(wellness_row) if wellness_row else None
 
-        # Сброс подтверждённого ночного сна при наступлении нового времени подъёма.
-        confirmed_at = _parse_iso_utc(user.get("sleep_confirmed_at"))
-        if confirmed_at and wake_slot:
-            wake_utc = wake_slot["scheduled_at_utc"]
-            if wake_utc > confirmed_at and now >= wake_utc:
-                await repo.clear_user_sleep_confirmed(db, uid)
-                user["sleep_confirmed_at"] = None
-                user["sleep_confirmed_date"] = None
-
-        sleep_locked = _confirmed_sleep_active(user, now)
-        day_off_today = is_day_off(user, local_date)
-        day_off_prev = is_day_off(user, prev_date)
-        candidate_groups = (
-            (prev_date, prev_slots, day_off_prev),
-            (local_date, slots, day_off_today),
-        )
-        for slot_date, group_slots, group_day_off in candidate_groups:
-            for slot in group_slots:
-                if group_day_off and slot["slot_key"] == "wake":
-                    continue
-                if sleep_locked and slot["slot_key"] != "wake":
-                    continue
-                sched_utc = slot["scheduled_at_utc"]
-                # Окно создания 120 минут защищает от шквала просроченных утренних пингов при рестарте вечером.
-                if sched_utc <= now <= sched_utc + datetime.timedelta(minutes=120):
-                    await repo.upsert_pulse_checkin(
-                        db,
-                        uid,
-                        slot_date,
-                        slot["slot_key"],
-                        slot["domain"],
-                        sched_utc.isoformat(),
-                        sched_utc.isoformat(),
-                    )
+        await _ensure_due_pulse_slots(db, user, now, wellness)
 
     due_checkins = await repo.list_due_pulse_checkins(db, now.isoformat())
     for checkin in due_checkins:
-        uid = int(checkin["user_id"])
-        user = user_map.get(uid)
-        if not user:
-            row = await repo.get_user(db, uid)
-            if not row:
-                continue
-            user = dict(row)
-            user_map[uid] = user
-
-        if not user.get("pulse_enabled", 1) or user.get("quiet_mode"):
-            continue
-        tz = user.get("timezone") or "UTC"
-        local_date = local_date_str(now, tz)
-        if user.get("pause_until") and local_date <= str(user["pause_until"] or ""):
-            continue
-
-        slot_key = str(checkin.get("slot_key") or "")
-        chk_local_date = str(checkin.get("local_date") or "")
-        sched_dt = _parse_iso_utc(checkin.get("scheduled_at_utc"))
-        if (
-            chk_local_date
-            and chk_local_date < local_date
-            and sched_dt is not None
-            and (now - sched_dt) > datetime.timedelta(hours=6)
-        ):
-            changed, _ = await repo.transition_pulse_checkin(
-                db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
-                expected_fields=_transition_snapshot(checkin), status="skipped",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if changed:
-                await _clear_saved_card(bot, _card_ref(checkin))
-            continue
-        if is_student_mode(user) and slot_key in {"breakfast", "lunch", "dinner"}:
-            changed, transitioned = await repo.transition_pulse_checkin(
-                db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
-                expected_fields=_transition_snapshot(checkin), status="skipped",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if changed:
-                await _clear_saved_card(bot, _card_ref(checkin))
-            continue
-        if _confirmed_sleep_active(user, now) and slot_key != "wake":
-            continue
-
-        if slot_key in {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown"}:
-            busy_ev = await calendar_service.get_upcoming_or_active_busy_event(
-                db,
-                user,
-                now,
-                lookahead_minutes=15 if slot_key == "wake" else 0,
-            )
-            if busy_ev and busy_ev.get("end_utc"):
-                end_utc = busy_ev["end_utc"]
-                defer_utc = end_utc + datetime.timedelta(minutes=5)
-                if defer_utc > now:
-                    await repo.transition_pulse_checkin(
-                        db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
-                        expected_fields=_transition_snapshot(checkin), next_ping_at_utc=defer_utc.isoformat()
-                    )
-                    continue
-
-        status = str(checkin.get("status") or "pending")
-        ping_count = int(checkin.get("ping_count") or 0)
-        if is_student_mode(user) and status == "pending" and ping_count >= 1:
-            changed, transitioned = await repo.transition_pulse_checkin(
-                db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending",),
-                expected_fields=_transition_snapshot(checkin), status="skipped",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if changed:
-                await _clear_saved_card(bot, _card_ref(checkin))
-            continue
-        sick_active = karma_service.is_sick_freeze_active(user, now)
-        cid = int(checkin["id"])
-
-        # В заморозке «Болею» эскалация мягкая: не дожимаем 2-м и 3-м уровнями и не штрафуем за игнор.
-        if status == "pending" and ping_count >= 1 and sick_active:
-            changed, transitioned = await repo.transition_pulse_checkin(
-                db, cid, user_id=uid, allowed_statuses=("pending",),
-                expected_fields=_transition_snapshot(checkin), status="skipped",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if changed:
-                await _clear_saved_card(bot, _card_ref(checkin))
-            continue
-
-        # Мягкий завтрак после подъёма не дожимаем 3-м сигналом и не штрафуем по карме.
-        meta_chk = _load_meta(checkin)
-        if status == "pending" and slot_key == "breakfast" and meta_chk.get("gentle") and ping_count >= 2:
-            changed, transitioned = await repo.transition_pulse_checkin(
-                db, cid, user_id=uid, allowed_statuses=("pending",),
-                expected_fields=_transition_snapshot(checkin), status="skipped",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if changed:
-                await _clear_saved_card(bot, _card_ref(checkin))
-            continue
-
-        if status == "pending" and ping_count >= 3:
-            domain = str(checkin.get("domain") or "tasks")
-            meta = _load_meta(checkin)
-            title = meta.get("title") or SLOT_TITLES.get(slot_key, slot_key)
-            old_card = _card_ref(checkin)
-            eff_local_date = chk_local_date or local_date
-            cur_ign = await db.execute(
-                "SELECT COUNT(*) FROM pulse_checkins WHERE user_id = ? AND local_date = ? AND status = 'ignored'",
-                (uid, eff_local_date),
-            )
-            ign_row = await cur_ign.fetchone()
-            ignored_today = int(ign_row[0] or 0) if ign_row else 0
-            if ignored_today >= 2:
-                changed, _ = await repo.transition_pulse_checkin(
-                    db, cid, user_id=uid, allowed_statuses=("pending",),
-                    expected_fields=_transition_snapshot(checkin), status="skipped",
-                    resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-                )
-                if changed:
-                    await _clear_saved_card(bot, old_card)
-                continue
-
-            changed, transitioned = await repo.transition_pulse_checkin(
-                db, cid, user_id=uid, allowed_statuses=("pending",),
-                expected_fields=_transition_snapshot(checkin), status="ignored",
-                resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
-            )
-            if not changed:
-                continue
-            await _clear_saved_card(bot, old_card)
-            karma_res = await karma_service.record_karma_event(
-                db,
-                user,
-                domain=domain,
-                event_type="checkin_ignored",
-                delta=-10,
-                reason=f"Игнор чек-ина «{title}»",
-                now_utc=now,
-                local_date_override=eff_local_date,
-            )
-            quiet_midnight_bedtime = bool(
-                slot_key == "bedtime" and chk_local_date and chk_local_date < local_date
-            )
-            if not quiet_midnight_bedtime:
-                msg = (
-                    f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
-                    f"Карма: <b>{karma_res['delta']}</b> → <b>{karma_res['score_after']}/100</b>. Я это запомнила."
-                )
-                await _safe_bot_send(bot, user, local_date, msg, db=db)
-                sent_or_resolved += 1
-            continue
-
-        karma_state = await repo.get_or_create_karma_state(db, uid)
-        slot_ctx = await _gather_slot_context(db, user, str(checkin.get("local_date") or local_date), slot_key)
-        is_snooze = status == "snoozed"
-        level = min(3, max(1, ping_count + 1))
-
-        text, kb = build_pulse_message(
-            checkin,
-            karma_state,
-            level=level,
-            is_snooze_reminder=is_snooze,
-            context=slot_ctx,
-            user=user,
-        )
-        old_card = _card_ref(checkin)
-        sent_msg = await _safe_bot_send(bot, user, local_date, text, reply_markup=kb, db=db)
-        if sent_msg is None:
-            continue
-
-        new_ping_count = max(1, ping_count + 1)
-        step_min = 15 if (slot_key in {"wake", "bedtime"} and new_ping_count == 1) else 20
-        next_due = now + datetime.timedelta(minutes=step_min)
-        sent_chat_id = getattr(getattr(sent_msg, "chat", None), "id", None)
-        sent_message_id = getattr(sent_msg, "message_id", None)
-        changed, transitioned = await repo.transition_pulse_checkin(
-            db,
-            cid,
-            user_id=uid,
-            allowed_statuses=("pending", "snoozed"),
-            expected_fields=_transition_snapshot(checkin),
-            status="pending",
-            ping_count=new_ping_count,
-            last_ping_at_utc=now.isoformat(),
-            next_ping_at_utc=next_due.isoformat(),
-            card_chat_id=sent_chat_id,
-            card_message_id=sent_message_id,
-        )
-        if not changed:
-            await _clear_saved_card(bot, (sent_chat_id, sent_message_id))
-            continue
-        if old_card[1] is not None and old_card[1] != sent_message_id:
-            await _clear_saved_card(bot, old_card)
-        sent_or_resolved += 1
+        sent_or_resolved += await _process_due_pulse_checkin(db, bot, checkin, user_map, now)
 
     return sent_or_resolved

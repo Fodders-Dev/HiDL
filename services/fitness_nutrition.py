@@ -327,7 +327,98 @@ _PIECE_WEIGHTS_G: Dict[str, float] = {
     "лимонад": 250.0,
 }
 
+def _food_stem(key: str) -> str:
+    k = str(key or "").casefold().replace("ё", "е").strip()
+    if len(k) >= 5 and k.endswith(("а", "я", "о", "е", "ь", "ы", "и")):
+        return k[:-1]
+    return k
+
+
 _SORTED_NUTRITION_KEYS = sorted(_NUTRITION_DB.keys(), key=len, reverse=True)
+_SORTED_NUTRITION_ENTRIES: Tuple[Tuple[str, str, str], ...] = tuple(
+    (key, key.replace("ё", "е"), _food_stem(key))
+    for key in _SORTED_NUTRITION_KEYS
+)
+_PIECE_WEIGHT_ENTRIES: Tuple[Tuple[str, str, float], ...] = tuple(
+    (key, _food_stem(key), grams)
+    for key, grams in _PIECE_WEIGHTS_G.items()
+)
+
+_WS_RE = re.compile(r"\s+")
+_COLA_WORD_RE = re.compile(r"\bкол[аеуыо]й?\b")
+_TEA_WORD_RE = re.compile(r"\bча[йюяе]\b")
+_PUNCT_SPACE_RE = re.compile(r"[?!.,;:\"'«»()]+")
+_MEAL_SLOT_HEAD_RE = re.compile(r"(?iu)^на\s+(?:десерт|завтрак|обед|ужин|перекус|полдник)\b")
+_MEAL_ACTION_VERB_RE = re.compile(
+    r"(?iu)\b(?:закусил[аи]?|перекусил[аи]?|позавтракал[аи]?|пообедал[аи]?|поужинал[аи]?)\b"
+)
+_CLAR_MOD_HEAD_RE = re.compile(
+    r"(?iu)^(?:с\s+|без\s+|"
+    r"на\s+(?:вод[еу]|молок[ео]|овсян\w*|кокосов\w*|миндальн\w*|соев\w*|масл[ео]|пар[уе]|грил[ея]|сковород\w*|100\b|глаз\b)|"
+    r"два|две|три|пол|полов|маленьк|средн|больш|обычн|двойн|порц|кусок|куск)"
+)
+_CLAR_NON_FOOD_VERB_RE = re.compile(
+    r"(?iu)\b(?:позвонить|написать|оплатить|убрать|помыть|сделать|придумал|идея|кстати)\b"
+)
+_VAGUE_EXPLICIT_QTY_RE = re.compile(r"\b\d+\s*(?:ккал|kcal|калл|г|гр|g|мл|ml|кг|л)\b")
+_VAGUE_FILLING_RE = re.compile(r"(?iu)\bс(?:о)?\s+[а-яёa-z]{3,}")
+_VAGUE_COFFEE_BUN_RE = re.compile(r"(?iu)\bкофе\s+с\s+булоч")
+_VAGUE_COUNT_RE = re.compile(r"(?iu)\b(?:\d+\s*(?:шт|куск|блин|ролл|сырник)|два|две|три|пол)\b")
+_VAGUE_PANCAKE_RE = re.compile(r"(?iu)\b(?:блин[аы]|сырник[аи])\b")
+_VAGUE_CAFE_FOOD_RE = re.compile(r"(?iu)(?:съел|выпил|блин|бургер|суп|паст|овсян|греч)")
+_LABEL_TITLE_PREFIX_RE = re.compile(
+    r"(?iu)^(?:этикетка|упаковка|съел[аи]?|доел[аи]?|выпил[аи]?|пью|ем)\s*[:,-]?\s*"
+)
+_LABEL_TITLE_SUFFIX_RE = re.compile(
+    r"(?iu),?\s*(?:пищевая\s+ценность|энергетическая\s+ценность|кбжу|калорийность)\s*$"
+)
+_KCAL_VALUE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:ккал|kcal|калл|килокалор[а-я]*|калор[а-я]*)\b")
+_PROTEIN_LABEL_RE = re.compile(r"\b(?:бел(?:ок|к[а-я]*)|б|p)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)")
+_FAT_LABEL_RE = re.compile(r"\b(?:жир[а-я]*|ж|f)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)")
+_CARBS_LABEL_RE = re.compile(r"\b(?:углев[а-я]*|у|c)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)")
+_MACRO_TAIL_RE = re.compile(r"\b(?:б|ж|у|бел(?:ок|к[а-я]*)|жир[а-я]*|углев[а-я]*)\s*[:=\-]?\s*$")
+_FLOAT_NUM_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+_MANUAL_SPLIT_100_RE = re.compile(r"(?iu)(?:,|\||;|—|–|-)?\s*\bна\s*100\s*(?:г|гр|мл|g|ml)\b")
+_MANUAL_SPLIT_SEP_RE = re.compile(r"(?:\||—|–)")
+_MANUAL_SPLIT_KCAL_RE = re.compile(r"(?iu)(?:^|[\s,;])(?=\d+(?:[.,]\d+)?\s*(?:ккал|kcal|калл))")
+_MANUAL_SPLIT_4NUM_RE = re.compile(
+    r"(?=\b\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\b)"
+)
+_BRAND_PARENS_RE = re.compile(r"\(([^()]{2,40})\)")
+_BRAND_NUM_UNIT_RE = re.compile(r"^\d+(?:[.,]\d+)?\s*[а-яa-z]*$", re.IGNORECASE)
+_DRINK_PREFIX_RE = re.compile(
+    r"(?iu)^(?:я\s+|только\s+что\s+|ещ[её]\s+)*"
+    r"(?:запивал[аи]?\s+(?:это|всё|все)?|выпил[аи]?|попил[аи]?|пью|съел[аи]?)\s*"
+)
+_MEAL_PARTS_SPLIT_RE = re.compile(r"[,;\n]+|\s+\+\s+|\s+и\s+")
+_PROTEIN_INLINE_RE = re.compile(r"(?:б|белк[а-я]*|p)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
+_FAT_INLINE_RE = re.compile(r"(?:ж|жир[а-я]*|f)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
+_CARBS_INLINE_RE = re.compile(r"(?:у|углев[а-я]*|c)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
+_DIGITS_TAIL_RE = re.compile(r"\d+.*$")
+_PART_QTY_UNIT_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|мл|ml|л|l|шт|стакан\w*|круж\w*|порц\w*)?"
+)
+_SLOT_BREAKFAST_RE = re.compile(r"\b(?:breakfast|завтрак|позавтракал\w*|с\s+утра)\b")
+_SLOT_LUNCH_RE = re.compile(r"\b(?:lunch|обед|пообедал\w*)\b")
+_SLOT_DINNER_RE = re.compile(r"\b(?:dinner|ужин|поужинал\w*)\b")
+_SLOT_SNACK_RE = re.compile(r"\b(?:snack|перекус\w*|полдник)\b")
+_RECENT_MEAL_REF_RE = re.compile(
+    r"(?iu)\b(?:вчера|позавчера|вчерашн\w*|прошл\w*|то\s*,?\s*что\s+ел|"
+    r"как\s+вчера|то\s+же|такой\s+же|такую\s+же|доел\w*|осталось)\b"
+)
+_CAFFEINE_DRINK_RE = re.compile(
+    r"(?iu)\b(?:кофе\w*|латте|капучино|эспрессо|американо|раф|энергетик\w*|матч[аиу])\b"
+)
+_CAFFEINE_ADVICE_MENTION_RE = re.compile(r"(?iu)кофеин|декоф|сбить\s+сон|помешать\s+сну")
+_SCALE_WEIGHT_RE = re.compile(
+    r"(?:вес(?:\s+(?:сейчас|сегодня|стал))?|weight|взвесил(?:ся|ась|ись)?|на\s+весах)\s*[:=-]?\s*(\d{2,3}(?:\.\d+)?)"
+)
+_SCALE_HEAD_WEIGHT_RE = re.compile(r"^\s*(\d{2,3}(?:\.\d+)?)\b")
+_SCALE_FAT_RE = re.compile(r"(?:жир[а-я]*|fat)\s*[:=]?\s*(\d+(?:\.\d+)?)")
+_SCALE_MUSCLE_RE = re.compile(r"(?:мышц[а-я]*|muscle)\s*[:=]?\s*(\d+(?:\.\d+)?)")
+_SCALE_WATER_RE = re.compile(r"(?:вод[а-я]*|water)\s*[:=]?\s*(\d+(?:\.\d+)?)")
+_SCALE_VISCERAL_RE = re.compile(r"(?:висц[а-я]*|visceral)\s*[:=]?\s*(\d+(?:\.\d+)?)")
+_SCALE_BMI_RE = re.compile(r"(?:имт|bmi)\s*[:=]?\s*(\d+(?:\.\d+)?)")
 
 
 def format_equipment_labels(items: Iterable[str]) -> str:
@@ -499,33 +590,28 @@ _NEGATED_MODIFIER_RE = re.compile(
 def _strip_negated_modifiers(text: str) -> str:
     """Убрать отрицательные уточнения вида 'без сахара', 'без масла и соли' до поиска ингредиентов."""
     low = str(text or "").casefold().replace("ё", "е")
-    stripped = _NEGATED_MODIFIER_RE.sub(" ", low)
-    return re.sub(r"\s+", " ", stripped).strip()
-
-
-def _food_stem(key: str) -> str:
-    k = str(key or "").casefold().replace("ё", "е").strip()
-    if len(k) >= 5 and k.endswith(("а", "я", "о", "е", "ь", "ы", "и")):
-        return k[:-1]
-    return k
+    if "без" in low:
+        low = _NEGATED_MODIFIER_RE.sub(" ", low)
+    if "  " in low or "\t" in low or "\n" in low or "\r" in low:
+        return _WS_RE.sub(" ", low).strip()
+    return low.strip()
 
 
 def _match_nutrition_key(name: str) -> Optional[str]:
     low = _strip_negated_modifiers(name)
     if not low:
         return None
-    for key in _SORTED_NUTRITION_KEYS:
-        if key.replace("ё", "е") in low:
+    for key, key_norm, _stem in _SORTED_NUTRITION_ENTRIES:
+        if key_norm in low:
             return key
-    for key in _SORTED_NUTRITION_KEYS:
-        stem = _food_stem(key)
+    for key, _key_norm, stem in _SORTED_NUTRITION_ENTRIES:
         if len(stem) >= 4 and stem in low:
             return key
     if "яиц" in low or "яич" in low or "яйц" in low:
         return "яйцо"
-    if re.search(r"\bкол[аеуыо]й?\b", low):
+    if "кол" in low and _COLA_WORD_RE.search(low):
         return "кола"
-    if re.search(r"\bча[йюяе]\b", low):
+    if "ча" in low and _TEA_WORD_RE.search(low):
         return "чай"
     return None
 
@@ -552,8 +638,8 @@ def _ingredient_grams(name: str, qty: float, unit: str) -> float:
     if any(tok in u for tok in ("пуч",)):
         return q * 30.0
     if u in {"шт", "piece", "pieces", "порц", ""}:
-        for key, grams in _PIECE_WEIGHTS_G.items():
-            if key in low or (len(_food_stem(key)) >= 4 and _food_stem(key) in low):
+        for key, stem, grams in _PIECE_WEIGHT_ENTRIES:
+            if key in low or (len(stem) >= 4 and stem in low):
                 return q * grams
         if "яиц" in low or "яйц" in low:
             return q * 55.0
@@ -639,11 +725,17 @@ def estimate_recipe_nutrition(recipe: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_UNSET = object()
+
+
 async def get_daily_nutrition_advice(
     db,
     user: Dict[str, Any],
     *,
     now_utc: Optional[datetime.datetime] = None,
+    wellness: Optional[Dict[str, Any]] = None,
+    workout_stats: Optional[Dict[str, Any]] = None,
+    latest_weight: Any = _UNSET,
 ) -> Dict[str, Any]:
     """Рассчитать текущий баланс КБЖУ на день и подсказку: что добрать, а что ограничить."""
     now = now_utc or utc_now()
@@ -651,17 +743,34 @@ async def get_daily_nutrition_advice(
     local_date = local_date_str(now, tz)
     user_id = int(user["id"])
 
-    latest_weight = await repo.get_latest_weight(db, user_id)
-    week_workouts = await repo.workout_stats_week(db, user_id, local_date)
-    wellness = await repo.get_wellness(db, user_id) or {}
-    meal_profile = str(wellness.get("meal_profile") or "").strip().lower()
+    eff_weight = (
+        await repo.get_latest_weight(db, user_id)
+        if latest_weight is _UNSET
+        else latest_weight
+    )
+    week_workouts = (
+        workout_stats
+        if workout_stats is not None
+        else (await repo.workout_stats_week(db, user_id, local_date) or {})
+    )
+    wellness_row = wellness if wellness is not None else (await repo.get_wellness(db, user_id) or {})
+    meal_profile = str(wellness_row.get("meal_profile") or "").strip().lower()
     targets = calculate_daily_targets(
         user,
-        latest_weight,
+        eff_weight,
         workout_kcal_today=int(week_workouts.get("today_kcal_burned") or 0),
     )
-    eaten = await repo.daily_nutrition_totals(db, user_id, local_date)
     meals = await repo.list_meal_logs(db, user_id, local_date)
+    if getattr(repo.daily_nutrition_totals, "__module__", "") != "db.repos.nutrition_repo":
+        eaten = await repo.daily_nutrition_totals(db, user_id, local_date)
+    else:
+        eaten = {
+            "kcal": round(sum(float(m.get("kcal") or 0.0) for m in meals)),
+            "protein_g": round(sum(float(m.get("protein_g") or 0.0) for m in meals), 1),
+            "fat_g": round(sum(float(m.get("fat_g") or 0.0) for m in meals), 1),
+            "carbs_g": round(sum(float(m.get("carbs_g") or 0.0) for m in meals), 1),
+            "meals_count": len(meals),
+        }
 
     remaining = {
         "kcal": max(0, int(round(targets["kcal"] - eaten["kcal"]))),
@@ -790,6 +899,36 @@ _UNIT_WEIGHT_VOL = r"(?:грамм[а-я]*|гр|г|g|миллилитр[а-я]*|
 _PER_100_MARKER_RE = re.compile(
     rf"(?iu)(?:на\s*100\s*{_UNIT_WEIGHT_VOL}\b\.?|/\s*100\s*{_UNIT_WEIGHT_VOL}\b\.?|100\s*{_UNIT_WEIGHT_VOL}\b\.?\s*[-:])"
 )
+_CLAR_QTY_RE = re.compile(
+    rf"\b\d+(?:[.,]\d+)?\s*(?:{_UNIT_WEIGHT_VOL}|ккал|kcal|калл|килокалор[а-я]*|шт|куск|порц|половник|ложк)\b"
+)
+_LABEL_TITLE_QTY_SUFFIX_RE = re.compile(
+    rf"(?iu),?\s*(?:примерно|около|где-то)?\s*(?:{_UNIT_WEIGHT_VOL}\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*{_UNIT_WEIGHT_VOL})\s*(?:пью|ем|выпил[аи]?|съел[аи]?)?\s*$"
+)
+_VERB_BEFORE_QTY_RE = re.compile(
+    rf"(?iu)\b(?:съел[аи]?|доел[аи]?|выпил[аи]?|пью|порц[а-я]*|взял[аи]?|вышло)\s+"
+    rf"(?:(?:примерно|около|где-то|на)\s+)?"
+    rf"(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)"
+)
+_QTY_BEFORE_VERB_RE = re.compile(
+    rf"(?iu)(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)\s+"
+    rf"(?:(?:сейчас|уже|тут|сегодня|только\s+что)\s+)*"
+    rf"(?:съел[аи]?|доел[аи]?|выпил[аи]?|пью|поел[аи]?|взял[аи]?)\b"
+)
+_CONTAINER_QTY_RE = re.compile(
+    rf"(?iu)\b(?:упаковк[аиу]?|пачк[аиу]?|батончик[а]?|бутылк[аиу]?|банк[аиу]?|стакан[а]?)\s+"
+    rf"(?:на\s+)?(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)"
+)
+_WEIGHT_VOL_CAND_RE = re.compile(
+    rf"(?iu)(?:(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b|{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b)"
+)
+_MANUAL_SERV_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"(?iu)(?:,|\||;|\s)?\b(?:порц(?:ия|ии)?|шт(?:ука)?|батончик|упаковка)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b"
+    ),
+    re.compile(rf"(?iu)\(\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\s*\)"),
+    re.compile(rf"(?iu)(?:\||,|;)\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b\s*$"),
+)
 
 _LAZY_ACCEPT_EXACT: set[str] = {
     "хз",
@@ -885,8 +1024,8 @@ def is_lazy_accept_reply(text: str) -> bool:
     raw = str(text or "").strip().casefold().replace("ё", "е")
     if not raw or len(raw) > 70:
         return False
-    norm = re.sub(r"[?!.,;:\"'«»()]+", " ", raw)
-    norm = re.sub(r"\s+", " ", norm).strip()
+    norm = _PUNCT_SPACE_RE.sub(" ", raw)
+    norm = _WS_RE.sub(" ", norm).strip()
     if norm in _LAZY_ACCEPT_EXACT:
         return True
     if any(
@@ -902,8 +1041,8 @@ def is_meal_cancel_reply(text: str) -> bool:
     raw = str(text or "").strip().casefold().replace("ё", "е")
     if not raw or len(raw) > 70:
         return False
-    norm = re.sub(r"[?!.,;:\"'«»()]+", " ", raw)
-    norm = re.sub(r"\s+", " ", norm).strip()
+    norm = _PUNCT_SPACE_RE.sub(" ", raw)
+    norm = _WS_RE.sub(" ", norm).strip()
     return norm in _MEAL_CANCEL_EXACT
 
 
@@ -921,32 +1060,15 @@ def looks_like_meal_clarification(text: str) -> bool:
     low = raw.casefold().replace("ё", "е")
     if is_lazy_accept_reply(low):
         return True
-    if re.search(
-        r"(?iu)^на\s+(?:десерт|завтрак|обед|ужин|перекус|полдник)\b",
-        low,
-    ):
+    if _MEAL_SLOT_HEAD_RE.search(low):
         return False
-    if re.search(
-        r"(?iu)\b(?:закусил[аи]?|перекусил[аи]?|позавтракал[аи]?|пообедал[аи]?|поужинал[аи]?)\b",
-        low,
-    ):
+    if _MEAL_ACTION_VERB_RE.search(low):
         return False
-    if _PER_100_MARKER_RE.search(low) or re.search(
-        rf"\b\d+(?:[.,]\d+)?\s*(?:{_UNIT_WEIGHT_VOL}|ккал|kcal|калл|килокалор[а-я]*|шт|куск|порц|половник|ложк)\b",
-        low,
-    ):
+    if _PER_100_MARKER_RE.search(low) or _CLAR_QTY_RE.search(low):
         return True
-    if re.search(
-        r"(?iu)^(?:с\s+|без\s+|"
-        r"на\s+(?:вод[еу]|молок[ео]|овсян\w*|кокосов\w*|миндальн\w*|соев\w*|масл[ео]|пар[уе]|грил[ея]|сковород\w*|100\b|глаз\b)|"
-        r"два|две|три|пол|полов|маленьк|средн|больш|обычн|двойн|порц|кусок|куск)",
-        low,
-    ):
+    if _CLAR_MOD_HEAD_RE.search(low):
         return True
-    return len(low.split()) <= 5 and not re.search(
-        r"(?iu)\b(?:позвонить|написать|оплатить|убрать|помыть|сделать|придумал|идея|кстати)\b",
-        low,
-    )
+    return len(low.split()) <= 5 and not _CLAR_NON_FOOD_VERB_RE.search(low)
 
 
 def _detect_vague_meal(clean_text: str) -> Optional[str]:
@@ -955,90 +1077,65 @@ def _detect_vague_meal(clean_text: str) -> Optional[str]:
     low = raw.casefold().replace("ё", "е")
     if not low:
         return None
-    if _PER_100_MARKER_RE.search(low) or re.search(r"\b\d+\s*(?:ккал|kcal|калл|г|гр|g|мл|ml|кг|л)\b", low):
+    if _PER_100_MARKER_RE.search(low) or _VAGUE_EXPLICIT_QTY_RE.search(low):
         return None
     if is_lazy_accept_reply(low) or any(w in low for w in ("примерно", "на глаз", "около ")):
         return None
     # Если уже есть уточнение начинки ("с ветчиной и сыром", "со сметаной", "с курицей") и размер/число или бренд с конкретным блюдом
-    has_filling = bool(re.search(r"(?iu)\bс(?:о)?\s+[а-яёa-z]{3,}", low)) and not re.search(
-        r"(?iu)\bкофе\s+с\s+булоч", low
-    )
-    has_count = bool(re.search(r"(?iu)\b(?:\d+\s*(?:шт|куск|блин|ролл|сырник)|два|две|три|пол)\b", low))
+    has_filling = bool(_VAGUE_FILLING_RE.search(low)) and not _VAGUE_COFFEE_BUN_RE.search(low)
+    has_count = bool(_VAGUE_COUNT_RE.search(low))
     for pat, question in _VAGUE_MEAL_PATTERNS:
         if pat.search(low):
-            if pat.pattern.find("блин") >= 0 and (has_filling and (has_count or not re.search(r"(?iu)\b(?:блин[аы]|сырник[аи])\b", low))):
+            if pat.pattern.find("блин") >= 0 and (has_filling and (has_count or not _VAGUE_PANCAKE_RE.search(low))):
                 return None
             if pat.pattern.find("салат") >= 0 and (has_filling or any(w in low for w in ("цезарь", "греческ", "оливье", "винегрет", "овощн"))):
                 return None
             if pat.pattern.find("пицц") >= 0 and (has_filling and (has_count or "цел" not in low)):
                 return None
-            if pat.pattern.find("в\\s+кафе") >= 0 and (has_filling or re.search(r"(?iu)(?:съел|выпил|блин|бургер|суп|паст|овсян|греч)", low)):
+            if pat.pattern.find("в\\s+кафе") >= 0 and (has_filling or _VAGUE_CAFE_FOOD_RE.search(low)):
                 continue
             return question
     return None
 
 
 def _clean_label_title(raw_title: str) -> str:
-    cleaned = re.sub(
-        r"(?iu)^(?:этикетка|упаковка|съел[аи]?|доел[аи]?|выпил[аи]?|пью|ем)\s*[:,-]?\s*",
-        "",
-        str(raw_title or "").strip(),
-    )
+    cleaned = _LABEL_TITLE_PREFIX_RE.sub("", str(raw_title or "").strip())
     for _ in range(2):
-        cleaned = re.sub(
-            r"(?iu),?\s*(?:пищевая\s+ценность|энергетическая\s+ценность|кбжу|калорийность)\s*$",
-            "",
-            cleaned,
-        )
-        cleaned = re.sub(
-            rf"(?iu),?\s*(?:примерно|около|где-то)?\s*(?:{_UNIT_WEIGHT_VOL}\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*{_UNIT_WEIGHT_VOL})\s*(?:пью|ем|выпил[аи]?|съел[аи]?)?\s*$",
-            "",
-            cleaned,
-        )
+        cleaned = _LABEL_TITLE_SUFFIX_RE.sub("", cleaned)
+        cleaned = _LABEL_TITLE_QTY_SUFFIX_RE.sub("", cleaned)
         cleaned = cleaned.strip(" -:,.")
     return cleaned
 
 
 def _parse_label_math_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[str, Any]]:
     """Распознать текст формата 'на 100 г 240 ккал б12 ж8 у30, съел 150 г' и посчитать порцию."""
-    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    text = _WS_RE.sub(" ", str(raw_text or "").strip())
     low = text.casefold().replace("ё", "е")
     m_100 = _PER_100_MARKER_RE.search(low)
     if not m_100:
         return None
-    kcal_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ккал|kcal|калл|килокалор[а-я]*|калор[а-я]*)\b", low)
+    kcal_m = _KCAL_VALUE_RE.search(low)
     if not kcal_m:
         return None
     k100 = float(kcal_m.group(1).replace(",", "."))
     if not (5.0 <= k100 <= 950.0):
         return None
-    p_m = re.search(r"\b(?:бел(?:ок|к[а-я]*)|б|p)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", low)
-    f_m = re.search(r"\b(?:жир[а-я]*|ж|f)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", low)
-    c_m = re.search(r"\b(?:углев[а-я]*|у|c)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", low)
+    p_m = _PROTEIN_LABEL_RE.search(low)
+    f_m = _FAT_LABEL_RE.search(low)
+    c_m = _CARBS_LABEL_RE.search(low)
     p100 = float(p_m.group(1).replace(",", ".")) if p_m else round(k100 * 0.20 / 4.0, 1)
     f100 = float(f_m.group(1).replace(",", ".")) if f_m else round(k100 * 0.28 / 9.0, 1)
     c100 = float(c_m.group(1).replace(",", ".")) if c_m else round(k100 * 0.52 / 4.0, 1)
 
     without_100 = low[: m_100.start()] + " " + low[m_100.end() :]
-    macro_tail_re = re.compile(r"\b(?:б|ж|у|бел(?:ок|к[а-я]*)|жир[а-я]*|углев[а-я]*)\s*[:=\-]?\s*$")
 
     consumed_matches: list[tuple[int, float]] = []
-    verb_before_qty_re = re.compile(
-        rf"(?iu)\b(?:съел[аи]?|доел[аи]?|выпил[аи]?|пью|порц[а-я]*|взял[аи]?|вышло)\s+"
-        rf"(?:(?:примерно|около|где-то|на)\s+)?"
-        rf"(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)"
-    )
-    qty_before_verb_re = re.compile(
-        rf"(?iu)(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)\s+"
-        rf"(?:(?:сейчас|уже|тут|сегодня|только\s+что)\s+)*"
-        rf"(?:съел[аи]?|доел[аи]?|выпил[аи]?|пью|поел[аи]?|взял[аи]?)\b"
-    )
-    for m in verb_before_qty_re.finditer(without_100):
+    for m in _VERB_BEFORE_QTY_RE.finditer(without_100):
         val = (m.group(1) or m.group(2) or "").replace(",", ".")
         if val:
             consumed_matches.append((m.start(), float(val)))
-    for m in qty_before_verb_re.finditer(without_100):
-        if macro_tail_re.search(without_100[: m.start()]):
+    for m in _QTY_BEFORE_VERB_RE.finditer(without_100):
+        if _MACRO_TAIL_RE.search(without_100[: m.start()]):
             continue
         val = (m.group(1) or m.group(2) or "").replace(",", ".")
         if val:
@@ -1048,22 +1145,15 @@ def _parse_label_math_offline(raw_text: str, title_hint: str = "") -> Optional[D
         consumed_matches.sort(key=lambda pair: pair[0])
         grams = consumed_matches[-1][1]
     else:
-        container_re = re.compile(
-            rf"(?iu)\b(?:упаковк[аиу]?|пачк[аиу]?|батончик[а]?|бутылк[аиу]?|банк[аиу]?|стакан[а]?)\s+"
-            rf"(?:на\s+)?(?:{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b|(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b)"
-        )
-        m_pack = container_re.search(without_100)
+        m_pack = _CONTAINER_QTY_RE.search(without_100)
         if m_pack:
             val = (m_pack.group(1) or m_pack.group(2) or "").replace(",", ".")
             grams = float(val) if val else 100.0
         else:
             candidates = [
                 float((m.group(1) or m.group(2)).replace(",", "."))
-                for m in re.finditer(
-                    rf"(?iu)(?:(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b|{_UNIT_WEIGHT_VOL}\s*(\d+(?:[.,]\d+)?)\b)",
-                    without_100,
-                )
-                if not macro_tail_re.search(without_100[: m.start()])
+                for m in _WEIGHT_VOL_CAND_RE.finditer(without_100)
+                if not _MACRO_TAIL_RE.search(without_100[: m.start()])
             ]
             grams = candidates[-1] if candidates else 100.0
     grams = max(5.0, min(2000.0, grams))
@@ -1101,18 +1191,18 @@ def _parse_label_math_offline(raw_text: str, title_hint: str = "") -> Optional[D
 
 def parse_label_macros_text(raw_text: str) -> Optional[Dict[str, float]]:
     """Разобрать КБЖУ на 100 г ('240 ккал б12 ж8 у30' или '240 12 8 30')."""
-    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    text = _WS_RE.sub(" ", str(raw_text or "").strip())
     if not text:
         return None
     low = text.casefold().replace("ё", "е")
     # Убираем маркер 'на 100 г/мл', чтобы не мешал разбору чисел
     clean = _PER_100_MARKER_RE.sub(" ", low)
-    clean = re.sub(r"\s+", " ", clean).strip()
+    clean = _WS_RE.sub(" ", clean).strip()
 
-    kcal_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ккал|kcal|калл|килокалор[а-я]*|калор[а-я]*)\b", clean)
-    p_m = re.search(r"\b(?:бел(?:ок|к[а-я]*)|б|p)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
-    f_m = re.search(r"\b(?:жир[а-я]*|ж|f)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
-    c_m = re.search(r"\b(?:углев[а-я]*|у|c)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)", clean)
+    kcal_m = _KCAL_VALUE_RE.search(clean)
+    p_m = _PROTEIN_LABEL_RE.search(clean)
+    f_m = _FAT_LABEL_RE.search(clean)
+    c_m = _CARBS_LABEL_RE.search(clean)
 
     if kcal_m and (p_m or f_m or c_m):
         k100 = float(kcal_m.group(1).replace(",", "."))
@@ -1125,7 +1215,7 @@ def parse_label_macros_text(raw_text: str) -> Optional[Dict[str, float]]:
         f100 = round(k100 * 0.28 / 9.0, 1)
         c100 = round(k100 * 0.52 / 4.0, 1)
     else:
-        nums = [float(m.group(1).replace(",", ".")) for m in re.finditer(r"(\d+(?:[.,]\d+)?)", clean)]
+        nums = [float(m.group(1).replace(",", ".")) for m in _FLOAT_NUM_RE.finditer(clean)]
         if len(nums) != 4:
             return None
         k100, p100, f100, c100 = nums
@@ -1144,20 +1234,15 @@ def parse_label_macros_text(raw_text: str) -> Optional[Dict[str, float]]:
 
 def parse_manual_food_label(raw_text: str) -> Optional[Dict[str, Any]]:
     """Разобрать ручной ввод личной этикетки: название, бренд, КБЖУ на 100 г и порцию."""
-    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    text = _WS_RE.sub(" ", str(raw_text or "").strip())
     if not text:
         return None
 
     serving_g = 100.0
     work = text
     # Ищем явную порцию ("порция 60 г", "| 60 г", "(60 г)", ", 60 г" в конце)
-    serv_patterns = (
-        rf"(?iu)(?:,|\||;|\s)?\b(?:порц(?:ия|ии)?|шт(?:ука)?|батончик|упаковка)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b",
-        rf"(?iu)\(\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\s*\)",
-        rf"(?iu)(?:\||,|;)\s*(\d+(?:[.,]\d+)?)\s*{_UNIT_WEIGHT_VOL}\b\s*$",
-    )
-    for pat in serv_patterns:
-        m_s = re.search(pat, work)
+    for pat in _MANUAL_SERV_PATTERNS:
+        m_s = pat.search(work)
         if m_s:
             serving_g = float(m_s.group(1).replace(",", "."))
             work = (work[: m_s.start()] + " " + work[m_s.end() :]).strip()
@@ -1166,10 +1251,10 @@ def parse_manual_food_label(raw_text: str) -> Optional[Dict[str, Any]]:
 
     # Разделяем название и блок КБЖУ
     split_match = (
-        re.search(r"(?iu)(?:,|\||;|—|–|-)?\s*\bна\s*100\s*(?:г|гр|мл|g|ml)\b", work)
-        or re.search(r"(?:\||—|–)", work)
-        or re.search(r"(?iu)(?:^|[\s,;])(?=\d+(?:[.,]\d+)?\s*(?:ккал|kcal|калл))", work)
-        or re.search(r"(?=\b\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\b)", work)
+        _MANUAL_SPLIT_100_RE.search(work)
+        or _MANUAL_SPLIT_SEP_RE.search(work)
+        or _MANUAL_SPLIT_KCAL_RE.search(work)
+        or _MANUAL_SPLIT_4NUM_RE.search(work)
     )
     if not split_match:
         return None
@@ -1181,14 +1266,14 @@ def parse_manual_food_label(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
 
     brand = ""
-    m_brand = re.search(r"\(([^()]{2,40})\)", title_raw)
+    m_brand = _BRAND_PARENS_RE.search(title_raw)
     if m_brand:
         cand = m_brand.group(1).strip()
-        if not re.match(r"^\d+(?:[.,]\d+)?\s*[а-яa-z]*$", cand, re.IGNORECASE):
+        if not _BRAND_NUM_UNIT_RE.match(cand):
             brand = cand[:60]
             title_raw = (title_raw[: m_brand.start()] + " " + title_raw[m_brand.end() :]).strip()
 
-    clean_title = re.sub(r"\s+", " ", title_raw).strip(" ,;|—–-")
+    clean_title = _WS_RE.sub(" ", title_raw).strip(" ,;|—–-")
     if len(clean_title) < 2:
         return None
     name_key = nutrition_web.normalize_food_query(clean_title) or clean_title.casefold()
@@ -1228,18 +1313,13 @@ def _clean_drink_title(raw_text: str, title_hint: str = "") -> str:
     hint = str(title_hint or "").strip()
     if len(hint) >= 3:
         return hint[:70]
-    cleaned = re.sub(
-        r"(?iu)^(?:я\s+|только\s+что\s+|ещ[её]\s+)*"
-        r"(?:запивал[аи]?\s+(?:это|всё|все)?|выпил[аи]?|попил[аи]?|пью|съел[аи]?)\s*",
-        "",
-        str(raw_text or "").strip(),
-    ).strip(" .,-:")
+    cleaned = _DRINK_PREFIX_RE.sub("", str(raw_text or "").strip()).strip(" .,-:")
     return (cleaned or str(raw_text or "").strip())[:70]
 
 
 def _parse_zero_calorie_drink(raw_text: str, title_hint: str = "") -> Optional[Dict[str, Any]]:
     """Распознать напиток без калорий/сахара (кола зеро, вода, чай/американо без сахара и т.п.)."""
-    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    text = _WS_RE.sub(" ", str(raw_text or "").strip())
     if not text:
         return None
     low = text.casefold().replace("ё", "е")
@@ -1247,7 +1327,7 @@ def _parse_zero_calorie_drink(raw_text: str, title_hint: str = "") -> Optional[D
     if _CALORIC_DRINK_ADDIN_RE.search(stripped):
         return None
 
-    parts = [p.strip() for p in re.split(r"[,;\n]+|\s+\+\s+|\s+и\s+", stripped) if p.strip()]
+    parts = [p.strip() for p in _MEAL_PARTS_SPLIT_RE.split(stripped) if p.strip()]
     for part in parts or [stripped]:
         if _match_nutrition_key(part) not in _ZERO_DRINK_KEY_ALLOWLIST:
             return None
@@ -1278,7 +1358,7 @@ def _parse_zero_calorie_drink(raw_text: str, title_hint: str = "") -> Optional[D
 
 
 def _parse_meal_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[str, Any]]:
-    text = re.sub(r"\s+", " ", str(raw_text or "").strip())
+    text = _WS_RE.sub(" ", str(raw_text or "").strip())
     if not text:
         return None
     label_res = _parse_label_math_offline(text, title_hint=title_hint)
@@ -1291,19 +1371,19 @@ def _parse_meal_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[st
     low = text.casefold().replace("ё", "е")
 
     # Явно указанные калории: "овсянка 350 ккал б12 ж8 у55"
-    kcal_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ккал|kcal|калл|килокалор[а-я]*|калор[а-я]*)\b", low)
+    kcal_m = _KCAL_VALUE_RE.search(low)
     if kcal_m:
         kcal = float(kcal_m.group(1).replace(",", "."))
-        p_m = re.search(r"(?:б|белк[а-я]*|p)\s*[:=]?\s*(\d+(?:[.,]\d+)?)", low)
-        f_m = re.search(r"(?:ж|жир[а-я]*|f)\s*[:=]?\s*(\d+(?:[.,]\d+)?)", low)
-        c_m = re.search(r"(?:у|углев[а-я]*|c)\s*[:=]?\s*(\d+(?:[.,]\d+)?)", low)
+        p_m = _PROTEIN_INLINE_RE.search(low)
+        f_m = _FAT_INLINE_RE.search(low)
+        c_m = _CARBS_INLINE_RE.search(low)
         p = float(p_m.group(1).replace(",", ".")) if p_m else round(kcal * 0.20 / 4.0, 1)
         f = float(f_m.group(1).replace(",", ".")) if f_m else round(kcal * 0.28 / 9.0, 1)
         c = float(c_m.group(1).replace(",", ".")) if c_m else round(kcal * 0.52 / 4.0, 1)
         clean_title = (
             title_hint.strip()[:70]
             if len(str(title_hint or "").strip()) >= 3
-            else (re.sub(r"\d+.*$", "", text).strip(" -:,.") or text[:50])
+            else (_DIGITS_TAIL_RE.sub("", text).strip(" -:,.") or text[:50])
         )
         return {
             "title": clean_title,
@@ -1314,17 +1394,14 @@ def _parse_meal_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[st
             "carbs_g": round(c, 1),
         }
 
-    parts = [p.strip() for p in re.split(r"[,;\n]+|\s+\+\s+|\s+и\s+", text) if p.strip()]
+    parts = [p.strip() for p in _MEAL_PARTS_SPLIT_RE.split(text) if p.strip()]
     total_k, total_p, total_f, total_c = 0.0, 0.0, 0.0, 0.0
     matched_any = False
     for part in parts:
         key = _match_nutrition_key(part)
         if key is None:
             continue
-        qty_m = re.search(
-            r"(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|мл|ml|л|l|шт|стакан\w*|круж\w*|порц\w*)?",
-            part.lower(),
-        )
+        qty_m = _PART_QTY_UNIT_RE.search(part.lower())
         qty = float(qty_m.group(1).replace(",", ".")) if qty_m and qty_m.group(1) else 1.0
         unit = (qty_m.group(2) or "шт") if qty_m else "шт"
         if qty_m and qty >= 15 and not qty_m.group(2):
@@ -1394,104 +1471,99 @@ async def _maybe_save_label_product(
 def infer_meal_slot(raw_text: str, category_hint: str = "", default: str = "snack") -> str:
     """Определить приём пищи (breakfast/lunch/dinner/snack) по подсказке и тексту."""
     combined = f"{category_hint or ''} {raw_text or ''}".casefold().replace("ё", "е")
-    if re.search(r"\b(?:breakfast|завтрак|позавтракал\w*|с\s+утра)\b", combined):
+    if _SLOT_BREAKFAST_RE.search(combined):
         return "breakfast"
-    if re.search(r"\b(?:lunch|обед|пообедал\w*)\b", combined):
+    if _SLOT_LUNCH_RE.search(combined):
         return "lunch"
-    if re.search(r"\b(?:dinner|ужин|поужинал\w*)\b", combined):
+    if _SLOT_DINNER_RE.search(combined):
         return "dinner"
-    if re.search(r"\b(?:snack|перекус\w*|полдник)\b", combined):
+    if _SLOT_SNACK_RE.search(combined):
         return "snack"
     return default if default in {"breakfast", "lunch", "dinner", "snack"} else "snack"
 
 
-async def parse_meal_input(
+async def _parse_meal_from_image(
     *,
-    raw_text: str = "",
-    image_bytes: Optional[bytes] = None,
-    image_mime: str = "image/jpeg",
-    llm_client_instance: Optional[LLMClient] = None,
-    db=None,
-    user_id: Optional[int] = None,
-    allow_clarification: bool = True,
-    allow_web_lookup: bool = True,
-    web_lookup_fn: Optional[nutrition_web.SearchFn] = None,
-    title_hint: str = "",
-    meal_slot_hint: str = "",
+    image_bytes: bytes,
+    image_mime: str,
+    clean_text: str,
+    client: LLMClient,
+    db,
+    user_id: Optional[int],
+    allow_clarification: bool,
 ) -> Dict[str, Any]:
-    """Распознать приём пищи (КБЖУ) по фото тарелки/этикетки, тексту, этикетке или меню в сети."""
-    client = llm_client_instance or default_llm_client
-    clean_text = str(raw_text or "").strip()
-    inferred_slot = infer_meal_slot(clean_text, category_hint=meal_slot_hint)
+    if not client.is_configured():
+        return {"ok": False, "error": "llm_not_configured"}
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{image_mime};base64,{b64}"
+    user_msg = (
+        "Оцени это фото: если это блюдо — посчитай КБЖУ тарелки; если это этикетка/состав — вытащи per_100g и посчитай порцию."
+        + (f" Комментарий: {clean_text}" if clean_text else "")
+    )
+    res = await client.complete_json(
+        _MEAL_PARSE_PROMPT, user_msg, temperature=0.1, max_tokens=600, image_data_urls=[data_url]
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "error": res.error or "vision_parse_failed"}
+    norm = _normalize_nutrition_dict(
+        res.data, estimated=not bool(res.data.get("is_nutrition_label")), allow_zero=True
+    )
+    if not norm:
+        return {"ok": False, "error": "no_meal_found"}
+    slot = str(res.data.get("meal_slot") or "snack").strip().lower()
+    title = str(res.data.get("title") or clean_text or "Блюдо по фото").strip()
+    is_label = bool(res.data.get("is_nutrition_label"))
+    per_100 = res.data.get("per_100g") if isinstance(res.data.get("per_100g"), dict) else None
+    srv_g = float(res.data.get("serving_g") or 100.0) if res.data.get("serving_g") else 100.0
 
-    if image_bytes:
-        if not client.is_configured():
-            return {"ok": False, "error": "llm_not_configured"}
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        data_url = f"data:{image_mime};base64,{b64}"
-        user_msg = (
-            "Оцени это фото: если это блюдо — посчитай КБЖУ тарелки; если это этикетка/состав — вытащи per_100g и посчитай порцию."
-            + (f" Комментарий: {clean_text}" if clean_text else "")
+    # Если пользователь в подписи указал точные граммы ("150 г") к фото этикетки — пересчитаем строго!
+    if is_label and per_100 and clean_text:
+        exp_g, _ = nutrition_web.extract_requested_grams_and_mult(clean_text, default_serving_g=srv_g)
+        if exp_g is not None and float(per_100.get("kcal") or 0) > 0:
+            fac = exp_g / 100.0
+            norm = {
+                "kcal": int(round(float(per_100.get("kcal") or 0) * fac)),
+                "protein_g": round(float(per_100.get("protein_g") or 0) * fac, 1),
+                "fat_g": round(float(per_100.get("fat_g") or 0) * fac, 1),
+                "carbs_g": round(float(per_100.get("carbs_g") or 0) * fac, 1),
+                "estimated": False,
+            }
+            srv_g = exp_g
+
+    if is_label and per_100:
+        await _maybe_save_label_product(
+            db,
+            user_id,
+            title,
+            per_100,
+            brand=str(res.data.get("brand_or_place") or ""),
+            serving_g=srv_g,
+            source="vision_label",
         )
-        res = await client.complete_json(
-            _MEAL_PARSE_PROMPT, user_msg, temperature=0.1, max_tokens=600, image_data_urls=[data_url]
-        )
-        if not res.ok or not isinstance(res.data, dict):
-            return {"ok": False, "error": res.error or "vision_parse_failed"}
-        norm = _normalize_nutrition_dict(
-            res.data, estimated=not bool(res.data.get("is_nutrition_label")), allow_zero=True
-        )
-        if not norm:
-            return {"ok": False, "error": "no_meal_found"}
-        slot = str(res.data.get("meal_slot") or "snack").strip().lower()
-        title = str(res.data.get("title") or clean_text or "Блюдо по фото").strip()
-        is_label = bool(res.data.get("is_nutrition_label"))
-        per_100 = res.data.get("per_100g") if isinstance(res.data.get("per_100g"), dict) else None
-        srv_g = float(res.data.get("serving_g") or 100.0) if res.data.get("serving_g") else 100.0
+    clar_q = str(res.data.get("clarification_question") or "").strip() if allow_clarification else ""
+    needs_clar = bool(res.data.get("needs_clarification")) and bool(clar_q) and allow_clarification
+    return {
+        "ok": True,
+        "used_llm": True,
+        "title": title,
+        "meal_slot": slot if slot in {"breakfast", "lunch", "dinner", "snack"} else "snack",
+        "is_nutrition_label": is_label,
+        "per_100g": per_100 or {},
+        "serving_g": srv_g,
+        "needs_clarification": needs_clar,
+        "clarification_question": clar_q,
+        **norm,
+    }
 
-        # Если пользователь в подписи указал точные граммы ("150 г") к фото этикетки — пересчитаем строго!
-        if is_label and per_100 and clean_text:
-            exp_g, _ = nutrition_web.extract_requested_grams_and_mult(clean_text, default_serving_g=srv_g)
-            if exp_g is not None and float(per_100.get("kcal") or 0) > 0:
-                fac = exp_g / 100.0
-                norm = {
-                    "kcal": int(round(float(per_100.get("kcal") or 0) * fac)),
-                    "protein_g": round(float(per_100.get("protein_g") or 0) * fac, 1),
-                    "fat_g": round(float(per_100.get("fat_g") or 0) * fac, 1),
-                    "carbs_g": round(float(per_100.get("carbs_g") or 0) * fac, 1),
-                    "estimated": False,
-                }
-                srv_g = exp_g
 
-        if is_label and per_100:
-            await _maybe_save_label_product(
-                db,
-                user_id,
-                title,
-                per_100,
-                brand=str(res.data.get("brand_or_place") or ""),
-                serving_g=srv_g,
-                source="vision_label",
-            )
-        clar_q = str(res.data.get("clarification_question") or "").strip() if allow_clarification else ""
-        needs_clar = bool(res.data.get("needs_clarification")) and bool(clar_q) and allow_clarification
-        return {
-            "ok": True,
-            "used_llm": True,
-            "title": title,
-            "meal_slot": slot if slot in {"breakfast", "lunch", "dinner", "snack"} else "snack",
-            "is_nutrition_label": is_label,
-            "per_100g": per_100 or {},
-            "serving_g": srv_g,
-            "needs_clarification": needs_clar,
-            "clarification_question": clar_q,
-            **norm,
-        }
-
-    if not clean_text:
-        return {"ok": False, "error": "empty_input"}
-
-    # 1. Прямая математика этикетки на 100 г в тексте ("на 100г 240 ккал ..., съел 150 г")
+async def _try_fast_zero_or_label_meal(
+    *,
+    clean_text: str,
+    title_hint: str,
+    inferred_slot: str,
+    db,
+    user_id: Optional[int],
+) -> Optional[Dict[str, Any]]:
     label_hit = _parse_label_math_offline(clean_text, title_hint=title_hint)
     if label_hit is not None:
         await _maybe_save_label_product(
@@ -1504,12 +1576,23 @@ async def parse_meal_input(
         )
         return {"ok": True, "used_llm": False, "estimated": False, **label_hit, "meal_slot": inferred_slot}
 
-    # 1b. Напитки без калорий (кола зеро / без сахара, вода, чай/американо без сахара)
     zero_hit = _parse_zero_calorie_drink(clean_text, title_hint=title_hint)
     if zero_hit is not None:
         return {"ok": True, "used_llm": False, **zero_hit, "meal_slot": inferred_slot}
+    return None
 
-    # 2. Многоуровневый справочник: личные этикетки -> SQLite кэш -> OpenFoodFacts / Web Search
+
+async def _resolve_meal_with_llm_or_web(
+    *,
+    clean_text: str,
+    inferred_slot: str,
+    client: LLMClient,
+    db,
+    user_id: Optional[int],
+    allow_clarification: bool,
+    allow_web_lookup: bool,
+    web_lookup_fn: Optional[nutrition_web.SearchFn],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     allow_net_now = bool(
         allow_web_lookup
         and (web_lookup_fn is not None or nutrition_web.needs_web_nutrition_lookup(clean_text))
@@ -1552,9 +1635,8 @@ async def parse_meal_input(
                 "lookup_url": scaled["lookup_url"],
                 "needs_clarification": bool(eff_q),
                 "clarification_question": eff_q or "",
-            }
+            }, vague_q
 
-    # 3. Умный LLM-разбор (если настроен)
     if client.is_configured():
         llm_prompt = f"Оцени КБЖУ съеденного:\n{clean_text}"
         if db is not None and user_id is not None:
@@ -1564,11 +1646,7 @@ async def parse_meal_input(
                 meal_profile = str(wellness.get("meal_profile") or "").strip().lower()
                 if meal_profile and meal_profile != "omnivore":
                     ctx_lines.append(f"Профиль питания пользователя: {meal_profile}")
-                if re.search(
-                    r"(?iu)\b(?:вчера|позавчера|вчерашн\w*|прошл\w*|то\s*,?\s*что\s+ел|"
-                    r"как\s+вчера|то\s+же|такой\s+же|такую\s+же|доел\w*|осталось)\b",
-                    clean_text,
-                ):
+                if _RECENT_MEAL_REF_RE.search(clean_text):
                     cur = await db.execute(
                         """
                         SELECT local_date, meal_slot, title, kcal, protein_g, fat_g, carbs_g
@@ -1617,9 +1695,67 @@ async def parse_meal_input(
                     "needs_clarification": needs_clar,
                     "clarification_question": clar_q,
                     **norm,
-                }
+                }, vague_q
 
-    # 4. Надёжный офлайн-fallback + мягкая проверка на расплывчатость
+    return None, vague_q
+
+
+async def parse_meal_input(
+    *,
+    raw_text: str = "",
+    image_bytes: Optional[bytes] = None,
+    image_mime: str = "image/jpeg",
+    llm_client_instance: Optional[LLMClient] = None,
+    db=None,
+    user_id: Optional[int] = None,
+    allow_clarification: bool = True,
+    allow_web_lookup: bool = True,
+    web_lookup_fn: Optional[nutrition_web.SearchFn] = None,
+    title_hint: str = "",
+    meal_slot_hint: str = "",
+) -> Dict[str, Any]:
+    """Распознать приём пищи (КБЖУ) по фото тарелки/этикетки, тексту, этикетке или меню в сети."""
+    client = llm_client_instance or default_llm_client
+    clean_text = str(raw_text or "").strip()
+    inferred_slot = infer_meal_slot(clean_text, category_hint=meal_slot_hint)
+
+    if image_bytes:
+        return await _parse_meal_from_image(
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            clean_text=clean_text,
+            client=client,
+            db=db,
+            user_id=user_id,
+            allow_clarification=allow_clarification,
+        )
+
+    if not clean_text:
+        return {"ok": False, "error": "empty_input"}
+
+    fast_hit = await _try_fast_zero_or_label_meal(
+        clean_text=clean_text,
+        title_hint=title_hint,
+        inferred_slot=inferred_slot,
+        db=db,
+        user_id=user_id,
+    )
+    if fast_hit is not None:
+        return fast_hit
+
+    resolved, vague_q = await _resolve_meal_with_llm_or_web(
+        clean_text=clean_text,
+        inferred_slot=inferred_slot,
+        client=client,
+        db=db,
+        user_id=user_id,
+        allow_clarification=allow_clarification,
+        allow_web_lookup=allow_web_lookup,
+        web_lookup_fn=web_lookup_fn,
+    )
+    if resolved is not None:
+        return resolved
+
     offline = _parse_meal_offline(clean_text, title_hint=title_hint)
     if not offline:
         return {"ok": False, "error": "no_meal_found"}
@@ -1646,6 +1782,105 @@ def _mins_until_sleep_for_user(user: Dict[str, Any], now: datetime.datetime) -> 
         return sleep_m - now_m
     except Exception:
         return 180
+
+
+def _build_meal_check_offline_advice(
+    *,
+    mindful: bool,
+    verdict: str,
+    coach_mode: str,
+    d_kcal: int,
+    d_p: float,
+    rem: Dict[str, Any],
+    rem_after_kcal: int,
+    rem_after_fat: float,
+    half_kcal: int,
+    pantry_names: List[str],
+    is_late_night: bool,
+) -> str:
+    late_note = " Уже поздно (до отбоя меньше часа) — тяжёлое перед сном хуже ложится." if is_late_night else ""
+    alt_note = f" Дома есть: {', '.join(pantry_names[:4])}." if pantry_names else ""
+    if mindful:
+        return (
+            f"Порция потянет примерно на {d_kcal} ккал (Б {d_p:g}г).{late_note} "
+            "Если хочется именно этого — съешь спокойно и без чувства вины, прислушиваясь к сытости."
+        )
+    if verdict == "fits":
+        p_plus = " Отлично помогает добрать белок." if rem["protein_g"] >= 20 and d_p >= 14 else ""
+        return (
+            f"Спокойно влезает в норму: останется ещё ~{max(0, rem_after_kcal)} ккал на сегодня.{p_plus}{late_note}"
+        )
+    if verdict == "tight":
+        if coach_mode == "gentle":
+            return (
+                f"Вплотную к дневному лимиту ({rem_after_kcal:+} ккал). Если очень хочется — бери смело половину (~{half_kcal} ккал) или просто сделай более лёгкий приём позже.{late_note}"
+            )
+        if coach_mode == "strict":
+            return (
+                f"На грани ({rem_after_kcal:+} ккал{', по жирам перекос' if rem_after_fat < 0 else ''}). Лучше взять полпорции (~{half_kcal} ккал) и добрать белок.{alt_note}{late_note}"
+            )
+        return (
+            f"Почти впритык ({rem_after_kcal:+} ккал от остатка). Удобный компромисс — полпорции (~{half_kcal} ккал) или вариант с белком.{alt_note}{late_note}"
+        )
+    over_k = abs(rem_after_kcal)
+    if coach_mode == "gentle":
+        return (
+            f"Целиком даст +{over_k} ккал сверх нормы. Ничего страшного — можно взять полпорции (~{half_kcal} ккал) с овощами/водой или выбрать что-то полегче.{alt_note}{late_note}"
+        )
+    if coach_mode == "strict":
+        return (
+            f"Сейчас будет ощутимый перебор (+{over_k} ккал"
+            + (f", жиры +{abs(rem_after_fat):g} г" if rem_after_fat < -2 else "")
+            + f"). Тормози перед полной порцией — максимум полпорции (~{half_kcal} ккал) или белковая альтернатива.{alt_note}{late_note}"
+        )
+    return (
+        f"Целиком выйдет за дневной коридор (+{over_k} ккал). Если хочется — бери полпорции (~{half_kcal} ккал) или замени на вариант с высоким белком.{alt_note}{late_note}"
+    )
+
+
+def _build_meal_check_feedback(
+    *,
+    dish: Dict[str, Any],
+    advice_body: str,
+    verdict: str,
+    mindful: bool,
+    rem: Dict[str, Any],
+    d_kcal: int,
+    d_p: float,
+    d_f: float,
+    d_c: float,
+    caffeine_night_warn: bool,
+) -> str:
+    if caffeine_night_warn and not _CAFFEINE_ADVICE_MENTION_RE.search(advice_body):
+        advice_body = (
+            f"{advice_body} ☕ Поздний кофеин может сбить сон — лучше декоф или перенести на утро."
+        ).strip()
+
+    src_note = ""
+    if dish.get("lookup_source") == "openfoodfacts":
+        src_note = " · Open Food Facts"
+    elif dish.get("lookup_source") == "web_search":
+        src_note = " · из меню в сети"
+    elif dish.get("lookup_source") == "my_label":
+        src_note = " · по твоей этикетке"
+
+    v_badge = (
+        "🧘 <b>Осознанный выбор</b>"
+        if mindful
+        else "✅ <b>Отлично вписывается</b>"
+        if verdict == "fits"
+        else "⚖ <b>На грани лимита</b>"
+        if verdict == "tight"
+        else "⚠️ <b>Будет перебор на сегодня</b>"
+    )
+    header = (
+        f"{v_badge}\n"
+        f"🍽 <b>{_html_mod.escape(dish['title'])}</b>{src_note}\n"
+        f"🔥 ~<b>{d_kcal} ккал</b> (Б {d_p:g}г / Ж {d_f:g}г / У {d_c:g}г)\n"
+    )
+    if not mindful:
+        header += f"📊 Сейчас осталось: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г\n"
+    return f"{header}\n{advice_body}".strip()
 
 
 async def evaluate_meal_check(
@@ -1675,7 +1910,8 @@ async def evaluate_meal_check(
     if not dish.get("ok"):
         return {"ok": False, "error": "dish_parse_failed"}
 
-    advice = await get_daily_nutrition_advice(db, user, now_utc=now)
+    wellness_row = await repo.get_wellness(db, int(user["id"])) or {}
+    advice = await get_daily_nutrition_advice(db, user, now_utc=now, wellness=wellness_row)
     targets = advice["targets"]
     rem = advice["remaining"]
     mindful = bool(targets.get("mindful_mode"))
@@ -1687,12 +1923,7 @@ async def evaluate_meal_check(
         tzinfo_from_string(str(user.get("timezone") or "UTC"))
     ).hour
     is_late_night = local_hour >= 22 or local_hour < 4 or mins_left <= 65
-    is_caffeine = bool(
-        re.search(
-            r"(?iu)\b(?:кофе\w*|латте|капучино|эспрессо|американо|раф|энергетик\w*|матч[аиу])\b",
-            f"{clean_meal} {dish.get('title') or ''}",
-        )
-    )
+    is_caffeine = bool(_CAFFEINE_DRINK_RE.search(f"{clean_meal} {dish.get('title') or ''}"))
     caffeine_night_warn = is_caffeine and (local_hour >= 22 or local_hour < 4 or mins_left <= 90)
 
     d_kcal = int(round(float(dish.get("kcal") or 0)))
@@ -1712,27 +1943,8 @@ async def evaluate_meal_check(
     else:
         verdict = "over"
 
-    # Лучшие быстрые альтернативы из холодильника
     pantry_rows = await repo.list_pantry_items(db, int(user["id"]))
     pantry_names = [str(dict(r).get("name") or "") for r in pantry_rows if dict(r).get("name")][:10]
-
-    src_note = ""
-    if dish.get("lookup_source") == "openfoodfacts":
-        src_note = " · Open Food Facts"
-    elif dish.get("lookup_source") == "web_search":
-        src_note = " · из меню в сети"
-    elif dish.get("lookup_source") == "my_label":
-        src_note = " · по твоей этикетке"
-
-    v_badge = (
-        "🧘 <b>Осознанный выбор</b>"
-        if mindful
-        else "✅ <b>Отлично вписывается</b>"
-        if verdict == "fits"
-        else "⚖ <b>На грани лимита</b>"
-        if verdict == "tight"
-        else "⚠️ <b>Будет перебор на сегодня</b>"
-    )
     half_kcal = max(10, int(round(d_kcal * 0.5)))
 
     client = llm_client_instance or default_llm_client
@@ -1741,8 +1953,7 @@ async def evaluate_meal_check(
         directive = get_coach_directive(user)
         pantry_line = ", ".join(pantry_names) if pantry_names else "холодильник не заполнен"
         latest_w = await repo.get_latest_weight(db, int(user["id"]))
-        wellness_row = await repo.get_wellness(db, int(user["id"]))
-        meal_prof = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "")
+        meal_prof = str(wellness_row.get("meal_profile") or "")
         cards = coach_knowledge.select_coach_principles(
             {
                 "latest": latest_w or {},
@@ -1776,69 +1987,39 @@ async def evaluate_meal_check(
             advice_body = _llm_text_to_safe_html(res.text)
 
     if not advice_body:
-        late_note = " Уже поздно (до отбоя меньше часа) — тяжёлое перед сном хуже ложится." if is_late_night else ""
-        alt_note = f" Дома есть: {', '.join(pantry_names[:4])}." if pantry_names else ""
-        if mindful:
-            advice_body = (
-                f"Порция потянет примерно на {d_kcal} ккал (Б {d_p:g}г).{late_note} "
-                "Если хочется именно этого — съешь спокойно и без чувства вины, прислушиваясь к сытости."
-            )
-        elif verdict == "fits":
-            p_plus = " Отлично помогает добрать белок." if rem["protein_g"] >= 20 and d_p >= 14 else ""
-            advice_body = (
-                f"Спокойно влезает в норму: останется ещё ~{max(0, rem_after_kcal)} ккал на сегодня.{p_plus}{late_note}"
-            )
-        elif verdict == "tight":
-            if coach_mode == "gentle":
-                advice_body = (
-                    f"Вплотную к дневному лимиту ({rem_after_kcal:+} ккал). Если очень хочется — бери смело половину (~{half_kcal} ккал) или просто сделай более лёгкий приём позже.{late_note}"
-                )
-            elif coach_mode == "strict":
-                advice_body = (
-                    f"На грани ({rem_after_kcal:+} ккал{', по жирам перекос' if rem_after_fat < 0 else ''}). Лучше взять полпорции (~{half_kcal} ккал) и добрать белок.{alt_note}{late_note}"
-                )
-            else:
-                advice_body = (
-                    f"Почти впритык ({rem_after_kcal:+} ккал от остатка). Удобный компромисс — полпорции (~{half_kcal} ккал) или вариант с белком.{alt_note}{late_note}"
-                )
-        else:
-            over_k = abs(rem_after_kcal)
-            if coach_mode == "gentle":
-                advice_body = (
-                    f"Целиком даст +{over_k} ккал сверх нормы. Ничего страшного — можно взять полпорции (~{half_kcal} ккал) с овощами/водой или выбрать что-то полегче.{alt_note}{late_note}"
-                )
-            elif coach_mode == "strict":
-                advice_body = (
-                    f"Сейчас будет ощутимый перебор (+{over_k} ккал"
-                    + (f", жиры +{abs(rem_after_fat):g} г" if rem_after_fat < -2 else "")
-                    + f"). Тормози перед полной порцией — максимум полпорции (~{half_kcal} ккал) или белковая альтернатива.{alt_note}{late_note}"
-                )
-            else:
-                advice_body = (
-                    f"Целиком выйдет за дневной коридор (+{over_k} ккал). Если хочется — бери полпорции (~{half_kcal} ккал) или замени на вариант с высоким белком.{alt_note}{late_note}"
-                )
+        advice_body = _build_meal_check_offline_advice(
+            mindful=mindful,
+            verdict=verdict,
+            coach_mode=coach_mode,
+            d_kcal=d_kcal,
+            d_p=d_p,
+            rem=rem,
+            rem_after_kcal=rem_after_kcal,
+            rem_after_fat=rem_after_fat,
+            half_kcal=half_kcal,
+            pantry_names=pantry_names,
+            is_late_night=is_late_night,
+        )
 
-    if caffeine_night_warn and not re.search(r"(?iu)кофеин|декоф|сбить\s+сон|помешать\s+сну", advice_body):
-        advice_body = (
-            f"{advice_body} ☕ Поздний кофеин может сбить сон — лучше декоф или перенести на утро."
-        ).strip()
-
-    from html import escape as _esc
-    header = (
-        f"{v_badge}\n"
-        f"🍽 <b>{_esc(dish['title'])}</b>{src_note}\n"
-        f"🔥 ~<b>{d_kcal} ккал</b> (Б {d_p:g}г / Ж {d_f:g}г / У {d_c:g}г)\n"
+    advice_html = _build_meal_check_feedback(
+        dish=dish,
+        advice_body=advice_body,
+        verdict=verdict,
+        mindful=mindful,
+        rem=rem,
+        d_kcal=d_kcal,
+        d_p=d_p,
+        d_f=d_f,
+        d_c=d_c,
+        caffeine_night_warn=caffeine_night_warn,
     )
-    if not mindful:
-        header += f"📊 Сейчас осталось: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г\n"
-
     return {
         "ok": True,
         "dish": dish,
         "verdict": verdict,
         "coach_mode": coach_mode,
         "remaining_before": rem,
-        "advice_html": f"{header}\n{advice_body}".strip(),
+        "advice_html": advice_html,
     }
 
 
@@ -2025,8 +2206,8 @@ def _parse_scale_offline(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
     low = text.casefold().replace("ё", "е")
 
-    def _find(pattern: str) -> Optional[float]:
-        m = re.search(pattern, low)
+    def _find(pattern_re: re.Pattern[str]) -> Optional[float]:
+        m = pattern_re.search(low)
         if not m:
             return None
         try:
@@ -2034,19 +2215,19 @@ def _parse_scale_offline(raw_text: str) -> Optional[Dict[str, Any]]:
         except Exception:
             return None
 
-    w = _find(r"(?:вес(?:\s+(?:сейчас|сегодня|стал))?|weight|взвесил(?:ся|ась|ись)?|на\s+весах)\s*[:=-]?\s*(\d{2,3}(?:\.\d+)?)")
+    w = _find(_SCALE_WEIGHT_RE)
     if w is None:
-        m0 = re.match(r"^\s*(\d{2,3}(?:\.\d+)?)\b", low)
+        m0 = _SCALE_HEAD_WEIGHT_RE.match(low)
         if m0:
             w = float(m0.group(1))
 
     payload = {
         "weight": w,
-        "body_fat_pct": _find(r"(?:жир[а-я]*|fat)\s*[:=]?\s*(\d+(?:\.\d+)?)"),
-        "muscle_mass_kg": _find(r"(?:мышц[а-я]*|muscle)\s*[:=]?\s*(\d+(?:\.\d+)?)"),
-        "water_pct": _find(r"(?:вод[а-я]*|water)\s*[:=]?\s*(\d+(?:\.\d+)?)"),
-        "visceral_fat": _find(r"(?:висц[а-я]*|visceral)\s*[:=]?\s*(\d+(?:\.\d+)?)"),
-        "bmi": _find(r"(?:имт|bmi)\s*[:=]?\s*(\d+(?:\.\d+)?)"),
+        "body_fat_pct": _find(_SCALE_FAT_RE),
+        "muscle_mass_kg": _find(_SCALE_MUSCLE_RE),
+        "water_pct": _find(_SCALE_WATER_RE),
+        "visceral_fat": _find(_SCALE_VISCERAL_RE),
+        "bmi": _find(_SCALE_BMI_RE),
     }
     return _validate_scale_payload(payload)
 

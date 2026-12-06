@@ -23,7 +23,7 @@ from services import (
     life_vault_service,
 )
 from utils.sender import clamp_telegram_text
-from utils.time import local_date_str
+from utils.time import local_date_str, utc_now
 from utils.user import ensure_user
 
 
@@ -271,6 +271,7 @@ class Sprint19AuditFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("кофеин", chk["advice_html"].lower())
 
         # Via inbox query -> creates 'check' row and renders "✅ Съел(а)"
+        now_live = utc_now()
         with patch("services.nutrition_web.lookup_food_nutrition", return_value=None):
             out = await inbox_service.capture_and_process_text(
                 self.db,
@@ -278,7 +279,7 @@ class Sprint19AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                 chat_id=991901,
                 message_id=504,
                 text="думаю съесть 2 сырника, можно?",
-                now_utc=night_utc,
+                now_utc=now_live,
                 llm_client_instance=_OfflineLLM(),
             )
         btns = [b.text for row in out.reply_markup.inline_keyboard for b in row]
@@ -290,7 +291,7 @@ class Sprint19AuditFixesTests(unittest.IsolatedAsyncioTestCase):
         await natural.natural_handler(msg_ok, self.db, _FakeState())
         self.assertEqual(len(msg_ok.answers), 1)
         self.assertIn("Записала", msg_ok.answers[0][0])
-        meals = await repo.list_meal_logs(self.db, self.uid, local_date_str(night_utc, "Europe/Moscow"))
+        meals = await repo.list_meal_logs(self.db, self.uid, local_date_str(now_live, "Europe/Moscow"))
         self.assertEqual(len(meals), 1)
 
         # New meal_check followed by "не буду" cancels cleanly without logging another meal
@@ -301,13 +302,13 @@ class Sprint19AuditFixesTests(unittest.IsolatedAsyncioTestCase):
                 chat_id=991901,
                 message_id=506,
                 text="думаю съесть банан, можно?",
-                now_utc=night_utc,
+                now_utc=now_live,
                 llm_client_instance=_OfflineLLM(),
             )
         msg_no = _FakeMessage(991901, "Артём", text="не буду", message_id=507)
         await natural.natural_handler(msg_no, self.db, _FakeState())
         self.assertIn("не записываю", msg_no.answers[0][0].lower())
-        meals_after = await repo.list_meal_logs(self.db, self.uid, local_date_str(night_utc, "Europe/Moscow"))
+        meals_after = await repo.list_meal_logs(self.db, self.uid, local_date_str(now_live, "Europe/Moscow"))
         self.assertEqual(len(meals_after), 1)
 
     async def test_p1_5_offline_combo_split_and_burnout_support(self) -> None:

@@ -6,7 +6,7 @@ import datetime
 import json
 import re
 import secrets
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
 
@@ -163,3 +163,114 @@ def _haystack_matches_query(haystack: str, query: str) -> bool:
             if tok not in hay_norm and not any(w.startswith(stem) for w in hay_words):
                 return False
     return True
+
+
+_TASK_FILLER_WORDS = {
+    "задача",
+    "задачу",
+    "задачка",
+    "дело",
+    "выполнена",
+    "выполнено",
+    "выполнил",
+    "выполнила",
+    "сделано",
+    "сделал",
+    "сделала",
+    "готово",
+    "только",
+    "что",
+    "уже",
+    "я",
+    "все",
+    "всё",
+    "пункт",
+}
+
+
+def _normalize_task_tokens(text: str) -> tuple[str, list[str]]:
+    """Нормализовать текст задачи и вернуть очищенную строку и основы слов."""
+    norm = re.sub(r"[^a-zа-я0-9ё\s-]+", " ", (text or "").strip().casefold()).replace("ё", "е")
+    words = [w.strip("-") for w in norm.split() if w.strip("-")]
+    filtered: list[str] = []
+    stems: list[str] = []
+    for w in words:
+        if w in _TASK_FILLER_WORDS:
+            continue
+        filtered.append(w)
+        base = w
+        for suffix in ("ться", "тся", "лся", "лась", "лись", "лось", "ся", "сь"):
+            if base.endswith(suffix) and len(base) - len(suffix) >= 3:
+                base = base[: -len(suffix)]
+                break
+        stem = _ru_stem(base) or base
+        if len(stem) >= 2:
+            stems.append(stem)
+    return " ".join(filtered), stems
+
+
+_USER_COLS: Tuple[str, ...] = (
+    "id",
+    "telegram_id",
+    "name",
+    "timezone",
+    "wake_up_time",
+    "sleep_time",
+    "strictness",
+    "goals",
+    "pause_until",
+    "quiet_mode",
+    "sleep_mode_enabled",
+    "sleep_target_sleep",
+    "sleep_target_wake",
+    "sleep_shift_step",
+    "sleep_shift_every",
+    "sleep_last_shift_date",
+    "sleep_last_evening_date",
+    "sleep_last_morning_date",
+    "daily_brief_last_date",
+    "focus_strikes",
+    "focus_cooldown_until",
+    "weekend_wake_up_time",
+    "weekend_sleep_time",
+    "pulse_enabled",
+    "legacy_pings_enabled",
+    "sick_until_utc",
+    "sick_uses_month",
+    "sick_uses_count",
+    "sleep_confirmed_date",
+    "sleep_confirmed_at",
+    "night_catch_last_at",
+    "early_wake_alert_date",
+    "day_off_date",
+    "wake_override_date",
+    "wake_override_time",
+    "sleep_override_date",
+    "sleep_override_time",
+    "weight_skip_until",
+    "profile_mode",
+    "gender",
+    "household_id",
+    "points_total",
+    "points_month",
+    "last_points_reset",
+    "height_cm",
+    "weight_goal",
+    "weight_target",
+    "adhd_mode",
+    "last_weight_prompt",
+    "last_care_dentist",
+    "last_care_vision",
+    "last_care_firstaid",
+    "last_care_brush",
+    "age_years",
+    "sex",
+    "activity_level",
+    "equipment_json",
+    "custom_kcal_target",
+    "coach_mode",
+    "nutrition_checkin_enabled",
+    "nutrition_checkin_last_date",
+    "created_at",
+    "updated_at",
+)

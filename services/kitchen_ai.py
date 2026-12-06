@@ -28,6 +28,89 @@ from utils.time import format_time_local, local_date_str, utc_now
 
 RECIPES_FILE = Path(__file__).resolve().parents[1] / "data" / "knowledge" / "recipes_core.json"
 
+_PARENS_RE = re.compile(r"[()]")
+_WS_RE = re.compile(r"\s+")
+_SPLIT_ALT_RE = re.compile(r"\s*/\s*|\s+или\s+")
+_WORD_TOKEN_RE = re.compile(r"[a-zа-я0-9]+")
+_MEAL_SEGMENT_SPLIT_RE = re.compile(
+    r"\s*(?:,|;|\+|\n|\s+и\s+|\s+с\s+|\s+со\s+|\s+на\s+)\s*",
+    re.IGNORECASE,
+)
+_BOOSTER_WEIGHT_TAIL_RE = re.compile(
+    r"\s+\d+(?:[.,]\d+)?\s*(?:г|кг|мл|л|шт)\b.*$",
+    re.IGNORECASE,
+)
+_LITER_WORD_RE = re.compile(r"литр\w*")
+_PANTRY_UNIT_PAT = (
+    r"(?:кг|kg|г|гр|мл|ml|л|литр(?:а|ов)?|шт|штук(?:и)?|уп|пач(?:ка|ки|ек)?|бан(?:ка|ки|ок)?)"
+)
+_PANTRY_TAIL_RE = re.compile(
+    rf"^(.+?)\s+(\d+(?:[.,]\d+)?)\s*({_PANTRY_UNIT_PAT})\.?$",
+    re.IGNORECASE,
+)
+_PANTRY_NUM_TAIL_RE = re.compile(r"^(.+?)\s+(\d+(?:[.,]\d+)?)$")
+_PANTRY_HEAD_RE = re.compile(
+    rf"^(\d+(?:[.,]\d+)?)\s*({_PANTRY_UNIT_PAT})\.?\s+(.+)$",
+    re.IGNORECASE,
+)
+_BULK_SPLIT_RE = re.compile(r"[,;\n]+")
+_PRICE_CURRENCY_RE = re.compile(
+    r"(\d[\d\s]{0,12}(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?|р\.?)\b",
+    re.IGNORECASE,
+)
+_PRICE_NUM_RE = re.compile(r"(\d[\d\s]{0,12}(?:[.,]\d{1,2})?)")
+_LEADING_NUM_LIST_RE = re.compile(r"^\s*\d+[.)]\s*")
+_COMMA_SEMI_SPLIT_RE = re.compile(r"[,;]+")
+_CART_TOTAL_LINE_RE = re.compile(r"^(?:итого|всего|к\s+оплате|сумма\s+заказа|оплата)\b")
+_CART_SKIP_LINE_RE = re.compile(r"^(?:доставка|скидка|промокод|списано|бонус|пакет|перекр[её]сток)\b")
+_CART_PRICE_TAIL_RE = re.compile(
+    r"(?:\s*[—–-]\s*)?\d[\d\s]*(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|р\.?)\.?\s*$",
+    re.IGNORECASE,
+)
+_CART_MULT_TAIL_RE = re.compile(r"\s+(?:×|x|х|\*)\s*(\d+)\s*(?:шт\.?)?$", re.IGNORECASE)
+_ISO_DURATION_RE = re.compile(r"^P(?:\d+D)?T?(?:(\d+)H)?(?:(\d+)M)?", re.IGNORECASE)
+_ING_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•\-\*—]+|\d+[.)])\s*")
+_ING_TO_TASTE_RE = re.compile(r"^(.+?)\s*(?:[—–:-]|\s)\s*по\s+вкусу\.?$", re.IGNORECASE)
+_ING_DASH_SEP_RE = re.compile(r"\s+[—–:]\s+")
+_CRLF_SPLIT_RE = re.compile(r"[\r\n]+")
+_FLOAT_PREFIX_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+_JSONLD_SCRIPT_RE = re.compile(
+    r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+    re.DOTALL | re.IGNORECASE,
+)
+_HTML_NOISE_TAGS_RE = re.compile(
+    r"<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_HTML_BLOCK_TAGS_RE = re.compile(
+    r"<(?:br|p|div|li|tr|h[1-6]|section|article)[^>]*>",
+    re.IGNORECASE,
+)
+_HTML_ANY_TAG_RE = re.compile(r"<[^>]+>")
+_CAPTURED_RECIPE_PREFIX_RE = re.compile(
+    r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\s*:?\s*",
+    re.IGNORECASE,
+)
+_OFFLINE_RECIPE_TITLE_PREFIX_RE = re.compile(
+    r"^(?:рецепт|название)\s*:\s*",
+    re.IGNORECASE,
+)
+_OFFLINE_ING_HEADER_RE = re.compile(r"^(?:ингредиент\w*|понадобится|состав|продукты|ingredients?)\b")
+_OFFLINE_STEP_HEADER_RE = re.compile(
+    r"^(?:приготовлен\w*|шаг[иа]?|инструкц\w*|способ(?:\s+приготовления)?|steps?|directions?)\b"
+)
+_OFFLINE_SERVINGS_RE = re.compile(r"(\d+)\s*(?:порц|servings?)")
+_OFFLINE_TIME_MIN_RE = re.compile(r"(\d+)\s*(?:мин|мин\.|м\b|minutes?|min\b)")
+_OFFLINE_META_LINE_RE = re.compile(r"^(?:время|порц|кбжу|калор)")
+_BULLET_START_RE = re.compile(r"^[•\-\*]")
+_NUM_LIST_START_RE = re.compile(r"^\d+[.)]\s+")
+_STEP_PREFIX_RE = re.compile(r"^(?:\d+[.)]|[•\-\*])\s*")
+_URL_EXTRACT_RE = re.compile(r"(?:https?|ftp|file)://[^\s<>\"']+", re.IGNORECASE)
+
+_RECIPES_CACHE: Optional[
+    Tuple[Tuple[str, int, int], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]
+] = None
+
 DIET_TAGS: Dict[str, Optional[Set[str]]] = {
     "omnivore": None,
     "vegetarian": {"vegetarian", "vegan"},
@@ -255,26 +338,71 @@ _MODIFIER_STEMS: Set[str] = {
 }
 
 
-def load_recipes() -> List[Dict[str, Any]]:
-    """Загрузить каталог рецептов из JSON."""
-    if not RECIPES_FILE.exists():
-        return []
+def _clone_recipe(recipe: Dict[str, Any]) -> Dict[str, Any]:
+    """Быстрый 2-уровневый структурный клон рецепта для защиты кэша от мутаций."""
+    cloned = dict(recipe)
+    ings = cloned.get("ingredients")
+    if isinstance(ings, list):
+        cloned["ingredients"] = [dict(i) if isinstance(i, dict) else i for i in ings]
+    tags = cloned.get("tags")
+    if isinstance(tags, list):
+        cloned["tags"] = list(tags)
+    steps = cloned.get("steps")
+    if isinstance(steps, list):
+        cloned["steps"] = list(steps)
+    nutr = cloned.get("nutrition")
+    if isinstance(nutr, dict):
+        cloned["nutrition"] = dict(nutr)
+    return cloned
+
+
+def _get_cached_recipes_data() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Прочитать и закэшировать каталог рецептов по (путь, st_mtime_ns, st_size)."""
+    global _RECIPES_CACHE
+    path = Path(RECIPES_FILE)
     try:
-        data = json.loads(RECIPES_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        st = path.stat()
+    except OSError:
+        return [], {}
+    cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+    if _RECIPES_CACHE is not None and _RECIPES_CACHE[0] == cache_key:
+        return _RECIPES_CACHE[1], _RECIPES_CACHE[2]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return []
+        return [], {}
+    if not isinstance(data, list):
+        return [], {}
+    items = [item for item in data if isinstance(item, dict)]
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        rid = str(item.get("id") or "")
+        if rid and rid not in by_id:
+            by_id[rid] = item
+    _RECIPES_CACHE = (cache_key, items, by_id)
+    return items, by_id
+
+
+def get_recipe_index() -> Dict[str, Dict[str, Any]]:
+    """Вернуть O(1)-индекс базовых рецептов (id -> структурный клон рецепта)."""
+    _, by_id = _get_cached_recipes_data()
+    return {rid: _clone_recipe(item) for rid, item in by_id.items()}
+
+
+def load_recipes() -> List[Dict[str, Any]]:
+    """Загрузить каталог рецептов из JSON (с кэшем и изоляцией от мутаций)."""
+    items, _ = _get_cached_recipes_data()
+    return [_clone_recipe(item) for item in items]
 
 
 def get_recipe(recipe_id: str) -> Optional[Dict[str, Any]]:
-    """Найти рецепт по ID в базовом каталоге."""
+    """Найти рецепт по ID в базовом каталоге за O(1)."""
     rid = str(recipe_id or "").strip()
     if not rid:
         return None
-    for item in load_recipes():
-        if str(item.get("id") or "") == rid:
-            return item
-    return None
+    _, by_id = _get_cached_recipes_data()
+    item = by_id.get(rid)
+    return _clone_recipe(item) if item is not None else None
 
 
 async def load_recipes_for_user(db, user_id: int) -> List[Dict[str, Any]]:
@@ -301,6 +429,16 @@ def recipe_allowed_for_profile(recipe: Dict[str, Any], profile: str) -> bool:
     if allowed is None:
         return True
     return bool(tags.intersection(allowed))
+
+
+def get_quick_recipes(
+    profile: str, limit: int = 3, max_minutes: int = 30
+) -> List[Dict[str, Any]]:
+    """Вернуть до `limit` быстрых рецептов под профиль питания пользователя."""
+    allowed = [r for r in load_recipes() if recipe_allowed_for_profile(r, profile)]
+    quick = [r for r in allowed if int(r.get("time_minutes") or 999) <= max_minutes]
+    quick.sort(key=lambda r: int(r.get("time_minutes") or 999))
+    return (quick or allowed)[:limit]
 
 
 async def get_user_meal_profile(db, user_id: int) -> str:
@@ -416,8 +554,8 @@ def _estimate_recipe_qty_in_base(
 @lru_cache(maxsize=4096)
 def _clean_ing_text(text: str) -> str:
     s = (text or "").strip().casefold().replace("ё", "е")
-    s = re.sub(r"[()]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = _PARENS_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip()
     return s
 
 
@@ -426,7 +564,7 @@ def _split_alternatives(name: str) -> Tuple[str, ...]:
     cleaned = _clean_ing_text(name)
     if not cleaned:
         return ()
-    parts = re.split(r"\s*/\s*|\s+или\s+", cleaned)
+    parts = _SPLIT_ALT_RE.split(cleaned)
     return tuple(p.strip() for p in parts if p.strip())
 
 
@@ -461,7 +599,7 @@ def _canonical_key(single_name: str) -> Optional[str]:
 @lru_cache(maxsize=4096)
 def _meaningful_stems(single_name: str) -> Tuple[str, ...]:
     norm = _clean_ing_text(single_name)
-    all_words = re.findall(r"[a-zа-я0-9]+", norm)
+    all_words = _WORD_TOKEN_RE.findall(norm)
     words = [
         w for w in all_words
         if w not in _MODIFIER_WORDS and _ing_stem(w) not in _MODIFIER_STEMS
@@ -1217,7 +1355,7 @@ _QTY_EXTRACT_RE = re.compile(
 
 
 def _norm_deduct_unit(raw_unit: str) -> str:
-    u = re.sub(r"\s+", " ", (raw_unit or "").strip().lower()).rstrip(".")
+    u = _WS_RE.sub(" ", (raw_unit or "").strip().lower()).rstrip(".")
     if not u:
         return ""
     if u in {"кг", "kg"}:
@@ -1337,8 +1475,8 @@ def compute_pantry_deduct_amount(
 
 def _strip_qty_words_for_match(segment: str) -> str:
     txt = _QTY_EXTRACT_RE.sub(" ", (segment or "").strip())
-    txt = re.sub(r"[()]", " ", txt)
-    txt = re.sub(r"\s+", " ", txt).strip(" ,.-")
+    txt = _PARENS_RE.sub(" ", txt)
+    txt = _WS_RE.sub(" ", txt).strip(" ,.-")
     return txt
 
 
@@ -1371,7 +1509,7 @@ def find_pantry_matches_for_meal_text(
 
     segments = [
         s.strip()
-        for s in re.split(r"\s*(?:,|;|\+|\n|\s+и\s+|\s+с\s+|\s+со\s+|\s+на\s+)\s*", raw, flags=re.IGNORECASE)
+        for s in _MEAL_SEGMENT_SPLIT_RE.split(raw)
         if s and s.strip()
     ]
     if not segments:
@@ -1545,7 +1683,7 @@ def _is_sweet_breakfast(recipe: Dict[str, Any]) -> bool:
 
 
 def _short_pantry_label(raw_name: str, fallback: str) -> str:
-    clean = re.sub(r"\s+\d+(?:[.,]\d+)?\s*(?:г|кг|мл|л|шт)\b.*$", "", str(raw_name or "").strip(), flags=re.IGNORECASE).strip()
+    clean = _BOOSTER_WEIGHT_TAIL_RE.sub("", str(raw_name or "").strip()).strip()
     if not clean:
         return fallback
     words = clean.split()
@@ -1869,19 +2007,29 @@ async def _attach_plan_nutrition(
     user: Dict[str, Any],
     rows: List[Dict[str, Any]],
     profile: str,
+    *,
+    recipes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    targets: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """Прикрепить КБЖУ к слотам сохранённого меню и собрать дневную сводку."""
     if is_student_mode(user):
         return [dict(r) for r in rows], None, {}
 
     user_id = int(user["id"])
-    latest_w = await repo.get_latest_weight(db, user_id)
-    targets = fitness_nutrition.calculate_daily_targets(user, latest_w)
+    if targets is None:
+        latest_w = await repo.get_latest_weight(db, user_id)
+        targets = fitness_nutrition.calculate_daily_targets(user, latest_w)
     if targets.get("mindful_mode"):
         return [dict(r) for r in rows], targets, {}
 
-    recipes = await load_recipes_for_user(db, user_id)
-    by_id = {str(r.get("id") or ""): r for r in recipes}
+    by_id: Dict[str, Dict[str, Any]]
+    if recipes_by_id is not None:
+        by_id = recipes_by_id
+    elif any("est_kcal" not in r for r in rows):
+        recipes = await load_recipes_for_user(db, user_id)
+        by_id = {str(r.get("id") or ""): r for r in recipes}
+    else:
+        by_id = {}
 
     enriched_rows: List[Dict[str, Any]] = []
     daily_totals: Dict[str, Dict[str, float]] = {}
@@ -1989,7 +2137,9 @@ async def generate_meal_plan(
 
     profile = await get_user_meal_profile(db, user_id)
     pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    candidates = [r for r in await load_recipes_for_user(db, user_id) if recipe_allowed_for_profile(r, profile)]
+    all_recipes = await load_recipes_for_user(db, user_id)
+    recipes_by_id = {str(r.get("id") or ""): r for r in all_recipes}
+    candidates = [r for r in all_recipes if recipe_allowed_for_profile(r, profile)]
 
     student = is_student_mode(user)
     targets: Optional[Dict[str, Any]] = None
@@ -2011,19 +2161,92 @@ async def generate_meal_plan(
     virtual_pantry: List[Dict[str, Any]] = [dict(p) for p in pantry]
     exp_ids = _expiring_pantry_id_set(virtual_pantry, base_date)
 
-    def _compute_pantry_maps() -> Tuple[Dict[str, float], Dict[str, int], Dict[str, int]]:
-        cov_m: Dict[str, float] = {}
-        miss_m: Dict[str, int] = {}
-        exp_m: Dict[str, int] = {}
-        for r in candidates:
-            rid_k = str(r.get("id") or "")
-            m_res = match_recipe_to_pantry(r, virtual_pantry, servings=2)
-            cov_m[rid_k] = float(m_res["coverage"])
-            miss_m[rid_k] = len(m_res["missing"])
-            exp_m[rid_k] = sum(1 for h in m_res["have"] if int(h.get("pantry_id") or 0) in exp_ids)
-        return cov_m, miss_m, exp_m
+    # Однократная пред-индексация (recipe_id, ing_idx) -> matching_pantry_indices,
+    # так как в virtual_pantry меняются только количества, а не названия продуктов.
+    pantry_meta: List[Tuple[int, str, str]] = [
+        (int(p.get("id") or 0), str(p.get("name") or ""), str(p.get("unit") or ""))
+        for p in virtual_pantry
+    ]
+    pantry_to_recipes: Dict[int, Set[str]] = {}
+    recipe_ing_specs: Dict[str, Tuple[int, Tuple[Tuple[float, str, Tuple[int, ...]], ...]]] = {}
+    for r in candidates:
+        rid_k = str(r.get("id") or "")
+        base_servings = int(r.get("base_servings") or 1) or 1
+        factor = 2.0 / base_servings
+        total_non_staple = 0
+        ing_specs: List[Tuple[float, str, Tuple[int, ...]]] = []
+        for ing in r.get("ingredients") or []:
+            if not isinstance(ing, dict):
+                continue
+            ing_name = str(ing.get("name") or "").strip()
+            if not ing_name:
+                continue
+            unit = str(ing.get("unit") or "").strip()
+            needed_qty = scale_qty(float(ing.get("qty") or 0), factor, unit)
+            if needed_qty <= 0:
+                needed_qty = 1.0
+            if is_staple_ingredient(ing_name):
+                continue
+            total_non_staple += 1
+            expects_ready_leg = recipe_expects_ready_legume(r, ing_name)
+            need_base, kind_n = to_base(needed_qty, unit)
+            matching_p_indices = tuple(
+                p_idx
+                for p_idx, (_pid, p_name, _p_unit) in enumerate(pantry_meta)
+                if ingredients_match(ing_name, p_name)
+                and not (expects_ready_leg and is_dry_legume_item(p_name))
+            )
+            for p_idx in matching_p_indices:
+                pantry_to_recipes.setdefault(p_idx, set()).add(rid_k)
+            ing_specs.append((need_base, kind_n, matching_p_indices))
+        recipe_ing_specs[rid_k] = (total_non_staple, tuple(ing_specs))
 
-    coverage_by_id, missing_count_by_id, expiring_hits_by_id = _compute_pantry_maps()
+    def _score_recipe_pantry(rid_k: str) -> Tuple[float, int, int]:
+        total_non_staple, ing_specs = recipe_ing_specs[rid_k]
+        matched_score = 0.0
+        miss_cnt = 0
+        exp_hits = 0
+        for need_base, kind_n, matching_p_indices in ing_specs:
+            matching_indices = [
+                p_idx
+                for p_idx in matching_p_indices
+                if float(virtual_pantry[p_idx].get("amount") or 0) > 1e-6
+            ]
+            if not matching_indices:
+                miss_cnt += 1
+                continue
+            first_id = pantry_meta[matching_indices[0]][0]
+            total_have_base = 0.0
+            compatible_found = False
+            for p_idx in matching_indices:
+                mp_amt = float(virtual_pantry[p_idx].get("amount") or 0)
+                mp_unit = pantry_meta[p_idx][2]
+                hb, kh = to_base(mp_amt, mp_unit)
+                if kind_n == kh and kind_n != "other":
+                    total_have_base += hb
+                    compatible_found = True
+            if compatible_found and total_have_base + 1e-6 < need_base:
+                miss_cnt += 1
+                if total_have_base >= need_base * 0.2:
+                    matched_score += 0.5
+                    if first_id in exp_ids:
+                        exp_hits += 1
+            else:
+                matched_score += 1.0
+                if first_id in exp_ids:
+                    exp_hits += 1
+        cov = (matched_score / total_non_staple) if total_non_staple > 0 else 1.0
+        return cov, miss_cnt, exp_hits
+
+    coverage_by_id: Dict[str, float] = {}
+    missing_count_by_id: Dict[str, int] = {}
+    expiring_hits_by_id: Dict[str, int] = {}
+    for rid_k in recipe_ing_specs:
+        cov_v, miss_v, exp_v = _score_recipe_pantry(rid_k)
+        coverage_by_id[rid_k] = cov_v
+        missing_count_by_id[rid_k] = miss_v
+        expiring_hits_by_id[rid_k] = exp_v
+
     nutrition_by_id: Dict[str, Dict[str, Any]] = {
         str(r.get("id") or ""): fitness_nutrition.estimate_recipe_nutrition(r)
         for r in candidates
@@ -2077,8 +2300,16 @@ async def generate_meal_plan(
                 used_boosters=day_used_boosters,
             )
             slot_ings = list(enriched.get("ingredients") or picked.get("ingredients") or [])
-            _consume_virtual_pool(virtual_pantry, slot_ings)
-            coverage_by_id, missing_count_by_id, expiring_hits_by_id = _compute_pantry_maps()
+            touched_pantry = _consume_virtual_pool(virtual_pantry, slot_ings)
+            if touched_pantry:
+                affected_rids: Set[str] = set()
+                for p_idx in touched_pantry:
+                    affected_rids.update(pantry_to_recipes.get(p_idx, ()))
+                for aff_rid in affected_rids:
+                    cov_v, miss_v, exp_v = _score_recipe_pantry(aff_rid)
+                    coverage_by_id[aff_rid] = cov_v
+                    missing_count_by_id[aff_rid] = miss_v
+                    expiring_hits_by_id[aff_rid] = exp_v
             row = await repo.upsert_meal_plan_slot(
                 db,
                 user_id,
@@ -2101,9 +2332,20 @@ async def generate_meal_plan(
                 saved_rows.append(row_dict)
 
     enriched_rows, final_targets, daily_summary = await _attach_plan_nutrition(
-        db, user, saved_rows, profile
+        db,
+        user,
+        saved_rows,
+        profile,
+        recipes_by_id=recipes_by_id,
+        targets=targets,
     )
-    missing = await compute_meal_plan_missing_shopping(db, user, enriched_rows)
+    missing = await compute_meal_plan_missing_shopping(
+        db,
+        user,
+        enriched_rows,
+        pantry_items=pantry,
+        recipes_by_id=recipes_by_id,
+    )
     export_data = build_shopping_export(missing)
     return {
         "start_date": base_date_str,
@@ -2204,8 +2446,9 @@ def _consume_virtual_pool(
     *,
     name_key: str = "name",
     qty_key: str = "amount",
-) -> None:
+) -> Set[int]:
     """Списать ингредиенты из виртуального остатка (для расчёта меню на несколько дней)."""
+    touched: Set[int] = set()
     for ing in ingredients:
         if not isinstance(ing, dict) or not ing.get("name"):
             continue
@@ -2215,7 +2458,7 @@ def _consume_virtual_pool(
         need_qty = float(ing.get("qty") or 1.0)
         need_unit = str(ing.get("unit") or "шт")
         need_base, kind_n = to_base(need_qty, need_unit)
-        for p in pool:
+        for p_idx, p in enumerate(pool):
             cur_amt = float(p.get(qty_key) or 0)
             if cur_amt <= 1e-6 or not ingredients_match(ing_name, str(p.get(name_key) or "")):
                 continue
@@ -2224,6 +2467,7 @@ def _consume_virtual_pool(
             if kind_n == kind_h and kind_n != "other":
                 take_base = min(have_base, need_base)
                 p[qty_key] = max(0.0, round(from_base(have_base - take_base, p_unit), 3))
+                touched.add(p_idx)
                 need_base -= take_base
                 if need_base <= 1e-6:
                     break
@@ -2231,15 +2475,19 @@ def _consume_virtual_pool(
                 ck = _canonical_key(ing_name)
                 step = 0.15 if ck in {"oil_veg", "soy_sauce", "sweet_chili", "sweet_sour", "teriyaki", "ketchup"} else 0.35
                 p[qty_key] = max(0.0, round(cur_amt - step, 2))
+                touched.add(p_idx)
                 break
             elif kind_h in {"weight", "volume"}:
                 est_base = _estimate_recipe_qty_in_base(ing_name, need_qty, need_unit, kind_h)
                 take_in_p = from_base(est_base, p_unit) if est_base is not None else from_base(50.0, p_unit)
                 p[qty_key] = max(0.0, round(cur_amt - min(cur_amt, take_in_p), 2))
+                touched.add(p_idx)
                 break
             else:
                 p[qty_key] = max(0.0, round(cur_amt - 0.25, 2))
+                touched.add(p_idx)
                 break
+    return touched
 
 
 def _subtract_from_pool_and_get_shortfall(
@@ -2286,10 +2534,18 @@ async def compute_meal_plan_missing_shopping(
     db,
     user: Dict[str, Any],
     plan_rows: List[Dict[str, Any]],
+    *,
+    pantry_items: Optional[List[Dict[str, Any]]] = None,
+    recipes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Собрать недостающие продукты по плану питания за вычетом холодильника и активных покупок."""
     user_id = int(user["id"])
-    pantry_pool = [dict(p) for p in rows_to_dicts(await repo.list_pantry_items(db, user_id))]
+    raw_pantry = (
+        pantry_items
+        if pantry_items is not None
+        else rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    )
+    pantry_pool = [dict(p) for p in raw_pantry]
     shop_pool = [
         dict(r) for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope="household"))
         if not r.get("is_bought")
@@ -2301,7 +2557,12 @@ async def compute_meal_plan_missing_shopping(
             continue
         ings = row.get("ingredients") or []
         if not ings and row.get("recipe_id"):
-            rec = await get_recipe_for_user(db, user_id, str(row["recipe_id"]))
+            rid_str = str(row["recipe_id"])
+            rec = (
+                recipes_by_id.get(rid_str)
+                if recipes_by_id is not None
+                else await get_recipe_for_user(db, user_id, rid_str)
+            )
             ings = list(rec.get("ingredients") or []) if rec else []
         for ing in ings:
             if not isinstance(ing, dict) or not ing.get("name"):
@@ -2359,12 +2620,16 @@ async def get_meal_plan_view(
         )
 
     profile = await get_user_meal_profile(db, user_id)
-    enriched_rows, final_targets, daily_summary = await _attach_plan_nutrition(
-        db, user, [dict(r) for r in rows], profile
-    )
     pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
     recipes_all = await load_recipes_for_user(db, user_id)
     recipes_by_id = {str(r.get("id") or ""): r for r in recipes_all}
+    enriched_rows, final_targets, daily_summary = await _attach_plan_nutrition(
+        db,
+        user,
+        [dict(r) for r in rows],
+        profile,
+        recipes_by_id=recipes_by_id,
+    )
 
     distinct_dates = {str(r.get("plan_date") or "") for r in enriched_rows if r.get("plan_date")}
     is_incomplete = len(distinct_dates) < eff_days
@@ -2394,7 +2659,13 @@ async def get_meal_plan_view(
                 r["missing_count"] = 0
                 r["prep_warning"] = None
 
-    missing = await compute_meal_plan_missing_shopping(db, user, enriched_rows)
+    missing = await compute_meal_plan_missing_shopping(
+        db,
+        user,
+        enriched_rows,
+        pantry_items=pantry,
+        recipes_by_id=recipes_by_id,
+    )
     export_data = build_shopping_export(missing)
     return {
         "start_date": base_date_str,
@@ -2575,6 +2846,105 @@ _ADAPT_SYSTEM_PROMPT = (
 )
 
 
+def _build_adapt_pantry_prompt_lines(
+    pantry: List[Dict[str, Any]],
+    *,
+    profile: str,
+    exp_ids: Set[int],
+) -> List[str]:
+    pantry_lines: List[str] = []
+    for p in pantry[:45]:
+        if float(p.get("amount") or 0) <= 1e-6:
+            continue
+        if not _pantry_item_allowed_for_adapt(str(p.get("name") or ""), profile):
+            continue
+        tag = " [истекает]" if int(p.get("id") or 0) in exp_ids else ""
+        pantry_lines.append(f"- {p['name']} ({format_quantity(p.get('amount'), p.get('unit'))}){tag}")
+    return pantry_lines
+
+
+def _apply_llm_adapt_substitutions(
+    raw_subs: Any,
+    subs_by_missing: Dict[str, Dict[str, Any]],
+    pantry: List[Dict[str, Any]],
+    *,
+    profile: str,
+) -> None:
+    if not isinstance(raw_subs, list):
+        return
+    for raw_s in raw_subs:
+        if not isinstance(raw_s, dict):
+            continue
+        m_name = str(raw_s.get("missing_name") or "").strip()
+        act = str(raw_s.get("action") or "").strip().lower()
+        rep = str(raw_s.get("replacement") or "").strip()
+        reason = str(raw_s.get("reason") or "").strip()
+        key = m_name.casefold()
+        if key not in subs_by_missing:
+            key = next((k for k in subs_by_missing if k in key or key in k), "")
+        if not key:
+            continue
+        if act == "replace":
+            matched_p = next(
+                (
+                    p for p in pantry
+                    if float(p.get("amount") or 0) > 1e-6
+                    and _pantry_item_allowed_for_adapt(str(p.get("name") or ""), profile)
+                    and (
+                        str(p.get("name") or "").casefold() == rep.casefold()
+                        or ingredients_match(rep, str(p.get("name") or ""))
+                    )
+                ),
+                None,
+            )
+            if matched_p is not None:
+                subs_by_missing[key] = {
+                    "missing_name": subs_by_missing[key]["missing_name"],
+                    "action": "replace",
+                    "replacement": str(matched_p["name"]),
+                    "pantry_id": int(matched_p["id"]),
+                    "reason": reason or "есть в холодильнике",
+                }
+        elif act == "skip":
+            subs_by_missing[key] = {
+                "missing_name": subs_by_missing[key]["missing_name"],
+                "action": "skip",
+                "replacement": "",
+                "reason": reason or "можно пропустить",
+            }
+
+
+def _assemble_adapted_recipe(
+    recipe: Dict[str, Any],
+    recipe_id: str,
+    subs_by_missing: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    new_ingredients: List[Dict[str, Any]] = []
+    for ing in recipe.get("ingredients") or []:
+        if not isinstance(ing, dict):
+            continue
+        iname = str(ing.get("name") or "").strip()
+        sub = subs_by_missing.get(iname.casefold())
+        if sub is None:
+            new_ingredients.append(dict(ing))
+        elif sub["action"] == "replace" and sub.get("replacement"):
+            upd = dict(ing)
+            upd["name"] = sub["replacement"]
+            new_ingredients.append(upd)
+        elif sub["action"] == "skip":
+            continue
+        else:
+            new_ingredients.append(dict(ing))
+
+    adapted_recipe = dict(recipe)
+    adapted_recipe["adapted_from_id"] = str(recipe.get("id") or recipe_id)
+    adapted_recipe["title"] = f"{recipe.get('title', 'Рецепт')} (под холодильник)"
+    adapted_recipe["ingredients"] = new_ingredients
+    adapted_recipe["nutrition"] = None
+    adapted_recipe["nutrition"] = fitness_nutrition.estimate_recipe_nutrition(adapted_recipe)
+    return adapted_recipe
+
+
 async def adapt_recipe_to_pantry(
     db,
     user: Dict[str, Any],
@@ -2624,14 +2994,7 @@ async def adapt_recipe_to_pantry(
     note = ""
     if client.is_configured() and len(missing) <= 4:
         exp_ids = _expiring_pantry_id_set(pantry, base_date)
-        pantry_lines = []
-        for p in pantry[:45]:
-            if float(p.get("amount") or 0) <= 1e-6:
-                continue
-            if not _pantry_item_allowed_for_adapt(str(p.get("name") or ""), profile):
-                continue
-            tag = " [истекает]" if int(p.get("id") or 0) in exp_ids else ""
-            pantry_lines.append(f"- {p['name']} ({format_quantity(p.get('amount'), p.get('unit'))}){tag}")
+        pantry_lines = _build_adapt_pantry_prompt_lines(pantry, profile=profile, exp_ids=exp_ids)
         miss_lines = [f"- {m['name']} ({m['qty']:g} {m['unit']})".strip() for m in missing]
         if pantry_lines:
             prompt = (
@@ -2646,76 +3009,11 @@ async def adapt_recipe_to_pantry(
                 note = str(llm_res.data.get("note") or "").strip()
                 if isinstance(raw_subs, list):
                     used_llm = True
-                    for raw_s in raw_subs:
-                        if not isinstance(raw_s, dict):
-                            continue
-                        m_name = str(raw_s.get("missing_name") or "").strip()
-                        act = str(raw_s.get("action") or "").strip().lower()
-                        rep = str(raw_s.get("replacement") or "").strip()
-                        reason = str(raw_s.get("reason") or "").strip()
-                        key = m_name.casefold()
-                        if key not in subs_by_missing:
-                            # Поиск по частичному совпадению имени
-                            key = next((k for k in subs_by_missing if k in key or key in k), "")
-                        if not key:
-                            continue
-                        if act == "replace":
-                            matched_p = next(
-                                (
-                                    p for p in pantry
-                                    if float(p.get("amount") or 0) > 1e-6
-                                    and _pantry_item_allowed_for_adapt(str(p.get("name") or ""), profile)
-                                    and (
-                                        str(p.get("name") or "").casefold() == rep.casefold()
-                                        or ingredients_match(rep, str(p.get("name") or ""))
-                                    )
-                                ),
-                                None,
-                            )
-                            if matched_p is not None:
-                                subs_by_missing[key] = {
-                                    "missing_name": subs_by_missing[key]["missing_name"],
-                                    "action": "replace",
-                                    "replacement": str(matched_p["name"]),
-                                    "pantry_id": int(matched_p["id"]),
-                                    "reason": reason or "есть в холодильнике",
-                                }
-                        elif act == "skip":
-                            subs_by_missing[key] = {
-                                "missing_name": subs_by_missing[key]["missing_name"],
-                                "action": "skip",
-                                "replacement": "",
-                                "reason": reason or "можно пропустить",
-                            }
+                    _apply_llm_adapt_substitutions(raw_subs, subs_by_missing, pantry, profile=profile)
 
     ordered_subs = [subs_by_missing[str(m["name"]).casefold()] for m in missing]
-    # Пересобрать адаптированный список ингредиентов
-    new_ingredients: List[Dict[str, Any]] = []
-    for ing in recipe.get("ingredients") or []:
-        if not isinstance(ing, dict):
-            continue
-        iname = str(ing.get("name") or "").strip()
-        sub = subs_by_missing.get(iname.casefold())
-        if sub is None:
-            new_ingredients.append(dict(ing))
-        elif sub["action"] == "replace" and sub.get("replacement"):
-            upd = dict(ing)
-            upd["name"] = sub["replacement"]
-            new_ingredients.append(upd)
-        elif sub["action"] == "skip":
-            continue
-        else:
-            new_ingredients.append(dict(ing))
-
     orig_nutrition = fitness_nutrition.estimate_recipe_nutrition(recipe)
-    adapted_recipe = dict(recipe)
-    adapted_recipe["adapted_from_id"] = str(recipe.get("id") or recipe_id)
-    adapted_recipe["title"] = f"{recipe.get('title', 'Рецепт')} (под холодильник)"
-    adapted_recipe["ingredients"] = new_ingredients
-    adapted_recipe["nutrition"] = None
-    adapted_nutrition = fitness_nutrition.estimate_recipe_nutrition(adapted_recipe)
-    adapted_recipe["nutrition"] = adapted_nutrition
-
+    adapted_recipe = _assemble_adapted_recipe(recipe, recipe_id, subs_by_missing)
     after_match = match_recipe_to_pantry(adapted_recipe, pantry, servings=servings)
     return {
         "ok": True,
@@ -2724,7 +3022,7 @@ async def adapt_recipe_to_pantry(
         "adapted_recipe": adapted_recipe,
         "substitutions": ordered_subs,
         "orig_nutrition": orig_nutrition,
-        "adapted_nutrition": adapted_nutrition,
+        "adapted_nutrition": adapted_recipe["nutrition"],
         "remaining_missing": after_match["missing"],
         "used_llm": used_llm,
         "note": note,
@@ -2863,7 +3161,7 @@ def _normalize_unit(raw_unit: str) -> str:
         return "g"
     if u in {"мл", "ml"}:
         return "ml"
-    if u in {"л", "l", "liter", "liters"} or re.fullmatch(r"литр\w*", u):
+    if u in {"л", "l", "liter", "liters"} or _LITER_WORD_RE.fullmatch(u):
         return "l"
     if not u or u.startswith(("шт", "уп", "пач", "бан", "бутыл", "piece")):
         return "шт"
@@ -2871,26 +3169,17 @@ def _normalize_unit(raw_unit: str) -> str:
 
 
 def _parse_single_pantry_token(raw_token: str) -> Optional[Dict[str, Any]]:
-    token = re.sub(r"\s+", " ", (raw_token or "").strip(" •-—\t"))
+    token = _WS_RE.sub(" ", (raw_token or "").strip(" •-—\t"))
     if not token:
         return None
 
-    unit_pat = r"(?:кг|kg|г|гр|мл|ml|л|литр(?:а|ов)?|шт|штук(?:и)?|уп|пач(?:ка|ки|ек)?|бан(?:ка|ки|ок)?)"
     qty = 1.0
     unit = "шт"
     name = token
 
-    m_tail = re.match(
-        rf"^(.+?)\s+(\d+(?:[.,]\d+)?)\s*({unit_pat})\.?$",
-        token,
-        flags=re.IGNORECASE,
-    )
-    m_num_tail = re.match(r"^(.+?)\s+(\d+(?:[.,]\d+)?)$", token)
-    m_head = re.match(
-        rf"^(\d+(?:[.,]\d+)?)\s*({unit_pat})\.?\s+(.+)$",
-        token,
-        flags=re.IGNORECASE,
-    )
+    m_tail = _PANTRY_TAIL_RE.match(token)
+    m_num_tail = _PANTRY_NUM_TAIL_RE.match(token)
+    m_head = _PANTRY_HEAD_RE.match(token)
 
     unit_raw = ""
     if m_tail:
@@ -2922,7 +3211,7 @@ def _parse_single_pantry_token(raw_token: str) -> Optional[Dict[str, Any]]:
 
 def parse_bulk_pantry_text(text: str) -> List[Dict[str, Any]]:
     """Разобрать списочный ввод продуктов вроде 'Тофу 300 г, гречка 1 кг, огурцы'."""
-    parts = re.split(r"[,;\n]+", text or "")
+    parts = _BULK_SPLIT_RE.split(text or "")
     items: List[Dict[str, Any]] = []
     for part in parts:
         parsed = _parse_single_pantry_token(part)
@@ -2964,7 +3253,7 @@ async def bulk_add_pantry_items(
 def _normalize_cart_item(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
-    name = re.sub(r"\s+", " ", str(raw.get("name") or "").strip())
+    name = _WS_RE.sub(" ", str(raw.get("name") or "").strip())
     if not name:
         return None
     name_clean = name[:1].upper() + name[1:]
@@ -2988,12 +3277,12 @@ def _normalize_cart_item(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _extract_price_number(text: str) -> Optional[float]:
-    m = re.search(r"(\d[\d\s]{0,12}(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?|р\.?)\b", text, flags=re.IGNORECASE)
+    m = _PRICE_CURRENCY_RE.search(text)
     if not m:
-        m = re.search(r"(\d[\d\s]{0,12}(?:[.,]\d{1,2})?)", text)
+        m = _PRICE_NUM_RE.search(text)
     if not m:
         return None
-    num_str = re.sub(r"\s+", "", m.group(1)).replace(",", ".")
+    num_str = _WS_RE.sub("", m.group(1)).replace(",", ".")
     try:
         val = float(num_str)
         return round(val, 2) if val > 0 else None
@@ -3008,29 +3297,24 @@ def _parse_cart_text_offline(raw_text: str) -> Dict[str, Any]:
 
     total_amount: Optional[float] = None
     store = "Перекрёсток" if "перекр" in raw.casefold() else ""
-    lines = [re.sub(r"^\s*\d+[.)]\s*", "", ln.strip()) for ln in raw.splitlines() if ln.strip()]
+    lines = [_LEADING_NUM_LIST_RE.sub("", ln.strip()) for ln in raw.splitlines() if ln.strip()]
     if len(lines) == 1 and ("," in lines[0] or ";" in lines[0]):
-        lines = [part.strip() for part in re.split(r"[,;]+", lines[0]) if part.strip()]
+        lines = [part.strip() for part in _COMMA_SEMI_SPLIT_RE.split(lines[0]) if part.strip()]
 
     items: List[Dict[str, Any]] = []
     for ln in lines:
         low = ln.casefold()
-        if re.match(r"^(?:итого|всего|к\s+оплате|сумма\s+заказа|оплата)\b", low):
+        if _CART_TOTAL_LINE_RE.match(low):
             extracted = _extract_price_number(ln)
             if extracted is not None:
                 total_amount = extracted
             continue
-        if re.match(r"^(?:доставка|скидка|промокод|списано|бонус|пакет|перекр[её]сток)\b", low):
+        if _CART_SKIP_LINE_RE.match(low):
             continue
 
-        cleaned = re.sub(
-            r"(?:\s*[—–-]\s*)?\d[\d\s]*(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|р\.?)\.?\s*$",
-            "",
-            ln,
-            flags=re.IGNORECASE,
-        ).strip()
+        cleaned = _CART_PRICE_TAIL_RE.sub("", ln).strip()
         mult = 1
-        m_mult = re.search(r"\s+(?:×|x|х|\*)\s*(\d+)\s*(?:шт\.?)?$", cleaned, flags=re.IGNORECASE)
+        m_mult = _CART_MULT_TAIL_RE.search(cleaned)
         if m_mult:
             mult = max(1, min(50, int(m_mult.group(1))))
             cleaned = cleaned[: m_mult.start()].strip()
@@ -3254,7 +3538,7 @@ def _normalize_ai_recipe(
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
-    title = re.sub(r"\s+", " ", str(raw.get("title") or "").strip())
+    title = _WS_RE.sub(" ", str(raw.get("title") or "").strip())
     if not title:
         return None
     desc = str(raw.get("desc") or "").strip()
@@ -3547,7 +3831,7 @@ def _parse_iso_duration_minutes(val: Any) -> Optional[int]:
     if s.isdigit():
         v = int(s)
         return v if v > 0 else None
-    m = re.match(r"^P(?:\d+D)?T?(?:(\d+)H)?(?:(\d+)M)?", s, flags=re.IGNORECASE)
+    m = _ISO_DURATION_RE.match(s)
     if not m:
         return None
     hours = int(m.group(1) or 0)
@@ -3587,10 +3871,19 @@ _KITCHEN_UNIT_PAT = (
     r"щепот(?:ка|ки|ок)|"
     r"кг|kg|г|гр|g|мл|ml|литр(?:а|ов)?|л|шт|штук(?:а|и)?|уп|пач(?:ка|ки|ек)?|бан(?:ка|ки|ок)?"
 )
+_ING_NUM_PAT = r"\d+(?:[.,]\d+|/\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?"
+_ING_SEP_RE = re.compile(
+    rf"^(.+?)\s*(?:[—–:-]|\s)\s*({_ING_NUM_PAT})\s*({_KITCHEN_UNIT_PAT})\.?$",
+    re.IGNORECASE,
+)
+_ING_HEAD_RE = re.compile(
+    rf"^({_ING_NUM_PAT})\s*({_KITCHEN_UNIT_PAT})\.?\s+(.+)$",
+    re.IGNORECASE,
+)
 
 
 def _canonical_kitchen_unit(raw_unit: str) -> str:
-    u = re.sub(r"\s+", " ", (raw_unit or "").strip().lower()).rstrip(".")
+    u = _WS_RE.sub(" ", (raw_unit or "").strip().lower()).rstrip(".")
     if not u:
         return "шт"
     if u in {"ст. л", "ст.л", "ст л", "tbsp"} or u.startswith("столов"):
@@ -3612,23 +3905,18 @@ def _parse_recipe_ingredient_line(line: str) -> Optional[Dict[str, Any]]:
     raw = html_lib.unescape(str(line or ""))
     for ch, rep in (("½", "0.5"), ("¼", "0.25"), ("¾", "0.75"), ("⅓", "0.33"), ("⅔", "0.67")):
         raw = raw.replace(ch, rep)
-    raw = re.sub(r"^\s*(?:[•\-\*—]+|\d+[.)])\s*", "", raw.strip())
-    raw = re.sub(r"\s+", " ", raw).strip(" \t,;")
+    raw = _ING_BULLET_PREFIX_RE.sub("", raw.strip())
+    raw = _WS_RE.sub(" ", raw).strip(" \t,;")
     if not raw:
         return None
 
-    m_taste = re.match(r"^(.+?)\s*(?:[—–:-]|\s)\s*по\s+вкусу\.?$", raw, flags=re.IGNORECASE)
+    m_taste = _ING_TO_TASTE_RE.match(raw)
     if m_taste:
         name = m_taste.group(1).strip(" :-—")
         if name:
             return {"name": name[:1].upper() + name[1:], "qty": 1.0, "unit": "по вкусу"}
 
-    num_re = r"\d+(?:[.,]\d+|/\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?"
-    m_sep = re.match(
-        rf"^(.+?)\s*(?:[—–:-]|\s)\s*({num_re})\s*({_KITCHEN_UNIT_PAT})\.?$",
-        raw,
-        flags=re.IGNORECASE,
-    )
+    m_sep = _ING_SEP_RE.match(raw)
     if m_sep:
         name = m_sep.group(1).strip(" :-—")
         qty = _parse_fraction_number(m_sep.group(2)) or 1.0
@@ -3636,11 +3924,7 @@ def _parse_recipe_ingredient_line(line: str) -> Optional[Dict[str, Any]]:
         if name:
             return {"name": name[:1].upper() + name[1:], "qty": qty, "unit": unit}
 
-    m_head = re.match(
-        rf"^({num_re})\s*({_KITCHEN_UNIT_PAT})\.?\s+(.+)$",
-        raw,
-        flags=re.IGNORECASE,
-    )
+    m_head = _ING_HEAD_RE.match(raw)
     if m_head:
         qty = _parse_fraction_number(m_head.group(1)) or 1.0
         unit = _canonical_kitchen_unit(m_head.group(2))
@@ -3648,7 +3932,7 @@ def _parse_recipe_ingredient_line(line: str) -> Optional[Dict[str, Any]]:
         if name:
             return {"name": name[:1].upper() + name[1:], "qty": qty, "unit": unit}
 
-    norm_for_pantry = re.sub(r"\s+[—–:]\s+", " ", raw)
+    norm_for_pantry = _ING_DASH_SEP_RE.sub(" ", raw)
     pantry_parsed = _parse_single_pantry_token(norm_for_pantry)
     if pantry_parsed:
         return {
@@ -3675,8 +3959,8 @@ def _iter_jsonld_nodes(obj: Any) -> Iterable[Dict[str, Any]]:
 def _extract_jsonld_steps(raw_instructions: Any) -> List[str]:
     steps: List[str] = []
     if isinstance(raw_instructions, str):
-        for part in re.split(r"[\r\n]+", html_lib.unescape(raw_instructions)):
-            clean = re.sub(r"^\s*\d+[.)]\s*", "", part.strip())
+        for part in _CRLF_SPLIT_RE.split(html_lib.unescape(raw_instructions)):
+            clean = _LEADING_NUM_LIST_RE.sub("", part.strip())
             if clean:
                 steps.append(clean)
         return steps
@@ -3685,7 +3969,7 @@ def _extract_jsonld_steps(raw_instructions: Any) -> List[str]:
             return _extract_jsonld_steps(raw_instructions["itemListElement"])
         txt = html_lib.unescape(str(raw_instructions.get("text") or raw_instructions.get("name") or "").strip())
         if txt:
-            steps.append(re.sub(r"\s+", " ", txt))
+            steps.append(_WS_RE.sub(" ", txt))
         return steps
     if isinstance(raw_instructions, list):
         for item in raw_instructions:
@@ -3696,7 +3980,7 @@ def _extract_jsonld_steps(raw_instructions: Any) -> List[str]:
 def _extract_float_prefix(val: Any) -> Optional[float]:
     if val is None:
         return None
-    m = re.search(r"(\d+(?:[.,]\d+)?)", str(val))
+    m = _FLOAT_PREFIX_RE.search(str(val))
     if not m:
         return None
     try:
@@ -3707,11 +3991,7 @@ def _extract_float_prefix(val: Any) -> Optional[float]:
 
 def _extract_jsonld_recipe(html_text: str) -> Optional[Dict[str, Any]]:
     """Извлечь Schema.org JSON-LD Recipe из HTML страницы."""
-    scripts = re.findall(
-        r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
-        html_text or "",
-        flags=re.DOTALL | re.IGNORECASE,
-    )
+    scripts = _JSONLD_SCRIPT_RE.findall(html_text or "")
     for raw_json in scripts:
         raw_clean = raw_json.strip()
         if not raw_clean:
@@ -3771,7 +4051,7 @@ def _extract_jsonld_recipe(html_text: str) -> Optional[Dict[str, Any]]:
             for key in ("recipeCategory", "keywords", "suitableForDiet"):
                 val = node.get(key)
                 if isinstance(val, str):
-                    tags.extend(p.strip().lower() for p in re.split(r"[,;]+", val) if p.strip())
+                    tags.extend(p.strip().lower() for p in _COMMA_SEMI_SPLIT_RE.split(val) if p.strip())
                 elif isinstance(val, list):
                     tags.extend(str(p).strip().lower() for p in val if str(p).strip())
 
@@ -3789,16 +4069,11 @@ def _extract_jsonld_recipe(html_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _html_to_plain_text(html_text: str, max_chars: int = 8000) -> str:
-    cleaned = re.sub(
-        r"<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>",
-        " ",
-        html_text or "",
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    cleaned = re.sub(r"<(?:br|p|div|li|tr|h[1-6]|section|article)[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _HTML_NOISE_TAGS_RE.sub(" ", html_text or "")
+    cleaned = _HTML_BLOCK_TAGS_RE.sub("\n", cleaned)
+    cleaned = _HTML_ANY_TAG_RE.sub(" ", cleaned)
     cleaned = html_lib.unescape(cleaned)
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned.splitlines()]
+    lines = [_WS_RE.sub(" ", ln).strip() for ln in cleaned.splitlines()]
     text = "\n".join(ln for ln in lines if ln)
     return text[:max_chars]
 
@@ -3808,7 +4083,7 @@ def parse_recipe_ingredients_text(raw_text: str) -> List[Dict[str, Any]]:
     raw = str(raw_text or "").strip()
     if not raw:
         return []
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines() if ln.strip()]
+    lines = [_WS_RE.sub(" ", ln).strip() for ln in raw.splitlines() if ln.strip()]
     if len(lines) == 1 and ";" in lines[0]:
         lines = [p.strip() for p in lines[0].split(";") if p.strip()]
     out: List[Dict[str, Any]] = []
@@ -3821,12 +4096,7 @@ def parse_recipe_ingredients_text(raw_text: str) -> List[Dict[str, Any]]:
 
 def _clean_captured_recipe_text(raw_text: str) -> str:
     txt = (raw_text or "").strip()
-    txt = re.sub(
-        r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\s*:?\s*",
-        "",
-        txt,
-        flags=re.IGNORECASE,
-    ).strip()
+    txt = _CAPTURED_RECIPE_PREFIX_RE.sub("", txt).strip()
     if len(txt) >= 2 and (
         (txt[0] == '"' and txt[-1] == '"')
         or (txt[0] == "«" and txt[-1] == "»")
@@ -3839,7 +4109,7 @@ def _clean_captured_recipe_text(raw_text: str) -> str:
 
 
 def _normalize_offline_recipe_title(raw_title: str) -> tuple[str, str]:
-    clean = re.sub(r"^(?:рецепт|название)\s*:\s*", "", raw_title, flags=re.IGNORECASE).strip(" «»\"")
+    clean = _OFFLINE_RECIPE_TITLE_PREFIX_RE.sub("", raw_title).strip(" «»\"")
     extra_desc = ""
     if ":" in clean and len(clean) > 45:
         head, tail = [p.strip() for p in clean.split(":", 1)]
@@ -3855,7 +4125,7 @@ def _normalize_offline_recipe_title(raw_title: str) -> tuple[str, str]:
 def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
     """Разобрать структурированный или полуструктурированный текст рецепта без LLM."""
     cleaned_raw = _clean_captured_recipe_text(raw_text)
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned_raw.splitlines() if ln.strip()]
+    lines = [_WS_RE.sub(" ", ln).strip() for ln in cleaned_raw.splitlines() if ln.strip()]
     if len(lines) < 3:
         return None
 
@@ -3871,17 +4141,17 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
     section = "head"
     for ln in lines:
         low = ln.casefold().rstrip(":").strip()
-        if re.match(r"^(?:ингредиент\w*|понадобится|состав|продукты|ingredients?)\b", low):
+        if _OFFLINE_ING_HEADER_RE.match(low):
             section = "ingredients"
-            m_serv = re.search(r"(\d+)\s*(?:порц|servings?)", low)
+            m_serv = _OFFLINE_SERVINGS_RE.search(low)
             if m_serv:
                 servings = max(1, min(8, int(m_serv.group(1))))
                 servings_found = True
             tail = ln.split(":", 1)[1].strip() if ":" in ln else ""
             if tail:
-                ingredients_raw.extend(p.strip() for p in re.split(r"[,;]+", tail) if p.strip())
+                ingredients_raw.extend(p.strip() for p in _COMMA_SEMI_SPLIT_RE.split(tail) if p.strip())
             continue
-        if re.match(r"^(?:приготовлен\w*|шаг[иа]?|инструкц\w*|способ(?:\s+приготовления)?|steps?|directions?)\b", low):
+        if _OFFLINE_STEP_HEADER_RE.match(low):
             section = "steps"
             tail = ln.split(":", 1)[1].strip() if ":" in ln else ""
             if tail:
@@ -3889,35 +4159,35 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
             continue
 
         if section == "head":
-            m_time = re.search(r"(\d+)\s*(?:мин|мин\.|м\b|minutes?|min\b)", low)
+            m_time = _OFFLINE_TIME_MIN_RE.search(low)
             if m_time and not time_found:
                 time_minutes = max(5, min(180, int(m_time.group(1))))
                 time_found = True
-            m_serv = re.search(r"(\d+)\s*(?:порц|servings?)", low)
+            m_serv = _OFFLINE_SERVINGS_RE.search(low)
             if m_serv and not servings_found:
                 servings = max(1, min(8, int(m_serv.group(1))))
                 servings_found = True
-            if not title and not re.match(r"^(?:время|порц|кбжу|калор)", low):
+            if not title and not _OFFLINE_META_LINE_RE.match(low):
                 title, sub_desc = _normalize_offline_recipe_title(ln)
                 if sub_desc:
                     desc_parts.append(sub_desc)
                 continue
-            if re.match(r"^[•\-\*]", ln):
+            if _BULLET_START_RE.match(ln):
                 section = "ingredients"
                 ingredients_raw.append(ln)
-            elif re.match(r"^\d+[.)]\s+", ln):
+            elif _NUM_LIST_START_RE.match(ln):
                 section = "steps"
-                steps_raw.append(re.sub(r"^\d+[.)]\s+", "", ln).strip())
-            elif not re.match(r"^(?:время|порц|кбжу|калор)", low):
+                steps_raw.append(_NUM_LIST_START_RE.sub("", ln).strip())
+            elif not _OFFLINE_META_LINE_RE.match(low):
                 desc_parts.append(ln)
         elif section == "ingredients":
-            if re.match(r"^\d+[.)]\s+", ln) and len(ln) > 25:
+            if _NUM_LIST_START_RE.match(ln) and len(ln) > 25:
                 section = "steps"
-                steps_raw.append(re.sub(r"^\d+[.)]\s+", "", ln).strip())
+                steps_raw.append(_NUM_LIST_START_RE.sub("", ln).strip())
             else:
                 ingredients_raw.append(ln)
         elif section == "steps":
-            clean_step = re.sub(r"^(?:\d+[.)]|[•\-\*])\s*", "", ln).strip()
+            clean_step = _STEP_PREFIX_RE.sub("", ln).strip()
             if clean_step:
                 steps_raw.append(clean_step)
 
@@ -3940,150 +4210,151 @@ def _parse_recipe_text_offline(raw_text: str) -> Optional[Dict[str, Any]]:
     }
 
 
-async def parse_recipe_from_input(
-    raw_text: str = "",
+async def _parse_recipe_from_image(
     *,
-    image_bytes: Optional[bytes] = None,
-    image_mime: str = "image/jpeg",
-    url: str = "",
-    profile: str = "omnivore",
-    llm_client_instance: Optional[LLMClient] = None,
-    fetch_url_fn=None,
+    image_bytes: bytes,
+    image_mime: str,
+    clean_text: str,
+    profile: str,
+    client: LLMClient,
 ) -> Dict[str, Any]:
-    """Импортировать рецепт из фото (Vision LLM), ссылки (JSON-LD/HTML) или текста."""
-    clean_text = (raw_text or "").strip()
-    client = llm_client_instance or default_llm_client
-
-    if image_bytes:
-        if not client.is_configured():
-            return {
-                "ok": False,
-                "recipe": None,
-                "source": "photo_import",
-                "source_label": "Импорт с фото",
-                "used_llm": False,
-                "error": "llm_not_configured",
-            }
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        data_url = f"data:{image_mime};base64,{b64}"
-        prompt = "Извлеки рецепт с этого фото (ингредиенты с граммовками и пошаговое приготовление)."
-        if clean_text:
-            prompt += f"\nПодпись пользователя: {clean_text}"
-        res = await client.complete_json(
-            _RECIPE_IMPORT_SYSTEM_PROMPT,
-            prompt,
-            temperature=0.1,
-            max_tokens=1800,
-            image_data_urls=[data_url],
-        )
-        recipe = (
-            _normalize_ai_recipe(res.data, profile=profile, eff_slot="lunch", source="photo_import")
-            if res.ok and isinstance(res.data, dict)
-            else None
-        )
+    if not client.is_configured():
         return {
-            "ok": recipe is not None,
-            "recipe": recipe,
+            "ok": False,
+            "recipe": None,
             "source": "photo_import",
             "source_label": "Импорт с фото",
-            "used_llm": True,
-            "error": None if recipe else (res.error or "vision_parse_failed"),
+            "used_llm": False,
+            "error": "llm_not_configured",
+        }
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{image_mime};base64,{b64}"
+    prompt = "Извлеки рецепт с этого фото (ингредиенты с граммовками и пошаговое приготовление)."
+    if clean_text:
+        prompt += f"\nПодпись пользователя: {clean_text}"
+    res = await client.complete_json(
+        _RECIPE_IMPORT_SYSTEM_PROMPT,
+        prompt,
+        temperature=0.1,
+        max_tokens=1800,
+        image_data_urls=[data_url],
+    )
+    recipe = (
+        _normalize_ai_recipe(res.data, profile=profile, eff_slot="lunch", source="photo_import")
+        if res.ok and isinstance(res.data, dict)
+        else None
+    )
+    return {
+        "ok": recipe is not None,
+        "recipe": recipe,
+        "source": "photo_import",
+        "source_label": "Импорт с фото",
+        "used_llm": True,
+        "error": None if recipe else (res.error or "vision_parse_failed"),
+    }
+
+
+async def _parse_recipe_from_url(
+    target_url: str,
+    *,
+    profile: str,
+    client: LLMClient,
+    fetch_url_fn=None,
+) -> Dict[str, Any]:
+    parsed_u = urllib.parse.urlparse(target_url)
+    host_lbl = (parsed_u.hostname or "").strip()
+    source_label = f"Сайт: {host_lbl}" if host_lbl else "Импорт по ссылке"
+    try:
+        if fetch_url_fn is not None:
+            if (parsed_u.scheme or "").lower() not in {"http", "https"}:
+                raise ValueError("unsafe_url")
+            fetched = fetch_url_fn(target_url)
+            if asyncio.iscoroutine(fetched):
+                fetched = await fetched
+            if isinstance(fetched, tuple):
+                page_html, final_url = str(fetched[0] or ""), str(fetched[1] or target_url)
+            else:
+                page_html, final_url = str(fetched or ""), target_url
+        else:
+            page_html, final_url = await _fetch_recipe_url_safe(target_url)
+    except ValueError:
+        return {
+            "ok": False,
+            "recipe": None,
+            "source": "url_import",
+            "source_label": source_label,
+            "used_llm": False,
+            "error": "unsafe_url",
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "recipe": None,
+            "source": "url_import",
+            "source_label": source_label,
+            "used_llm": False,
+            "error": "fetch_failed",
         }
 
-    target_url = (url or "").strip()
-    if not target_url and clean_text:
-        m_url = re.search(r"(?:https?|ftp|file)://[^\s<>\"']+", clean_text, flags=re.IGNORECASE)
-        if m_url:
-            target_url = m_url.group(0).rstrip(".,);")
+    final_host = (urllib.parse.urlparse(final_url).hostname or "").strip()
+    if final_host:
+        source_label = f"Сайт: {final_host}"
 
-    if target_url:
-        parsed_u = urllib.parse.urlparse(target_url)
-        host_lbl = (parsed_u.hostname or "").strip()
-        source_label = f"Сайт: {host_lbl}" if host_lbl else "Импорт по ссылке"
-        try:
-            if fetch_url_fn is not None:
-                if (parsed_u.scheme or "").lower() not in {"http", "https"}:
-                    raise ValueError("unsafe_url")
-                fetched = fetch_url_fn(target_url)
-                if asyncio.iscoroutine(fetched):
-                    fetched = await fetched
-                if isinstance(fetched, tuple):
-                    page_html, final_url = str(fetched[0] or ""), str(fetched[1] or target_url)
-                else:
-                    page_html, final_url = str(fetched or ""), target_url
-            else:
-                page_html, final_url = await _fetch_recipe_url_safe(target_url)
-        except ValueError:
+    jsonld_raw = _extract_jsonld_recipe(page_html)
+    if jsonld_raw:
+        norm = _normalize_ai_recipe(jsonld_raw, profile=profile, eff_slot="lunch", source="url_import")
+        if norm:
             return {
-                "ok": False,
-                "recipe": None,
+                "ok": True,
+                "recipe": norm,
                 "source": "url_import",
                 "source_label": source_label,
                 "used_llm": False,
-                "error": "unsafe_url",
-            }
-        except Exception:
-            return {
-                "ok": False,
-                "recipe": None,
-                "source": "url_import",
-                "source_label": source_label,
-                "used_llm": False,
-                "error": "fetch_failed",
+                "error": None,
             }
 
-        final_host = (urllib.parse.urlparse(final_url).hostname or "").strip()
-        if final_host:
-            source_label = f"Сайт: {final_host}"
-
-        jsonld_raw = _extract_jsonld_recipe(page_html)
-        if jsonld_raw:
-            norm = _normalize_ai_recipe(jsonld_raw, profile=profile, eff_slot="lunch", source="url_import")
+    plain = _html_to_plain_text(page_html)
+    if plain and client.is_configured():
+        res = await client.complete_json(
+            _RECIPE_IMPORT_SYSTEM_PROMPT,
+            f"Извлеки один рецепт с веб-страницы ({final_url}):\n\n{plain}",
+            temperature=0.1,
+            max_tokens=1800,
+        )
+        if res.ok and isinstance(res.data, dict):
+            norm = _normalize_ai_recipe(res.data, profile=profile, eff_slot="lunch", source="url_import")
             if norm:
                 return {
                     "ok": True,
                     "recipe": norm,
                     "source": "url_import",
                     "source_label": source_label,
-                    "used_llm": False,
+                    "used_llm": True,
                     "error": None,
                 }
 
-        plain = _html_to_plain_text(page_html)
-        if plain and client.is_configured():
-            res = await client.complete_json(
-                _RECIPE_IMPORT_SYSTEM_PROMPT,
-                f"Извлеки один рецепт с веб-страницы ({final_url}):\n\n{plain}",
-                temperature=0.1,
-                max_tokens=1800,
-            )
-            if res.ok and isinstance(res.data, dict):
-                norm = _normalize_ai_recipe(res.data, profile=profile, eff_slot="lunch", source="url_import")
-                if norm:
-                    return {
-                        "ok": True,
-                        "recipe": norm,
-                        "source": "url_import",
-                        "source_label": source_label,
-                        "used_llm": True,
-                        "error": None,
-                    }
+    offline_raw = _parse_recipe_text_offline(plain or page_html)
+    norm_off = (
+        _normalize_ai_recipe(offline_raw, profile=profile, eff_slot="lunch", source="url_import")
+        if offline_raw
+        else None
+    )
+    return {
+        "ok": norm_off is not None,
+        "recipe": norm_off,
+        "source": "url_import",
+        "source_label": source_label,
+        "used_llm": False,
+        "error": None if norm_off else "recipe_not_found",
+    }
 
-        offline_raw = _parse_recipe_text_offline(plain or page_html)
-        norm_off = (
-            _normalize_ai_recipe(offline_raw, profile=profile, eff_slot="lunch", source="url_import")
-            if offline_raw
-            else None
-        )
-        return {
-            "ok": norm_off is not None,
-            "recipe": norm_off,
-            "source": "url_import",
-            "source_label": source_label,
-            "used_llm": False,
-            "error": None if norm_off else "recipe_not_found",
-        }
 
+async def _parse_recipe_from_text(
+    clean_text: str,
+    *,
+    profile: str,
+    client: LLMClient,
+) -> Dict[str, Any]:
     if not clean_text:
         return {
             "ok": False,
@@ -4127,3 +4398,43 @@ async def parse_recipe_from_input(
         "used_llm": False,
         "error": None if norm_off else "recipe_not_found",
     }
+
+
+async def parse_recipe_from_input(
+    raw_text: str = "",
+    *,
+    image_bytes: Optional[bytes] = None,
+    image_mime: str = "image/jpeg",
+    url: str = "",
+    profile: str = "omnivore",
+    llm_client_instance: Optional[LLMClient] = None,
+    fetch_url_fn=None,
+) -> Dict[str, Any]:
+    """Импортировать рецепт из фото (Vision LLM), ссылки (JSON-LD/HTML) или текста."""
+    clean_text = (raw_text or "").strip()
+    client = llm_client_instance or default_llm_client
+
+    if image_bytes:
+        return await _parse_recipe_from_image(
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            clean_text=clean_text,
+            profile=profile,
+            client=client,
+        )
+
+    target_url = (url or "").strip()
+    if not target_url and clean_text:
+        m_url = _URL_EXTRACT_RE.search(clean_text)
+        if m_url:
+            target_url = m_url.group(0).rstrip(".,);")
+
+    if target_url:
+        return await _parse_recipe_from_url(
+            target_url,
+            profile=profile,
+            client=client,
+            fetch_url_fn=fetch_url_fn,
+        )
+
+    return await _parse_recipe_from_text(clean_text, profile=profile, client=client)

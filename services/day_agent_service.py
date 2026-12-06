@@ -50,13 +50,16 @@ PACE_LABELS: Dict[str, str] = {
 }
 
 
-def _to_min(hhmm: str | datetime.time | None, default: int = 9 * 60) -> int:
+def hhmm_to_minutes(hhmm: str | datetime.time | None, default: int = 9 * 60) -> int:
     if isinstance(hhmm, datetime.time):
         return hhmm.hour * 60 + hhmm.minute
     parsed = parse_hhmm(str(hhmm or "").strip())
     if parsed:
         return parsed.hour * 60 + parsed.minute
     return default
+
+
+_to_min = hhmm_to_minutes
 
 
 def _from_min(total_min: int) -> str:
@@ -159,80 +162,34 @@ def _round_up_5(minutes: int) -> int:
     return int(minutes) if rem == 0 else int(minutes) + (5 - rem)
 
 
-async def build_day_schedule(
-    db,
-    user: Dict[str, Any],
+def _collect_fixed_events_and_blocks(
+    sched_blocks: Sequence[Dict[str, Any]],
+    unified_events: Sequence[Dict[str, Any]],
     *,
-    local_date: Optional[str] = None,
-    now_utc: Optional[datetime.datetime] = None,
-    force_rebuild: bool = False,
-    preserve_done: bool = True,
-) -> Dict[str, Any]:
-    """Собрать или вернуть актуальный тайм-блокированный график дня пользователя."""
-    user = dict(user)
-    uid = int(user["id"])
-    tz = str(user.get("timezone") or "UTC")
-    now = now_utc or utc_now()
-    today_str = local_date_str(now, tz)
-    target_date = str(local_date or today_str)
-    student = str(user.get("profile_mode") or "adult").lower() == "student"
-
-    profile = await repo.get_or_create_agent_profile(db, uid)
-    existing = await repo.list_agent_blocks(db, uid, target_date)
-    if existing and not force_rebuild:
-        return {
-            "plan_date": target_date,
-            "profile": profile,
-            "blocks": existing,
-            "rebuilt": False,
-        }
-
-    wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, target_date)
-    wake_min = _to_min(wake_str, 8 * 60)
-    sleep_min = _to_min(sleep_str, 23 * 60)
-    if sleep_min <= wake_min:
-        sleep_min = 23 * 60
-
-    now_min = _now_local_min(now, tz) if target_date == today_str else wake_min
-    active_floor = max(wake_min, _round_up_5(now_min)) if (force_rebuild and preserve_done and target_date == today_str) else wake_min
-    if sleep_min - active_floor < 45:
-        active_floor = max(wake_min, sleep_min - 90)
-
-    kept_blocks: List[Dict[str, Any]] = []
-    if preserve_done:
-        kept_blocks = [b for b in existing if b.get("status") in {"done", "in_progress"}]
-
-    busy_intervals: List[Tuple[int, int]] = []
-    for kb in kept_blocks:
-        busy_intervals.append((_to_min(kb["start_time"]), _to_min(kb["end_time"])))
-
-    unified_events = await calendar_service.get_unified_events_for_date(db, uid, target_date)
-    sched_blocks = rows_to_dicts(await repo.list_schedule_blocks(db, uid))
-    weekday = datetime.date.fromisoformat(target_date).weekday()
-
+    weekday: int,
+    kept_blocks: Sequence[Dict[str, Any]],
+    kept_titles_cf: set[str],
+) -> Tuple[List[Dict[str, Any]], List[Tuple[int, int]]]:
+    busy_intervals: List[Tuple[int, int]] = [
+        (hhmm_to_minutes(kb["start_time"]), hhmm_to_minutes(kb["end_time"]))
+        for kb in kept_blocks
+    ]
     fixed_drafts: List[Dict[str, Any]] = []
     seen_event_keys: set[tuple[str, str, str]] = set()
-    kept_source_keys = {
-        (str(b.get("source_type") or ""), str(b.get("source_id") or ""))
-        for b in kept_blocks
-        if b.get("source_type") or b.get("source_id")
-    }
-    kept_titles_cf = {str(b.get("title") or "").strip().casefold() for b in kept_blocks}
 
     for blk in sched_blocks:
         wds = {int(x) for x in str(blk.get("weekdays") or "").split(",") if str(x).strip().isdigit()}
         if wds and weekday not in wds:
             continue
-        s_t = _from_min(_to_min(blk.get("start_time")))
-        e_t = _from_min(_to_min(blk.get("end_time")))
-        s_m, e_m = _to_min(s_t), _to_min(e_t)
+        s_t = _from_min(hhmm_to_minutes(blk.get("start_time")))
+        e_t = _from_min(hhmm_to_minutes(blk.get("end_time")))
+        s_m, e_m = hhmm_to_minutes(s_t), hhmm_to_minutes(e_t)
         if e_m <= s_m:
             continue
         title = str(blk.get("title") or "Фиксированный блок").strip()
-        if title.casefold() in kept_titles_cf:
-            busy_intervals.append((s_m, e_m))
-            continue
         busy_intervals.append((s_m, e_m))
+        if title.casefold() in kept_titles_cf:
+            continue
         key = (s_t, e_t, title.casefold())
         if key not in seen_event_keys:
             seen_event_keys.add(key)
@@ -251,9 +208,9 @@ async def build_day_schedule(
     for ev in unified_events:
         if ev.get("is_all_day"):
             continue
-        s_t = _from_min(_to_min(ev.get("start_time")))
-        e_t = _from_min(_to_min(ev.get("end_time")))
-        s_m, e_m = _to_min(s_t), _to_min(e_t)
+        s_t = _from_min(hhmm_to_minutes(ev.get("start_time")))
+        e_t = _from_min(hhmm_to_minutes(ev.get("end_time")))
+        s_m, e_m = hhmm_to_minutes(s_t), hhmm_to_minutes(e_t)
         if e_m <= s_m:
             continue
         title = str(ev.get("title") or "Событие").strip()
@@ -276,49 +233,76 @@ async def build_day_schedule(
                 }
             )
 
-    slots = _free_windows(active_floor, sleep_min, busy_intervals)
-    planned_drafts: List[Dict[str, Any]] = list(fixed_drafts)
+    return fixed_drafts, busy_intervals
 
-    # 1. Приёмы пищи (взрослый режим) — тянем реальные блюда из meal_plans или fallback
-    if not student:
-        meal_rows = rows_to_dicts(await repo.list_meal_plans_range(db, uid, target_date, target_date))
-        meals_by_slot = {str(r.get("meal_slot") or ""): r for r in meal_rows}
-        meal_specs = [
-            ("breakfast", "Завтрак", max(wake_min + 20, 8 * 60 + 30), 25),
-            ("lunch", "Обед", 13 * 60 + 30, 35),
-            ("dinner", "Ужин", min(sleep_min - 90, 19 * 60 + 30), 40),
-        ]
-        for slot_key, default_name, pref_m, dur in meal_specs:
-            if pref_m + 30 < active_floor:
-                continue
-            m_row = meals_by_slot.get(slot_key)
-            if m_row and m_row.get("status") == "cooked":
-                continue
-            rec_id = str((m_row or {}).get("recipe_id") or "").strip()
-            if ("meal_plan", rec_id) in kept_source_keys:
-                continue
-            dish_title = str((m_row or {}).get("title") or "").strip()
-            block_title = f"{default_name}: {dish_title}" if dish_title else f"{default_name} (подбор под холодильник)"
-            if block_title.casefold() in kept_titles_cf:
-                continue
-            alloc = _allocate_window(slots, dur, preferred_start=pref_m, min_start=active_floor)
-            if alloc:
-                s_m, e_m, slots = alloc
-                planned_drafts.append(
-                    {
-                        "start_time": _from_min(s_m),
-                        "end_time": _from_min(e_m),
-                        "duration_min": e_m - s_m,
-                        "block_kind": "meal",
-                        "title": block_title,
-                        "source_type": "meal_plan" if rec_id else "kitchen_quick",
-                        "source_id": rec_id,
-                    }
-                )
 
-    # 2. Вечерний отдых / восстановление (гарантируем перед сном)
+async def _allocate_meal_blocks(
+    db,
+    uid: int,
+    target_date: str,
+    *,
+    wake_min: int,
+    sleep_min: int,
+    active_floor: int,
+    kept_source_keys: set[tuple[str, str]],
+    kept_titles_cf: set[str],
+    slots: List[Tuple[int, int]],
+    planned_drafts: List[Dict[str, Any]],
+) -> List[Tuple[int, int]]:
+    meal_rows = rows_to_dicts(await repo.list_meal_plans_range(db, uid, target_date, target_date))
+    meals_by_slot = {str(r.get("meal_slot") or ""): r for r in meal_rows}
+    meal_specs = [
+        ("breakfast", "Завтрак", max(wake_min + 20, 8 * 60 + 30), 25),
+        ("lunch", "Обед", 13 * 60 + 30, 35),
+        ("dinner", "Ужин", min(sleep_min - 90, 19 * 60 + 30), 40),
+    ]
+    for slot_key, default_name, pref_m, dur in meal_specs:
+        if pref_m + 30 < active_floor:
+            continue
+        m_row = meals_by_slot.get(slot_key)
+        if m_row and m_row.get("status") == "cooked":
+            continue
+        rec_id = str((m_row or {}).get("recipe_id") or "").strip()
+        if ("meal_plan", rec_id) in kept_source_keys:
+            continue
+        dish_title = str((m_row or {}).get("title") or "").strip()
+        block_title = f"{default_name}: {dish_title}" if dish_title else f"{default_name} (подбор под холодильник)"
+        if block_title.casefold() in kept_titles_cf:
+            continue
+        alloc = _allocate_window(slots, dur, preferred_start=pref_m, min_start=active_floor)
+        if alloc:
+            s_m, e_m, slots = alloc
+            planned_drafts.append(
+                {
+                    "start_time": _from_min(s_m),
+                    "end_time": _from_min(e_m),
+                    "duration_min": e_m - s_m,
+                    "block_kind": "meal",
+                    "title": block_title,
+                    "source_type": "meal_plan" if rec_id else "kitchen_quick",
+                    "source_id": rec_id,
+                }
+            )
+    return slots
+
+
+async def _allocate_wellness_and_hobby_blocks(
+    db,
+    uid: int,
+    target_date: str,
+    *,
+    profile: Dict[str, Any],
+    sleep_min: int,
+    active_floor: int,
+    kept_blocks: Sequence[Dict[str, Any]],
+    slots: List[Tuple[int, int]],
+    planned_drafts: List[Dict[str, Any]],
+) -> List[Tuple[int, int]]:
+    kept_kinds = {str(b.get("block_kind")) for b in kept_blocks}
+
+    # Вечерний отдых / восстановление (гарантируем перед сном)
     rest_dur = min(30, int(profile.get("rest_block_min") or 20))
-    if "rest" not in {str(b.get("block_kind")) for b in kept_blocks}:
+    if "rest" not in kept_kinds:
         alloc_rest = _allocate_window(slots, rest_dur, preferred_start=sleep_min - rest_dur - 15, prefer_late=True)
         if alloc_rest:
             s_m, e_m, slots = alloc_rest
@@ -334,9 +318,9 @@ async def build_day_schedule(
                 }
             )
 
-    # 3. Спорт и движение (если сегодня ещё не было тренировки)
+    # Спорт и движение (если сегодня ещё не было тренировки)
     workouts_today = await repo.list_workout_logs(db, uid, limit=5, since_date=target_date)
-    if not workouts_today and "workout" not in {str(b.get("block_kind")) for b in kept_blocks}:
+    if not workouts_today and "workout" not in kept_kinds:
         pace = str(profile.get("pace") or "balanced")
         w_dur = 20 if pace == "calm" else 30
         w_title = "Короткая разминка 15м" if pace == "calm" else "Домашняя тренировка / прогулка 30м"
@@ -357,11 +341,11 @@ async def build_day_schedule(
                 }
             )
 
-    # 4. Хобби и досуг (гарантируем время на себя каждый день)
+    # Хобби и досуг (гарантируем время на себя каждый день)
     hobbies = list(profile.get("hobbies") or ["чтение", "прогулка", "музыка"])
     hobby_idx = datetime.date.fromisoformat(target_date).toordinal() % len(hobbies)
     hobby_name = hobbies[hobby_idx]
-    if "leisure" not in {str(b.get("block_kind")) for b in kept_blocks}:
+    if "leisure" not in kept_kinds:
         leisure_dur = 45 if str(profile.get("pace")) != "intense" else 30
         alloc_l = _allocate_window(slots, leisure_dur, preferred_start=min(sleep_min - 90, 20 * 60 + 15))
         if not alloc_l:
@@ -379,8 +363,23 @@ async def build_day_schedule(
                     "source_id": hobby_name,
                 }
             )
+    return slots
 
-    # 5. Главные задачи дня (day_plan_items, важные первыми)
+
+async def _allocate_plan_and_chore_blocks(
+    db,
+    uid: int,
+    target_date: str,
+    *,
+    student: bool,
+    profile: Dict[str, Any],
+    active_floor: int,
+    kept_blocks: Sequence[Dict[str, Any]],
+    kept_source_keys: set[tuple[str, str]],
+    slots: List[Tuple[int, int]],
+    planned_drafts: List[Dict[str, Any]],
+) -> List[Tuple[int, int]]:
+    # Главные задачи дня (day_plan_items, важные первыми)
     await repo.sync_overdue_day_plan_items(db, uid, target_date)
     plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid, target_date))
     open_tasks = [p for p in plan_items if not p.get("done")]
@@ -433,7 +432,7 @@ async def build_day_schedule(
                 }
             )
 
-    # 6. Бытовое регулярное дело (1 короткий слот для взрослого профиля)
+    # Бытовое регулярное дело (1 короткий слот для взрослого профиля)
     if not student and not any(b.get("block_kind") == "chore" for b in kept_blocks):
         await repo.ensure_regular_tasks(db, uid, target_date)
         reg_due = await repo.list_regular_tasks(db, uid, due_only=True, local_date=target_date, due_in_days=1)
@@ -455,6 +454,112 @@ async def build_day_schedule(
                         "source_id": rid,
                     }
                 )
+    return slots
+
+
+async def build_day_schedule(
+    db,
+    user: Dict[str, Any],
+    *,
+    local_date: Optional[str] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    force_rebuild: bool = False,
+    preserve_done: bool = True,
+) -> Dict[str, Any]:
+    """Собрать или вернуть актуальный тайм-блокированный график дня пользователя."""
+    user = dict(user)
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    today_str = local_date_str(now, tz)
+    target_date = str(local_date or today_str)
+    student = str(user.get("profile_mode") or "adult").lower() == "student"
+
+    profile = await repo.get_or_create_agent_profile(db, uid)
+    existing = await repo.list_agent_blocks(db, uid, target_date)
+    if existing and not force_rebuild:
+        return {
+            "plan_date": target_date,
+            "profile": profile,
+            "blocks": existing,
+            "rebuilt": False,
+        }
+
+    wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, target_date)
+    wake_min = hhmm_to_minutes(wake_str, 8 * 60)
+    sleep_min = hhmm_to_minutes(sleep_str, 23 * 60)
+    if sleep_min <= wake_min:
+        sleep_min = 23 * 60
+
+    now_min = _now_local_min(now, tz) if target_date == today_str else wake_min
+    active_floor = max(wake_min, _round_up_5(now_min)) if (force_rebuild and preserve_done and target_date == today_str) else wake_min
+    if sleep_min - active_floor < 45:
+        active_floor = max(wake_min, sleep_min - 90)
+
+    kept_blocks: List[Dict[str, Any]] = []
+    if preserve_done:
+        kept_blocks = [b for b in existing if b.get("status") in {"done", "in_progress"}]
+
+    kept_source_keys = {
+        (str(b.get("source_type") or ""), str(b.get("source_id") or ""))
+        for b in kept_blocks
+        if b.get("source_type") or b.get("source_id")
+    }
+    kept_titles_cf = {str(b.get("title") or "").strip().casefold() for b in kept_blocks}
+
+    unified_events = await calendar_service.get_unified_events_for_date(db, uid, target_date)
+    sched_blocks = rows_to_dicts(await repo.list_schedule_blocks(db, uid))
+    weekday = datetime.date.fromisoformat(target_date).weekday()
+
+    fixed_drafts, busy_intervals = _collect_fixed_events_and_blocks(
+        sched_blocks,
+        unified_events,
+        weekday=weekday,
+        kept_blocks=kept_blocks,
+        kept_titles_cf=kept_titles_cf,
+    )
+
+    slots = _free_windows(active_floor, sleep_min, busy_intervals)
+    planned_drafts: List[Dict[str, Any]] = list(fixed_drafts)
+
+    if not student:
+        slots = await _allocate_meal_blocks(
+            db,
+            uid,
+            target_date,
+            wake_min=wake_min,
+            sleep_min=sleep_min,
+            active_floor=active_floor,
+            kept_source_keys=kept_source_keys,
+            kept_titles_cf=kept_titles_cf,
+            slots=slots,
+            planned_drafts=planned_drafts,
+        )
+
+    slots = await _allocate_wellness_and_hobby_blocks(
+        db,
+        uid,
+        target_date,
+        profile=profile,
+        sleep_min=sleep_min,
+        active_floor=active_floor,
+        kept_blocks=kept_blocks,
+        slots=slots,
+        planned_drafts=planned_drafts,
+    )
+
+    await _allocate_plan_and_chore_blocks(
+        db,
+        uid,
+        target_date,
+        student=student,
+        profile=profile,
+        active_floor=active_floor,
+        kept_blocks=kept_blocks,
+        kept_source_keys=kept_source_keys,
+        slots=slots,
+        planned_drafts=planned_drafts,
+    )
 
     planned_drafts.sort(key=lambda b: (b["start_time"], b["end_time"]))
     for idx, d in enumerate(planned_drafts):

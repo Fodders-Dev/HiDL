@@ -77,6 +77,14 @@ SHORT_WEEKDAYS = {
     "вс": 6,
 }
 
+_WEEKDAY_STEM_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
+    (wd, re.compile(rf"\b{stem}\w*\b")) for stem, wd in WEEKDAY_STEMS.items()
+)
+
+_SHORT_WEEKDAY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
+    (wd, re.compile(rf"\b(?:в|во|на)\s+{short_wd}\b")) for short_wd, wd in SHORT_WEEKDAYS.items()
+)
+
 _IDEA_GUARDRAIL_RE = re.compile(
     r"(?iu)(?:\bкогда-?нибудь\b|\bхочу\s+когда-?нибудь\b|\bмечтаю\b|"
     r"\bпридумал[аи]?\s+иде\w*|\bиде[яюией]\b|\bзадумк\w*|\bбыло\s+бы\s+круто\b|"
@@ -168,17 +176,24 @@ def is_sick_signal(text: str) -> bool:
     return bool(_SICK_SIGNAL_RE.search(clean))
 
 
+_EXPLICIT_RECIPE_START_RE = re.compile(r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\b")
+_RECIPE_INGREDIENTS_LINE_RE = re.compile(r"(?im)^\s*(?:ингредиент\w*|понадобится|состав|продукты)\b")
+_RECIPE_STEPS_LINE_RE = re.compile(
+    r"(?im)^\s*(?:приготовлен\w*|шаг[иа]?|инструкц\w*|способ(?:\s+приготовления)?)\b"
+)
+
+
 def is_explicit_recipe_capture(text: str) -> bool:
     """Проверить, просит ли пользователь сохранить структурированный рецепт."""
     clean = (text or "").strip()
     if not clean:
         return False
     low = clean.casefold()
-    if re.match(r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\b", low) and len(clean) >= 60:
+    if _EXPLICIT_RECIPE_START_RE.match(low) and len(clean) >= 60:
         return True
     if len(clean) >= 150 and not clean.rstrip().endswith("?"):
-        has_ing = bool(re.search(r"(?im)^\s*(?:ингредиент\w*|понадобится|состав|продукты)\b", clean))
-        has_steps = bool(re.search(r"(?im)^\s*(?:приготовлен\w*|шаг[иа]?|инструкц\w*|способ(?:\s+приготовления)?)\b", clean))
+        has_ing = bool(_RECIPE_INGREDIENTS_LINE_RE.search(clean))
+        has_steps = bool(_RECIPE_STEPS_LINE_RE.search(clean))
         if has_ing and has_steps:
             return True
     return False
@@ -381,17 +396,42 @@ def _to_local_now(now_utc: datetime.datetime, tz_str: str) -> datetime.datetime:
     return utc_dt.astimezone(tzinfo_from_string(tz_str))
 
 
+_REL_HALF_HOUR_RE = re.compile(r"\bчерез\s+полчас\w*\b")
+_REL_MINUTES_RE = re.compile(r"через\s+(\d+)\s*(мин\w*|м)\b")
+_REL_HOURS_RE = re.compile(r"через\s+(\d+)\s*(час\w*|ч)\b")
+_REL_ONE_HOUR_RE = re.compile(r"\bчерез\s+час\b")
+
+_DATE_IN_DAYS_RE = re.compile(r"через\s+(\d+)\s*(?:день|дня|дней|дн|суток)\b")
+_DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_DATE_DMY_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
+_DATE_DM_RE = re.compile(r"(?<![вк]\s)\b(\d{1,2})\.(\d{1,2})\b(?!\.\d)")
+
+_TIME_COLON_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_TIME_PREP_DOT_RE = re.compile(r"\b(?:в|на|к)\s*(\d{1,2})\.(\d{2})\b")
+_TIME_HOURS_MIN_RE = re.compile(r"\b(\d{1,2})\s*(?:час\w*|ч)\s+(\d{1,2})(?:\s*мин\w*)?\b")
+_TIME_QUALIFIER_RE = re.compile(r"(?:\b(?:в|на|к)\s*)?(\d{1,2})\s*(?:час\w*\s*)?(утра|дня|вечера|ночи)\b")
+_TIME_BARE_PREP_RE = re.compile(
+    r"(?<!через\s)\b(?:в|на|к)\s*(\d{1,2})(?:\s*час\w*)?(?!\s*(?:[:.]\d|\d|мин|дн|раз|шт|₽|руб))"
+)
+_TIME_STANDALONE_HOUR_RE = re.compile(r"^\s*(\d{1,2})\s*$")
+_PART_MORNING_RE = re.compile(r"\bутр(?:ом|а)\b")
+_PART_DAY_RE = re.compile(r"\bдн(?:ём|ем)\b")
+_PART_EVENING_RE = re.compile(r"\bвечер(?:ом|а)\b")
+_PART_NIGHT_RE = re.compile(r"\bночь(?:ю)?\b")
+_EXPLICIT_CAL_DATE_RE = re.compile(r"\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b|\b\d{4}-\d{2}-\d{2}\b")
+
+
 def _extract_relative_delta(src: str) -> Optional[datetime.timedelta]:
     txt = src.lower()
-    if re.search(r"\bчерез\s+полчас\w*\b", txt):
+    if _REL_HALF_HOUR_RE.search(txt):
         return datetime.timedelta(minutes=30)
-    m = re.search(r"через\s+(\d+)\s*(мин\w*|м)\b", txt)
+    m = _REL_MINUTES_RE.search(txt)
     if m:
         return datetime.timedelta(minutes=int(m.group(1)))
-    m = re.search(r"через\s+(\d+)\s*(час\w*|ч)\b", txt)
+    m = _REL_HOURS_RE.search(txt)
     if m:
         return datetime.timedelta(hours=int(m.group(1)))
-    if re.search(r"\bчерез\s+час\b", txt):
+    if _REL_ONE_HOUR_RE.search(txt):
         return datetime.timedelta(hours=1)
     return None
 
@@ -405,18 +445,18 @@ def _extract_date_from_text(src: str, local_today: datetime.date) -> Optional[da
     if "сегодня" in txt:
         return local_today
 
-    m_days = re.search(r"через\s+(\d+)\s*(?:день|дня|дней|дн|суток)\b", txt)
+    m_days = _DATE_IN_DAYS_RE.search(txt)
     if m_days:
         return local_today + datetime.timedelta(days=int(m_days.group(1)))
 
-    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", txt)
+    m_iso = _DATE_ISO_RE.search(txt)
     if m_iso:
         try:
             return datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
         except ValueError:
             pass
 
-    m_dmy = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", txt)
+    m_dmy = _DATE_DMY_RE.search(txt)
     if m_dmy:
         try:
             return datetime.date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
@@ -450,7 +490,7 @@ def _extract_date_from_text(src: str, local_today: datetime.date) -> Optional[da
                         return cand
 
     # DD.MM without year (ignore HH.MM preceded by "в"/"на")
-    for m_dm in re.finditer(r"(?<![вк]\s)\b(\d{1,2})\.(\d{1,2})\b(?!\.\d)", txt):
+    for m_dm in _DATE_DM_RE.finditer(txt):
         dd, mm = int(m_dm.group(1)), int(m_dm.group(2))
         if 1 <= mm <= 12 and 1 <= dd <= 31:
             try:
@@ -464,15 +504,15 @@ def _extract_date_from_text(src: str, local_today: datetime.date) -> Optional[da
                     continue
             return cand
 
-    for stem, wd in WEEKDAY_STEMS.items():
-        if re.search(rf"\b{stem}\w*\b", txt):
+    for wd, stem_re in _WEEKDAY_STEM_PATTERNS:
+        if stem_re.search(txt):
             delta = (wd - local_today.weekday()) % 7
             if delta == 0:
                 delta = 7
             return local_today + datetime.timedelta(days=delta)
 
-    for short_wd, wd in SHORT_WEEKDAYS.items():
-        if re.search(rf"\b(?:в|во|на)\s+{short_wd}\b", txt):
+    for wd, short_re in _SHORT_WEEKDAY_PATTERNS:
+        if short_re.search(txt):
             delta = (wd - local_today.weekday()) % 7
             if delta == 0:
                 delta = 7
@@ -488,26 +528,23 @@ def _extract_time_from_text(
     txt = src.lower()
 
     # 1. Explicit HH:MM or "в/на/к HH.MM"
-    m_hhmm = re.search(r"\b(\d{1,2}):(\d{2})\b", txt)
+    m_hhmm = _TIME_COLON_RE.search(txt)
     if not m_hhmm:
-        m_hhmm = re.search(r"\b(?:в|на|к)\s*(\d{1,2})\.(\d{2})\b", txt)
+        m_hhmm = _TIME_PREP_DOT_RE.search(txt)
     if m_hhmm:
         hh, mm = int(m_hhmm.group(1)), int(m_hhmm.group(2))
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return f"{hh:02d}:{mm:02d}", [], None
 
     # 2. "12 часов 30" / "8 ч 15"
-    m_hm = re.search(r"\b(\d{1,2})\s*(?:час\w*|ч)\s+(\d{1,2})(?:\s*мин\w*)?\b", txt)
+    m_hm = _TIME_HOURS_MIN_RE.search(txt)
     if m_hm:
         hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return f"{hh:02d}:{mm:02d}", [], None
 
     # 3. "в 8 утра / в 8 вечера / в 3 дня / в 2 ночи"
-    m_qual = re.search(
-        r"(?:\b(?:в|на|к)\s*)?(\d{1,2})\s*(?:час\w*\s*)?(утра|дня|вечера|ночи)\b",
-        txt,
-    )
+    m_qual = _TIME_QUALIFIER_RE.search(txt)
     if m_qual:
         hh = int(m_qual.group(1))
         qual = m_qual.group(2)
@@ -526,10 +563,7 @@ def _extract_time_from_text(
         return "00:00", [], None
 
     # 4. Bare "в 8" / "на 10" / "к 15" (excluding "в 2 раза" or "через 8")
-    m_bare = re.search(
-        r"(?<!через\s)\b(?:в|на|к)\s*(\d{1,2})(?:\s*час\w*)?(?!\s*(?:[:.]\d|\d|мин|дн|раз|шт|₽|руб))",
-        txt,
-    )
+    m_bare = _TIME_BARE_PREP_RE.search(txt)
     if m_bare:
         hh = int(m_bare.group(1))
         if hh == 0 or 12 <= hh <= 23:
@@ -538,7 +572,7 @@ def _extract_time_from_text(
             return None, [f"{hh:02d}:00", f"{hh + 12:02d}:00"], None
 
     # 5. Standalone hour e.g. when user answers "14:00" or "8" in clarification
-    m_only = re.match(r"^\s*(\d{1,2})\s*$", txt)
+    m_only = _TIME_STANDALONE_HOUR_RE.match(txt)
     if m_only:
         hh = int(m_only.group(1))
         if hh == 0 or 12 <= hh <= 23:
@@ -547,13 +581,13 @@ def _extract_time_from_text(
             return None, [f"{hh:02d}:00", f"{hh + 12:02d}:00"], None
 
     # 6. Part of day without explicit hour
-    if re.search(r"\bутр(?:ом|а)\b", txt):
+    if _PART_MORNING_RE.search(txt):
         return None, [], "morning"
-    if re.search(r"\bдн(?:ём|ем)\b", txt):
+    if _PART_DAY_RE.search(txt):
         return None, [], "day"
-    if re.search(r"\bвечер(?:ом|а)\b", txt):
+    if _PART_EVENING_RE.search(txt):
         return None, [], "evening"
-    if re.search(r"\bночь(?:ю)?\b", txt):
+    if _PART_NIGHT_RE.search(txt):
         return None, [], "night"
 
     return None, [], None
@@ -586,7 +620,7 @@ def resolve_temporal_expression(
     # 2. Vague wording check on raw fragment
     has_vague = bool(_VAGUE_WHEN_RE.search(raw_lower))
     has_explicit_cal = bool(
-        re.search(r"\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b|\b\d{4}-\d{2}-\d{2}\b", raw_lower)
+        _EXPLICIT_CAL_DATE_RE.search(raw_lower)
         or _RU_MONTH_DATE_RE.search(raw_lower)
     )
     if has_vague and not has_explicit_cal:
@@ -670,8 +704,34 @@ def resolve_temporal_expression(
     )
 
 
+_MULTISPACE_RE = re.compile(r"\s+")
+_CONSONANT_YU_RE = re.compile(r"[бвгджзклмнпрстфхцчшщ]ю$")
+_BUY_VERB_RE = re.compile(r"(?iu)\b(?:купить|докупить|покупать)\b")
+_SHOPPING_TITLE_STRIP_RES = (
+    re.compile(r"(?iu)^(?:у\s+нас\s+)?(?:дома\s+)?(?:совсем\s+)?(?:уже\s+)?(?:закончил(?:ся|ась|ись|ось)|кончил(?:ся|ась|ись|ось))\s+"),
+    re.compile(r"(?iu)^(?:дома\s+)?(?:надо|нужно|пора)\s+(?:бы\s+)?(?:купить|докупить)\s+"),
+    re.compile(r"(?iu)^(?:добавь\s+в\s+(?:список\s+)?покупки?\s+)"),
+    re.compile(r"(?iu)^(?:купить|докупить)\s+"),
+    re.compile(r"(?iu)\b(?:дома|в\s+холодильнике)\b"),
+)
+_SHOPPING_QTY_STRIP_RE = re.compile(
+    r"(?iu)\b(?:\d+(?:[.,]\d+)?\s*(?:пач\w*|уп\w*|банк\w*|шт\w*|кг|г|гр|л|мл)\.?|"
+    r"половин\w*\s+упаковк\w*|полпачки|пачк[ауи]|банк[ауи])\b"
+)
+_HALF_PACK_RE = re.compile(r"полпачк|половин\w*\s+упаковк|пол\s+пачк")
+_HALF_JAR_RE = re.compile(r"полбанк")
+_SHOPPING_QTY_UNIT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(пач\w*|уп\w*|банк\w*|шт\w*|кг|мл|л|гр|г)\b")
+_WORD_PACK_RE = re.compile(r"\bпачк[ауи]\b")
+_WORD_JAR_RE = re.compile(r"\bбанк[ауи]\b")
+_WORD_UP_RE = re.compile(r"\bупаковк[ауи]\b")
+_TASK_TITLE_STRIP_RES = (
+    re.compile(r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:сегодня\s+)?(?:надо|нужно|необходимо|не\s+забыть|добавь\s+в\s+план)\s+"),
+    re.compile(r"(?iu)^(?:надо|нужно)\s+"),
+)
+
+
 def _capitalize_first(text: str) -> str:
-    clean = re.sub(r"\s+", " ", (text or "").strip(" ,.;:-"))
+    clean = _MULTISPACE_RE.sub(" ", (text or "").strip(" ,.;:-"))
     if not clean:
         return ""
     return clean[0].upper() + clean[1:]
@@ -693,7 +753,7 @@ def _nominative_shopping_phrase(phrase: str) -> str:
             out.append(w[:-2] + "яя")
         elif lw.endswith("у"):
             out.append(w[:-1] + "а")
-        elif re.search(r"[бвгджзклмнпрстфхцчшщ]ю$", lw):
+        elif _CONSONANT_YU_RE.search(lw):
             out.append(w[:-1] + "я")
         else:
             out.append(w)
@@ -702,23 +762,11 @@ def _nominative_shopping_phrase(phrase: str) -> str:
 
 def _clean_shopping_title(raw: str) -> str:
     txt = (raw or "").strip()
-    had_buy_verb = bool(re.search(r"(?iu)\b(?:купить|докупить|покупать)\b", txt))
-    patterns = [
-        r"(?iu)^(?:у\s+нас\s+)?(?:дома\s+)?(?:совсем\s+)?(?:уже\s+)?(?:закончил(?:ся|ась|ись|ось)|кончил(?:ся|ась|ись|ось))\s+",
-        r"(?iu)^(?:дома\s+)?(?:надо|нужно|пора)\s+(?:бы\s+)?(?:купить|докупить)\s+",
-        r"(?iu)^(?:добавь\s+в\s+(?:список\s+)?покупки?\s+)",
-        r"(?iu)^(?:купить|докупить)\s+",
-        r"(?iu)\b(?:дома|в\s+холодильнике)\b",
-    ]
-    for pat in patterns:
-        txt = re.sub(pat, " ", txt)
+    had_buy_verb = bool(_BUY_VERB_RE.search(txt))
+    for pat in _SHOPPING_TITLE_STRIP_RES:
+        txt = pat.sub(" ", txt)
     # Strip quantity words at start or end like "2 пачки", "полпачки", "1 банка"
-    txt = re.sub(
-        r"(?iu)\b(?:\d+(?:[.,]\d+)?\s*(?:пач\w*|уп\w*|банк\w*|шт\w*|кг|г|гр|л|мл)\.?|"
-        r"половин\w*\s+упаковк\w*|полпачки|пачк[ауи]|банк[ауи])\b",
-        " ",
-        txt,
-    )
+    txt = _SHOPPING_QTY_STRIP_RE.sub(" ", txt)
     cleaned = _capitalize_first(txt)
     if cleaned and had_buy_verb:
         cleaned = _capitalize_first(_nominative_shopping_phrase(cleaned))
@@ -727,14 +775,11 @@ def _clean_shopping_title(raw: str) -> str:
 
 def _extract_shopping_qty_unit(raw: str) -> tuple[float, str]:
     txt = (raw or "").lower()
-    if re.search(r"полпачк|половин\w*\s+упаковк|пол\s+пачк", txt):
+    if _HALF_PACK_RE.search(txt):
         return 0.5, "уп"
-    if re.search(r"полбанк", txt):
+    if _HALF_JAR_RE.search(txt):
         return 0.5, "банк"
-    m = re.search(
-        r"(\d+(?:[.,]\d+)?)\s*(пач\w*|уп\w*|банк\w*|шт\w*|кг|мл|л|гр|г)\b",
-        txt,
-    )
+    m = _SHOPPING_QTY_UNIT_RE.search(txt)
     if m:
         qty = float(m.group(1).replace(",", "."))
         u_raw = m.group(2)
@@ -751,23 +796,19 @@ def _extract_shopping_qty_unit(raw: str) -> tuple[float, str]:
         else:
             unit = "шт"
         return qty, unit
-    if re.search(r"\bпачк[ауи]\b", txt):
+    if _WORD_PACK_RE.search(txt):
         return 1.0, "пач"
-    if re.search(r"\bбанк[ауи]\b", txt):
+    if _WORD_JAR_RE.search(txt):
         return 1.0, "банк"
-    if re.search(r"\bупаковк[ауи]\b", txt):
+    if _WORD_UP_RE.search(txt):
         return 1.0, "уп"
     return 1.0, "шт"
 
 
 def _clean_task_title(raw: str) -> str:
     txt = (raw or "").strip()
-    patterns = [
-        r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:сегодня\s+)?(?:надо|нужно|необходимо|не\s+забыть|добавь\s+в\s+план)\s+",
-        r"(?iu)^(?:надо|нужно)\s+",
-    ]
-    for pat in patterns:
-        txt = re.sub(pat, "", txt).strip()
+    for pat in _TASK_TITLE_STRIP_RES:
+        txt = pat.sub("", txt).strip()
     return _capitalize_first(txt) or _capitalize_first(raw)
 
 
@@ -854,9 +895,42 @@ _PULSE_LOG_RULES = (
 )
 
 
+_PANTRY_LOCATION_STRIP_RE = re.compile(
+    r"(?iu)\b(?:в\s+холодильник\w*|из\s+холодильник\w*|из\s+кладовк\w*|дома|сегодня|уже)\b"
+)
+_COMMA_OR_AND_SPLIT_RE = re.compile(r",|\s+и\s+")
+_HHMM_EXTRACT_RE = re.compile(r"(\d{1,2})\s*[:.]\s*(\d{2})")
+_IDEA_PREFIX_1_RE = re.compile(r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:придумал[аи]?\s+)")
+_IDEA_PREFIX_2_RE = re.compile(r"(?iu)^(?:а\s+)?(?:ещё\s+)?иде[яю]\b(?:\s*[:\-–—]\s*|\s+)(?=\S)")
+_IDEA_PREFIX_3_RE = re.compile(r"(?iu)^(?:хочу\s+когда-?нибудь\s+|когда-?нибудь\s+хочу\s+|когда-?нибудь\s+)")
+_IDEA_ACCUSATIVE_START_RE = re.compile(r"(?iu)^идею\b")
+_SHOPPING_REMOVE_STRIP_RES = (
+    re.compile(r"(?iu)\bиз\s+(?:списка\s+)?покупок\b"),
+    re.compile(r"(?iu)\bв\s+списке\s+покупок\b"),
+    re.compile(r"(?iu)\bне\s+(?:надо|нужно)\s+(?:покупать|брать)\b"),
+    re.compile(r"(?iu)\b(?:уже\s+)?наш(?:ёл|елся|лась|лось|лись)\b"),
+    re.compile(r"(?iu)\b(?:пожалуйста\s+)?(?:убер[иь]|удал[иь]|убрать|удалить|вычеркн[иь]|вычеркнуть)\b"),
+    re.compile(r"(?iu)\b(?:не|нет|кстати|её|его|их|это|уже)\b"),
+)
+_EXPENSE_BUY_FOR_RE = re.compile(r"(?iu)\bкупил[аи]?\s+(.+?)\s+за\s+(\d+(?:[.,]\d+)?)")
+_EXPENSE_TIME_STOPWORDS_RE = re.compile(r"(?iu)\b(?:уже|сегодня|вчера|там)\b")
+_EXPENSE_AMOUNT_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+_EXPENSE_CAT_PREP_RE = re.compile(r"(?iu)\b(?:на|за)\s+([а-яёa-z0-9-]+)")
+_ALPHA_WORD_RE = re.compile(r"[а-яёa-z]+")
+_REMINDER_TITLE_STRIP_RES = (
+    re.compile(r"(?iu)^(?:пожалуйста\s+)?(?:напомни(?:\s+мне)?|поставь\s+напоминание|сделай\s+напоминание)\s*"),
+    re.compile(r"(?iu)\b(?:сегодня|завтра|послезавтра|потом|позже|утром|днём|вечером|ночью)\b"),
+    re.compile(r"(?iu)\bчерез\s+\d+\s*(?:мин\w*|час\w*|ч|дн\w*|день|дня|дней)\b"),
+    re.compile(r"(?iu)\b(?:в|во|на)\s+(?:понедель\w*|вторник\w*|сред\w*|четвер\w*|пятниц\w*|суббот\w*|воскрес\w*)\b"),
+    re.compile(r"(?iu)\b(?:в|на|к)\s*\d{1,2}\s*[:.]\s*\d{2}\b"),
+    re.compile(r"(?iu)\b(?:в|на|к)\s*\d{1,2}(?:\s*час\w*)?(?:\s*(?:утра|дня|вечера|ночи))?\b"),
+    re.compile(r"(?iu)\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b"),
+)
+
+
 def _split_pantry_products(tail: str) -> list[str]:
-    clean = re.sub(r"(?iu)\b(?:в\s+холодильник\w*|из\s+холодильник\w*|из\s+кладовк\w*|дома|сегодня|уже)\b", " ", tail or "")
-    parts = re.split(r",|\s+и\s+", clean)
+    clean = _PANTRY_LOCATION_STRIP_RE.sub(" ", tail or "")
+    parts = _COMMA_OR_AND_SPLIT_RE.split(clean)
     out: list[str] = []
     for p in parts:
         cand = _capitalize_first(_nominative_shopping_phrase(p.strip()))
@@ -866,7 +940,7 @@ def _split_pantry_products(tail: str) -> list[str]:
 
 
 def _extract_bedtime_hhmm(raw: str) -> Optional[str]:
-    m = re.search(r"(\d{1,2})\s*[:.]\s*(\d{2})", raw or "")
+    m = _HHMM_EXTRACT_RE.search(raw or "")
     if not m:
         return None
     hh = int(m.group(1))
@@ -878,10 +952,10 @@ def _extract_bedtime_hhmm(raw: str) -> Optional[str]:
 
 def _clean_idea_title(raw: str) -> str:
     txt = (raw or "").strip()
-    txt = re.sub(r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:придумал[аи]?\s+)", "", txt).strip()
-    txt = re.sub(r"(?iu)^(?:а\s+)?(?:ещё\s+)?иде[яю]\b(?:\s*[:\-–—]\s*|\s+)(?=\S)", "", txt).strip()
-    txt = re.sub(r"(?iu)^(?:хочу\s+когда-?нибудь\s+|когда-?нибудь\s+хочу\s+|когда-?нибудь\s+)", "", txt).strip()
-    txt = re.sub(r"(?iu)^идею\b", "Идея", txt)
+    txt = _IDEA_PREFIX_1_RE.sub("", txt).strip()
+    txt = _IDEA_PREFIX_2_RE.sub("", txt).strip()
+    txt = _IDEA_PREFIX_3_RE.sub("", txt).strip()
+    txt = _IDEA_ACCUSATIVE_START_RE.sub("Идея", txt)
     return _capitalize_first(txt) or _capitalize_first(raw)
 
 
@@ -890,7 +964,7 @@ def _split_shopping_items(clause: str) -> list[str]:
     cleaned = _clean_shopping_title(clause)
     if not cleaned:
         return []
-    parts = [p.strip(" ,.;") for p in re.split(r",|\s+и\s+", cleaned) if p.strip(" ,.;")]
+    parts = [p.strip(" ,.;") for p in _COMMA_OR_AND_SPLIT_RE.split(cleaned) if p.strip(" ,.;")]
     if len(parts) <= 1:
         return [cleaned]
     if all(1 <= len(p.split()) <= 4 for p in parts):
@@ -900,36 +974,28 @@ def _split_shopping_items(clause: str) -> list[str]:
 
 def _clean_shopping_remove_title(raw: str) -> str:
     txt = (raw or "").strip()
-    patterns = [
-        r"(?iu)\bиз\s+(?:списка\s+)?покупок\b",
-        r"(?iu)\bв\s+списке\s+покупок\b",
-        r"(?iu)\bне\s+(?:надо|нужно)\s+(?:покупать|брать)\b",
-        r"(?iu)\b(?:уже\s+)?наш(?:ёл|елся|лась|лось|лись)\b",
-        r"(?iu)\b(?:пожалуйста\s+)?(?:убер[иь]|удал[иь]|убрать|удалить|вычеркн[иь]|вычеркнуть)\b",
-        r"(?iu)\b(?:не|нет|кстати|её|его|их|это|уже)\b",
-    ]
-    for pat in patterns:
-        txt = re.sub(pat, " ", txt)
+    for pat in _SHOPPING_REMOVE_STRIP_RES:
+        txt = pat.sub(" ", txt)
     cleaned = _capitalize_first(txt)
     return cleaned or _capitalize_first(raw)
 
 
 def _extract_expense_details(raw: str) -> tuple[float, str, str]:
     txt = (raw or "").strip()
-    m_buy = re.search(r"(?iu)\bкупил[аи]?\s+(.+?)\s+за\s+(\d+(?:[.,]\d+)?)", txt)
+    m_buy = _EXPENSE_BUY_FOR_RE.search(txt)
     if m_buy:
         amount = float(m_buy.group(2).replace(",", "."))
-        cat_raw = re.sub(r"(?iu)\b(?:уже|сегодня|вчера|там)\b", " ", m_buy.group(1))
-        cat = re.sub(r"\s+", " ", cat_raw).strip(" ,.;:-").lower() or "другое"
+        cat_raw = _EXPENSE_TIME_STOPWORDS_RE.sub(" ", m_buy.group(1))
+        cat = _MULTISPACE_RE.sub(" ", cat_raw).strip(" ,.;:-").lower() or "другое"
         return amount, cat, _capitalize_first(cat)
 
-    m_num = re.search(r"(\d+(?:[.,]\d+)?)", txt)
+    m_num = _EXPENSE_AMOUNT_RE.search(txt)
     if not m_num:
         return 0.0, "другое", _capitalize_first(txt)
     amount = float(m_num.group(1).replace(",", "."))
 
     cat = ""
-    m_for = re.search(r"(?iu)\b(?:на|за)\s+([а-яёa-z0-9-]+)", txt)
+    m_for = _EXPENSE_CAT_PREP_RE.search(txt)
     if m_for:
         cand = m_for.group(1).strip().lower()
         if cand not in {"руб", "рубля", "рублей", "р"}:
@@ -940,7 +1006,7 @@ def _extract_expense_details(raw: str) -> tuple[float, str, str]:
             "отдал", "отдала", "заплатил", "заплатила", "купил", "купила",
             "руб", "рубля", "рублей", "р", "на", "за", "в", "сегодня", "вчера",
         }
-        for tok in re.findall(r"[а-яёa-z]+", txt.lower()):
+        for tok in _ALPHA_WORD_RE.findall(txt.lower()):
             if tok not in skip and len(tok) > 1:
                 cat = tok
                 break
@@ -950,17 +1016,8 @@ def _extract_expense_details(raw: str) -> tuple[float, str, str]:
 
 def _clean_reminder_title(raw: str, resolved_time: Optional[str]) -> str:
     txt = (raw or "").strip()
-    patterns = [
-        r"(?iu)^(?:пожалуйста\s+)?(?:напомни(?:\s+мне)?|поставь\s+напоминание|сделай\s+напоминание)\s*",
-        r"(?iu)\b(?:сегодня|завтра|послезавтра|потом|позже|утром|днём|вечером|ночью)\b",
-        r"(?iu)\bчерез\s+\d+\s*(?:мин\w*|час\w*|ч|дн\w*|день|дня|дней)\b",
-        r"(?iu)\b(?:в|во|на)\s+(?:понедель\w*|вторник\w*|сред\w*|четвер\w*|пятниц\w*|суббот\w*|воскрес\w*)\b",
-        r"(?iu)\b(?:в|на|к)\s*\d{1,2}\s*[:.]\s*\d{2}\b",
-        r"(?iu)\b(?:в|на|к)\s*\d{1,2}(?:\s*час\w*)?(?:\s*(?:утра|дня|вечера|ночи))?\b",
-        r"(?iu)\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b",
-    ]
-    for pat in patterns:
-        txt = re.sub(pat, " ", txt)
+    for pat in _REMINDER_TITLE_STRIP_RES:
+        txt = pat.sub(" ", txt)
     if resolved_time:
         txt = txt.replace(resolved_time, " ")
     return _capitalize_first(txt) or "Напоминание"
@@ -988,11 +1045,30 @@ _QUERY_CALENDAR_RE = re.compile(
 )
 
 
+_TIME_RANGE_RE = re.compile(
+    r"(?iu)(?:с\s*)?(\d{1,2})\s*[:.]\s*(\d{2})\s*(?:-|–|—|\bдо\b)\s*(\d{1,2})\s*[:.]\s*(\d{2})"
+)
+_DUR_15H_RE = re.compile(r"\b(?:на\s+)?полтора\s+часа\b|\b1[.,]5\s*час")
+_DUR_HALF_H_RE = re.compile(r"\b(?:на\s+)?полчаса\b")
+_DUR_HOURS_RE = re.compile(r"\bна\s+(\d+(?:[.,]\d+)?)\s*(?:час\w*|ч)\b")
+_DUR_ONE_HOUR_RE = re.compile(r"\bна\s+(?:один\s+)?час\b")
+_DUR_MIN_RE = re.compile(r"\bна\s+(\d+)\s*(?:мин\w*|м)\b")
+_CAL_EVENT_STRIP_RES = (
+    re.compile(r"(?iu)^(?:пожалуйста\s+)?(?:запиш[иь]|добав[иь]|постав[иь]|внес[иь]|занес[иь]|сохран[иь])(?:\s+мне)?\s+"),
+    re.compile(r"(?iu)\bв\s+(?:google\s+|гугл\s+)?календар\w*\b"),
+    re.compile(r"(?iu)\b(?:сегодня|завтра|послезавтра|потом|позже|утром|днём|вечером|ночью)\b"),
+    re.compile(r"(?iu)\b(?:в|во)\s+(?:понедель\w*|вторник\w*|сред\w*|четвер\w*|пятниц\w*|суббот\w*|воскрес\w*)\b"),
+    re.compile(r"(?iu)\b(?:с\s*)?\d{1,2}\s*[:.]\s*\d{2}\s*(?:-|–|—|\bдо\b)\s*\d{1,2}\s*[:.]\s*\d{2}\b"),
+    re.compile(r"(?iu)\b(?:в|на|к)\s*\d{1,2}\s*[:.]\s*\d{2}\b"),
+    re.compile(r"(?iu)\b(?:в|на|к)\s*\d{1,2}(?:\s*час\w*)?(?:\s*(?:утра|дня|вечера|ночи))?\b"),
+    re.compile(r"(?iu)\bна\s+(?:полтора\s+часа|полчаса|(?:один\s+)?час|\d+(?:[.,]\d+)?\s*(?:час\w*|ч|мин\w*|м))\b"),
+    re.compile(r"(?iu)\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b"),
+)
+_PRIMARY_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?!\d)|[!?\n;]+")
+
+
 def _extract_time_range(raw: str) -> Optional[tuple[str, str, int]]:
-    m = re.search(
-        r"(?iu)(?:с\s*)?(\d{1,2})\s*[:.]\s*(\d{2})\s*(?:-|–|—|\bдо\b)\s*(\d{1,2})\s*[:.]\s*(\d{2})",
-        raw or "",
-    )
+    m = _TIME_RANGE_RE.search(raw or "")
     if not m:
         return None
     h1, m1, h2, m2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
@@ -1010,17 +1086,17 @@ def _extract_duration_minutes(raw: str, default: int = 60) -> int:
     if rng is not None:
         return rng[2]
     txt = (raw or "").lower()
-    if re.search(r"\b(?:на\s+)?полтора\s+часа\b|\b1[.,]5\s*час", txt):
+    if _DUR_15H_RE.search(txt):
         return 90
-    if re.search(r"\b(?:на\s+)?полчаса\b", txt):
+    if _DUR_HALF_H_RE.search(txt):
         return 30
-    m_hr = re.search(r"\bна\s+(\d+(?:[.,]\d+)?)\s*(?:час\w*|ч)\b", txt)
+    m_hr = _DUR_HOURS_RE.search(txt)
     if m_hr:
         val = float(m_hr.group(1).replace(",", "."))
         return max(15, min(720, int(round(val * 60))))
-    if re.search(r"\bна\s+(?:один\s+)?час\b", txt):
+    if _DUR_ONE_HOUR_RE.search(txt):
         return 60
-    m_min = re.search(r"\bна\s+(\d+)\s*(?:мин\w*|м)\b", txt)
+    m_min = _DUR_MIN_RE.search(txt)
     if m_min:
         return max(15, min(720, int(m_min.group(1))))
     return max(15, min(720, int(default or 60)))
@@ -1028,55 +1104,37 @@ def _extract_duration_minutes(raw: str, default: int = 60) -> int:
 
 def _clean_calendar_event_title(raw: str, resolved_time: Optional[str]) -> str:
     txt = (raw or "").strip()
-    patterns = [
-        r"(?iu)^(?:пожалуйста\s+)?(?:запиш[иь]|добав[иь]|постав[иь]|внес[иь]|занес[иь]|сохран[иь])(?:\s+мне)?\s+",
-        r"(?iu)\bв\s+(?:google\s+|гугл\s+)?календар\w*\b",
-        r"(?iu)\b(?:сегодня|завтра|послезавтра|потом|позже|утром|днём|вечером|ночью)\b",
-        r"(?iu)\b(?:в|во)\s+(?:понедель\w*|вторник\w*|сред\w*|четвер\w*|пятниц\w*|суббот\w*|воскрес\w*)\b",
-        r"(?iu)\b(?:с\s*)?\d{1,2}\s*[:.]\s*\d{2}\s*(?:-|–|—|\bдо\b)\s*\d{1,2}\s*[:.]\s*\d{2}\b",
-        r"(?iu)\b(?:в|на|к)\s*\d{1,2}\s*[:.]\s*\d{2}\b",
-        r"(?iu)\b(?:в|на|к)\s*\d{1,2}(?:\s*час\w*)?(?:\s*(?:утра|дня|вечера|ночи))?\b",
-        r"(?iu)\bна\s+(?:полтора\s+часа|полчаса|(?:один\s+)?час|\d+(?:[.,]\d+)?\s*(?:час\w*|ч|мин\w*|м))\b",
-        r"(?iu)\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b",
-    ]
-    for pat in patterns:
-        txt = re.sub(pat, " ", txt)
+    for pat in _CAL_EVENT_STRIP_RES:
+        txt = pat.sub(" ", txt)
     if resolved_time:
         txt = txt.replace(resolved_time, " ")
     return _capitalize_first(txt) or "Событие"
+
+
+def _try_split_compound_clauses(piece: str) -> list[str]:
+    clauses: list[str] = []
+    for sub in _SECONDARY_SPLIT_RE.split(piece):
+        for part in _AND_ACTION_SPLIT_RE.split(sub):
+            clean = part.strip(" ,")
+            if clean:
+                clauses.append(clean)
+    return clauses
 
 
 def _split_clauses(raw_text: str) -> list[str]:
     text = (raw_text or "").strip()
     if not text:
         return []
-    primary = re.split(r"(?<!\d)\.(?!\d)|[!?\n;]+", text)
     clauses: list[str] = []
-    for chunk in primary:
+    for chunk in _PRIMARY_CLAUSE_SPLIT_RE.split(text):
         piece = chunk.strip(" ,")
-        if not piece:
-            continue
-        subparts = _SECONDARY_SPLIT_RE.split(piece)
-        for sub in subparts:
-            for part in _AND_ACTION_SPLIT_RE.split(sub):
-                clean = part.strip(" ,")
-                if clean:
-                    clauses.append(clean)
+        if piece:
+            clauses.extend(_try_split_compound_clauses(piece))
     return clauses
 
 
-def _apply_guardrails(
-    item: ParsedInboxItem,
-    *,
-    now_utc: datetime.datetime,
-    tz_str: str,
-    date_hint: str = "",
-    time_hint: str = "",
-) -> ParsedInboxItem:
-    quote = (item.source_quote or item.title or "").strip()
-    kind = item.kind if item.kind in VALID_KINDS else "diary"
-
-    # Guardrail 1: wishes / future dreams / long-horizon items are NEVER today's tasks or reminders
+def _guardrail_kind_override(item: ParsedInboxItem, quote: str, kind: str) -> str:
+    """Переопределить ложные задачи/напоминания в идеи или дневник."""
     if (
         kind not in {"shopping_remove", "expense"}
         and (
@@ -1089,54 +1147,94 @@ def _apply_guardrails(
         )
         and not _REMINDER_TRIGGER_RE.search(quote)
     ):
-        kind = "idea"
         if not item.title or item.title == quote:
             item.title = _clean_idea_title(quote)
-
-    # Guardrail 2: emotional state or live status narration without explicit obligation -> diary
-    elif (
+        return "idea"
+    if (
         kind in {"task", "reminder"}
         and _DIARY_FEELING_RE.search(quote)
         and not _EXPLICIT_OBLIGATION_RE.search(quote)
     ):
-        kind = "diary"
-    elif (
+        return "diary"
+    if (
         kind == "task"
         and _STATUS_UPDATE_TASK_GUARD_RE.search(quote)
         and not _EXPLICIT_OBLIGATION_RE.search(quote)
         and not _TASK_TRIGGER_RE.search(quote)
     ):
-        kind = "diary"
+        return "diary"
+    return kind
 
-    # Guardrail 3: clean shopping title & units
+
+def _guardrail_shopping_item(item: ParsedInboxItem, quote: str) -> None:
+    qty, unit = _extract_shopping_qty_unit(quote)
+    if item.quantity == 1.0 and qty != 1.0:
+        item.quantity = qty
+    if item.unit == "шт" and unit != "шт":
+        item.unit = unit
+    if any(w in (item.title or "").lower() for w in ("закончил", "кончил", "дома", "купить")):
+        item.title = _clean_shopping_title(item.title or quote)
+    else:
+        item.title = _capitalize_first(item.title or _clean_shopping_title(quote))
+
+
+def _guardrail_shopping_remove_item(item: ParsedInboxItem, quote: str) -> None:
+    raw_title = item.title or quote
+    if any(w in raw_title.lower() for w in ("убер", "удал", "покуп", "нашл", "нашёл", "надо", "нужно")):
+        item.title = _clean_shopping_remove_title(raw_title)
+    else:
+        item.title = _capitalize_first(raw_title or _clean_shopping_remove_title(quote))
+
+
+def _guardrail_expense_item(item: ParsedInboxItem, quote: str) -> None:
+    amt, cat, exp_title = _extract_expense_details(quote)
+    if item.amount <= 0 and amt > 0:
+        item.amount = amt
+    item.category = (item.category or cat or "другое").strip().lower()
+    if not item.title or item.title.lower() == quote.lower():
+        item.title = _capitalize_first(item.category) if item.category != "другое" else exp_title
+    else:
+        item.title = _capitalize_first(item.title)
+
+
+def _guardrail_pulse_log_item(item: ParsedInboxItem, quote: str) -> str:
+    is_bare_pulse = any(pat.search(quote) for pat, _, _ in _PULSE_LOG_RULES)
+    if not is_bare_pulse and _MEAL_LOG_EXPLICIT_RE.search(quote):
+        item.category = ""
+        item.title = _capitalize_first(quote)
+        return "meal_log"
+    slot = (item.category or "").strip().lower()
+    if slot not in {"wake", "breakfast", "lunch", "dinner", "water", "teeth", "bedtime"}:
+        slot = "lunch"
+        for pat, slot_key, _ in _PULSE_LOG_RULES:
+            if pat.search(quote):
+                slot = slot_key
+                break
+    if slot == "wake" and "завтрак" in f"{item.title} {quote}".lower():
+        slot = "breakfast"
+    item.category = slot
+    item.title = _capitalize_first(item.title or quote)
+    return "pulse_log"
+
+
+def _guardrail_single_item(
+    item: ParsedInboxItem,
+    *,
+    now_utc: datetime.datetime,
+    tz_str: str,
+    date_hint: str = "",
+    time_hint: str = "",
+) -> ParsedInboxItem:
+    quote = (item.source_quote or item.title or "").strip()
+    kind = item.kind if item.kind in VALID_KINDS else "diary"
+    kind = _guardrail_kind_override(item, quote, kind)
+
     if kind == "shopping":
-        qty, unit = _extract_shopping_qty_unit(quote)
-        if item.quantity == 1.0 and qty != 1.0:
-            item.quantity = qty
-        if item.unit == "шт" and unit != "шт":
-            item.unit = unit
-        if any(w in (item.title or "").lower() for w in ("закончил", "кончил", "дома", "купить")):
-            item.title = _clean_shopping_title(item.title or quote)
-        else:
-            item.title = _capitalize_first(item.title or _clean_shopping_title(quote))
-
+        _guardrail_shopping_item(item, quote)
     elif kind == "shopping_remove":
-        raw_title = item.title or quote
-        if any(w in raw_title.lower() for w in ("убер", "удал", "покуп", "нашл", "нашёл", "надо", "нужно")):
-            item.title = _clean_shopping_remove_title(raw_title)
-        else:
-            item.title = _capitalize_first(raw_title or _clean_shopping_remove_title(quote))
-
+        _guardrail_shopping_remove_item(item, quote)
     elif kind == "expense":
-        amt, cat, exp_title = _extract_expense_details(quote)
-        if item.amount <= 0 and amt > 0:
-            item.amount = amt
-        item.category = (item.category or cat or "другое").strip().lower()
-        if not item.title or item.title.lower() == quote.lower():
-            item.title = _capitalize_first(item.category) if item.category != "другое" else exp_title
-        else:
-            item.title = _capitalize_first(item.title)
-
+        _guardrail_expense_item(item, quote)
     elif kind == "reminder":
         schedule = resolve_temporal_expression(
             date_hint=date_hint,
@@ -1146,10 +1244,8 @@ def _apply_guardrails(
             tz_str=tz_str,
         )
         item.schedule = schedule
-        if not item.title or "напомн" in item.title.lower():
-            item.title = _clean_reminder_title(quote, schedule.resolved_time)
-        else:
-            item.title = _clean_reminder_title(item.title, schedule.resolved_time)
+        base_title = quote if (not item.title or "напомн" in item.title.lower()) else item.title
+        item.title = _clean_reminder_title(base_title, schedule.resolved_time)
     elif kind == "calendar_event":
         rng = _extract_time_range(quote)
         eff_time_hint = rng[0] if rng else time_hint
@@ -1170,23 +1266,7 @@ def _apply_guardrails(
     elif kind in {"pantry_add", "pantry_remove"}:
         item.title = _capitalize_first(_nominative_shopping_phrase(item.title or quote))
     elif kind == "pulse_log":
-        is_bare_pulse = any(pat.search(quote) for pat, _, _ in _PULSE_LOG_RULES)
-        if not is_bare_pulse and _MEAL_LOG_EXPLICIT_RE.search(quote):
-            kind = "meal_log"
-            item.category = ""
-            item.title = _capitalize_first(quote)
-        else:
-            slot = (item.category or "").strip().lower()
-            if slot not in {"wake", "breakfast", "lunch", "dinner", "water", "teeth", "bedtime"}:
-                slot = "lunch"
-                for pat, slot_key, _ in _PULSE_LOG_RULES:
-                    if pat.search(quote):
-                        slot = slot_key
-                        break
-            if slot == "wake" and "завтрак" in f"{item.title} {quote}".lower():
-                slot = "breakfast"
-            item.category = slot
-            item.title = _capitalize_first(item.title or quote)
+        kind = _guardrail_pulse_log_item(item, quote)
     elif kind in {"shift_bedtime", "shift_wake"}:
         hhmm = _extract_bedtime_hhmm(time_hint) or _extract_bedtime_hhmm(quote)
         item.schedule = ResolvedSchedule(
@@ -1226,16 +1306,254 @@ def _apply_guardrails(
     return item
 
 
+def _apply_guardrails(
+    item: ParsedInboxItem,
+    *,
+    now_utc: datetime.datetime,
+    tz_str: str,
+    date_hint: str = "",
+    time_hint: str = "",
+) -> ParsedInboxItem:
+    return _guardrail_single_item(
+        item,
+        now_utc=now_utc,
+        tz_str=tz_str,
+        date_hint=date_hint,
+        time_hint=time_hint,
+    )
+
+
 def _dedupe_items(items: list[ParsedInboxItem]) -> list[ParsedInboxItem]:
     seen: set[tuple[str, str]] = set()
     out: list[ParsedInboxItem] = []
     for it in items:
-        key = (it.kind, re.sub(r"\s+", " ", (it.title or "").strip().lower()))
+        key = (it.kind, _MULTISPACE_RE.sub(" ", (it.title or "").strip().lower()))
         if key in seen:
             continue
         seen.add(key)
         out.append(it)
     return out
+
+
+def _classify_control_clause(
+    clause: str,
+    now_utc: datetime.datetime,
+    tz_str: str,
+) -> Optional[list[ParsedInboxItem]]:
+    if _ROLLOVER_RE.search(clause):
+        return [
+            _apply_guardrails(
+                ParsedInboxItem(
+                    kind="rollover_tasks",
+                    title="Перенести незавершённые дела на завтра",
+                    source_quote=clause,
+                ),
+                now_utc=now_utc,
+                tz_str=tz_str,
+            )
+        ]
+
+    m_shift = _SHIFT_BEDTIME_RE.search(clause)
+    if m_shift:
+        t_raw = next((g for g in m_shift.groups() if g), "")
+        hhmm = _extract_bedtime_hhmm(t_raw)
+        return [
+            _apply_guardrails(
+                ParsedInboxItem(
+                    kind="shift_bedtime",
+                    title=f"Сдвинуть отбой на {hhmm}" if hhmm else clause,
+                    source_quote=clause,
+                ),
+                now_utc=now_utc,
+                tz_str=tz_str,
+                time_hint=hhmm or "",
+            )
+        ]
+
+    m_wake_shift = _SHIFT_WAKE_RE.search(clause)
+    if m_wake_shift:
+        t_raw = next((g for g in (m_wake_shift.groups() or ()) if g), "")
+        hhmm = _extract_bedtime_hhmm(t_raw) if t_raw else None
+        return [
+            _apply_guardrails(
+                ParsedInboxItem(
+                    kind="shift_wake",
+                    title=f"Подъём в {hhmm}" if hhmm else clause,
+                    source_quote=clause,
+                ),
+                now_utc=now_utc,
+                tz_str=tz_str,
+                time_hint=hhmm or "",
+            )
+        ]
+
+    m_tdel = _TASK_DELETE_RE.search(clause)
+    if m_tdel:
+        return [
+            _apply_guardrails(
+                ParsedInboxItem(kind="task_delete", title=m_tdel.group(1).strip(), source_quote=clause),
+                now_utc=now_utc,
+                tz_str=tz_str,
+            )
+        ]
+
+    m_rdel = _REMINDER_DELETE_RE.search(clause)
+    if m_rdel:
+        return [
+            _apply_guardrails(
+                ParsedInboxItem(kind="reminder_delete", title=m_rdel.group(1).strip(), source_quote=clause),
+                now_utc=now_utc,
+                tz_str=tz_str,
+            )
+        ]
+
+    if not _PULSE_NEG_RE.search(clause):
+        for pat, slot_key, slot_label in _PULSE_LOG_RULES:
+            if pat.search(clause):
+                return [
+                    _apply_guardrails(
+                        ParsedInboxItem(
+                            kind="pulse_log",
+                            title=slot_label,
+                            source_quote=clause,
+                            category=slot_key,
+                        ),
+                        now_utc=now_utc,
+                        tz_str=tz_str,
+                    )
+                ]
+    return None
+
+
+def _classify_single_clause(
+    clause: str,
+    now_utc: datetime.datetime,
+    tz_str: str,
+) -> list[ParsedInboxItem]:
+    ctrl_items = _classify_control_clause(clause, now_utc, tz_str)
+    if ctrl_items is not None:
+        return ctrl_items
+
+    if _CALENDAR_EVENT_TRIGGER_RE.search(clause) or (
+        _IMPLICIT_APPT_DATE_RE.search(clause)
+        and not _IMPLICIT_APPT_EXCLUDE_RE.search(clause)
+        and not _REMINDER_TRIGGER_RE.search(clause)
+    ):
+        rng = _extract_time_range(clause)
+        schedule = resolve_temporal_expression(
+            date_hint="",
+            time_hint=(rng[0] if rng else ""),
+            raw_fragment=clause,
+            now_utc=now_utc,
+            tz_str=tz_str,
+        )
+        item = ParsedInboxItem(
+            kind="calendar_event",
+            title=_clean_calendar_event_title(clause, schedule.resolved_time),
+            source_quote=clause,
+            schedule=schedule,
+            duration_minutes=_extract_duration_minutes(clause, 60),
+        )
+    elif _REMINDER_TRIGGER_RE.search(clause):
+        schedule = resolve_temporal_expression(
+            date_hint="",
+            time_hint="",
+            raw_fragment=clause,
+            now_utc=now_utc,
+            tz_str=tz_str,
+        )
+        item = ParsedInboxItem(
+            kind="reminder",
+            title=_clean_reminder_title(clause, schedule.resolved_time),
+            source_quote=clause,
+            schedule=schedule,
+        )
+    elif _IDEA_GUARDRAIL_RE.search(clause):
+        item = ParsedInboxItem(kind="idea", title=_clean_idea_title(clause), source_quote=clause)
+    elif _SHOPPING_REMOVE_RE.search(clause):
+        item = ParsedInboxItem(
+            kind="shopping_remove", title=_clean_shopping_remove_title(clause), source_quote=clause
+        )
+    elif _EXPENSE_TRIGGER_RE.search(clause):
+        amt, cat, exp_title = _extract_expense_details(clause)
+        if amt > 0:
+            item = ParsedInboxItem(
+                kind="expense", title=exp_title, source_quote=clause, amount=amt, category=cat
+            )
+        else:
+            item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
+    elif _WORKOUT_LOG_RE.search(clause):
+        item = ParsedInboxItem(kind="workout_log", title=_capitalize_first(clause), source_quote=clause)
+    elif _WEIGHT_LOG_RE.search(clause):
+        item = ParsedInboxItem(kind="weight_log", title=_capitalize_first(clause), source_quote=clause)
+    elif _SHOPPING_TRIGGER_RE.search(clause):
+        split_titles = _split_shopping_items(clause)
+        if len(split_titles) > 1:
+            return [
+                _apply_guardrails(
+                    ParsedInboxItem(
+                        kind="shopping", title=st, source_quote=clause, quantity=1.0, unit="шт"
+                    ),
+                    now_utc=now_utc,
+                    tz_str=tz_str,
+                )
+                for st in split_titles
+            ]
+        qty, unit = _extract_shopping_qty_unit(clause)
+        item = ParsedInboxItem(
+            kind="shopping",
+            title=_clean_shopping_title(clause),
+            source_quote=clause,
+            quantity=qty,
+            unit=unit,
+        )
+    elif (m_pr := _PANTRY_REMOVE_RE.search(clause)) is not None:
+        tail_pr = next((g for g in m_pr.groups() if g), "")
+        products = _split_pantry_products(tail_pr)
+        if products:
+            return [
+                _apply_guardrails(
+                    ParsedInboxItem(kind="pantry_remove", title=prod, source_quote=clause),
+                    now_utc=now_utc,
+                    tz_str=tz_str,
+                )
+                for prod in products
+            ]
+        item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
+    elif _MEAL_LOG_EXPLICIT_RE.search(clause):
+        item = ParsedInboxItem(kind="meal_log", title=_capitalize_first(clause), source_quote=clause)
+    elif (m_pa := _PANTRY_ADD_RE.search(clause)) is not None:
+        tail_pa = next((g for g in m_pa.groups() if g), "")
+        products = _split_pantry_products(tail_pa)
+        if products:
+            return [
+                _apply_guardrails(
+                    ParsedInboxItem(
+                        kind="pantry_add", title=prod, source_quote=clause, quantity=1.0, unit="шт"
+                    ),
+                    now_utc=now_utc,
+                    tz_str=tz_str,
+                )
+                for prod in products
+            ]
+        item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
+    elif _DONE_TRIGGER_RE.search(clause) and not _DIARY_FEELING_RE.search(clause):
+        item = ParsedInboxItem(kind="done", title=_capitalize_first(clause), source_quote=clause)
+    elif (_DIARY_FEELING_RE.search(clause) or _SUPPORT_TRIGGER_RE.search(clause)) and not _EXPLICIT_OBLIGATION_RE.search(clause):
+        item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
+    elif _TASK_TRIGGER_RE.search(clause) or _TASK_ACTION_START_RE.match(clause):
+        if _LONG_HORIZON_IDEA_RE.search(clause) and not _IMMEDIATE_TASK_TIME_RE.search(clause):
+            item = ParsedInboxItem(
+                kind="idea",
+                title=_clean_task_title(clause) or _clean_idea_title(clause),
+                source_quote=clause,
+            )
+        else:
+            item = ParsedInboxItem(kind="task", title=_clean_task_title(clause), source_quote=clause)
+    else:
+        item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
+
+    return [_apply_guardrails(item, now_utc=now_utc, tz_str=tz_str)]
 
 
 def parse_inbox_fallback(
@@ -1250,296 +1568,7 @@ def parse_inbox_fallback(
 
     items: list[ParsedInboxItem] = []
     for clause in clauses:
-        if _ROLLOVER_RE.search(clause):
-            items.append(
-                _apply_guardrails(
-                    ParsedInboxItem(
-                        kind="rollover_tasks",
-                        title="Перенести незавершённые дела на завтра",
-                        source_quote=clause,
-                    ),
-                    now_utc=now_utc,
-                    tz_str=tz_str,
-                )
-            )
-            continue
-        m_shift = _SHIFT_BEDTIME_RE.search(clause)
-        if m_shift:
-            t_raw = next((g for g in m_shift.groups() if g), "")
-            hhmm = _extract_bedtime_hhmm(t_raw)
-            items.append(
-                _apply_guardrails(
-                    ParsedInboxItem(
-                        kind="shift_bedtime",
-                        title=f"Сдвинуть отбой на {hhmm}" if hhmm else clause,
-                        source_quote=clause,
-                    ),
-                    now_utc=now_utc,
-                    tz_str=tz_str,
-                    time_hint=hhmm or "",
-                )
-            )
-            continue
-
-        m_wake_shift = _SHIFT_WAKE_RE.search(clause)
-        if m_wake_shift:
-            t_raw = next((g for g in (m_wake_shift.groups() or ()) if g), "")
-            hhmm = _extract_bedtime_hhmm(t_raw) if t_raw else None
-            items.append(
-                _apply_guardrails(
-                    ParsedInboxItem(
-                        kind="shift_wake",
-                        title=f"Подъём в {hhmm}" if hhmm else clause,
-                        source_quote=clause,
-                    ),
-                    now_utc=now_utc,
-                    tz_str=tz_str,
-                    time_hint=hhmm or "",
-                )
-            )
-            continue
-
-        m_tdel = _TASK_DELETE_RE.search(clause)
-        if m_tdel:
-            items.append(
-                _apply_guardrails(
-                    ParsedInboxItem(
-                        kind="task_delete",
-                        title=m_tdel.group(1).strip(),
-                        source_quote=clause,
-                    ),
-                    now_utc=now_utc,
-                    tz_str=tz_str,
-                )
-            )
-            continue
-
-        m_rdel = _REMINDER_DELETE_RE.search(clause)
-        if m_rdel:
-            items.append(
-                _apply_guardrails(
-                    ParsedInboxItem(
-                        kind="reminder_delete",
-                        title=m_rdel.group(1).strip(),
-                        source_quote=clause,
-                    ),
-                    now_utc=now_utc,
-                    tz_str=tz_str,
-                )
-            )
-            continue
-
-        if not _PULSE_NEG_RE.search(clause):
-            pulse_hit = None
-            for pat, slot_key, slot_label in _PULSE_LOG_RULES:
-                if pat.search(clause):
-                    pulse_hit = (slot_key, slot_label)
-                    break
-            if pulse_hit is not None:
-                slot_key, slot_label = pulse_hit
-                items.append(
-                    _apply_guardrails(
-                        ParsedInboxItem(
-                            kind="pulse_log",
-                            title=slot_label,
-                            source_quote=clause,
-                            category=slot_key,
-                        ),
-                        now_utc=now_utc,
-                        tz_str=tz_str,
-                    )
-                )
-                continue
-
-        if _CALENDAR_EVENT_TRIGGER_RE.search(clause) or (
-            _IMPLICIT_APPT_DATE_RE.search(clause)
-            and not _IMPLICIT_APPT_EXCLUDE_RE.search(clause)
-            and not _REMINDER_TRIGGER_RE.search(clause)
-        ):
-            rng = _extract_time_range(clause)
-            schedule = resolve_temporal_expression(
-                date_hint="",
-                time_hint=(rng[0] if rng else ""),
-                raw_fragment=clause,
-                now_utc=now_utc,
-                tz_str=tz_str,
-            )
-            item = ParsedInboxItem(
-                kind="calendar_event",
-                title=_clean_calendar_event_title(clause, schedule.resolved_time),
-                source_quote=clause,
-                schedule=schedule,
-                duration_minutes=_extract_duration_minutes(clause, 60),
-            )
-        elif _REMINDER_TRIGGER_RE.search(clause):
-            schedule = resolve_temporal_expression(
-                date_hint="",
-                time_hint="",
-                raw_fragment=clause,
-                now_utc=now_utc,
-                tz_str=tz_str,
-            )
-            item = ParsedInboxItem(
-                kind="reminder",
-                title=_clean_reminder_title(clause, schedule.resolved_time),
-                source_quote=clause,
-                schedule=schedule,
-            )
-        elif _IDEA_GUARDRAIL_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="idea",
-                title=_clean_idea_title(clause),
-                source_quote=clause,
-            )
-        elif _SHOPPING_REMOVE_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="shopping_remove",
-                title=_clean_shopping_remove_title(clause),
-                source_quote=clause,
-            )
-        elif _EXPENSE_TRIGGER_RE.search(clause):
-            amt, cat, exp_title = _extract_expense_details(clause)
-            if amt > 0:
-                item = ParsedInboxItem(
-                    kind="expense",
-                    title=exp_title,
-                    source_quote=clause,
-                    amount=amt,
-                    category=cat,
-                )
-            else:
-                item = ParsedInboxItem(
-                    kind="diary",
-                    title=_capitalize_first(clause),
-                    source_quote=clause,
-                )
-        elif _WORKOUT_LOG_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="workout_log",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _WEIGHT_LOG_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="weight_log",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _SHOPPING_TRIGGER_RE.search(clause):
-            split_titles = _split_shopping_items(clause)
-            if len(split_titles) > 1:
-                for st in split_titles:
-                    items.append(
-                        _apply_guardrails(
-                            ParsedInboxItem(
-                                kind="shopping",
-                                title=st,
-                                source_quote=clause,
-                                quantity=1.0,
-                                unit="шт",
-                            ),
-                            now_utc=now_utc,
-                            tz_str=tz_str,
-                        )
-                    )
-                continue
-            qty, unit = _extract_shopping_qty_unit(clause)
-            item = ParsedInboxItem(
-                kind="shopping",
-                title=_clean_shopping_title(clause),
-                source_quote=clause,
-                quantity=qty,
-                unit=unit,
-            )
-        elif _PANTRY_REMOVE_RE.search(clause):
-            m_pr = _PANTRY_REMOVE_RE.search(clause)
-            tail_pr = next((g for g in m_pr.groups() if g), "") if m_pr else ""
-            products = _split_pantry_products(tail_pr)
-            if products:
-                for prod in products:
-                    items.append(
-                        _apply_guardrails(
-                            ParsedInboxItem(
-                                kind="pantry_remove",
-                                title=prod,
-                                source_quote=clause,
-                            ),
-                            now_utc=now_utc,
-                            tz_str=tz_str,
-                        )
-                    )
-                continue
-            item = ParsedInboxItem(
-                kind="diary",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _MEAL_LOG_EXPLICIT_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="meal_log",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _PANTRY_ADD_RE.search(clause):
-            m_pa = _PANTRY_ADD_RE.search(clause)
-            tail_pa = next((g for g in m_pa.groups() if g), "") if m_pa else ""
-            products = _split_pantry_products(tail_pa)
-            if products:
-                for prod in products:
-                    items.append(
-                        _apply_guardrails(
-                            ParsedInboxItem(
-                                kind="pantry_add",
-                                title=prod,
-                                source_quote=clause,
-                                quantity=1.0,
-                                unit="шт",
-                            ),
-                            now_utc=now_utc,
-                            tz_str=tz_str,
-                        )
-                    )
-                continue
-            item = ParsedInboxItem(
-                kind="diary",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _DONE_TRIGGER_RE.search(clause) and not _DIARY_FEELING_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="done",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif (_DIARY_FEELING_RE.search(clause) or _SUPPORT_TRIGGER_RE.search(clause)) and not _EXPLICIT_OBLIGATION_RE.search(clause):
-            item = ParsedInboxItem(
-                kind="diary",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        elif _TASK_TRIGGER_RE.search(clause) or _TASK_ACTION_START_RE.match(clause):
-            if _LONG_HORIZON_IDEA_RE.search(clause) and not _IMMEDIATE_TASK_TIME_RE.search(clause):
-                item = ParsedInboxItem(
-                    kind="idea",
-                    title=_clean_task_title(clause) or _clean_idea_title(clause),
-                    source_quote=clause,
-                )
-            else:
-                item = ParsedInboxItem(
-                    kind="task",
-                    title=_clean_task_title(clause),
-                    source_quote=clause,
-                )
-        else:
-            item = ParsedInboxItem(
-                kind="diary",
-                title=_capitalize_first(clause),
-                source_quote=clause,
-            )
-        items.append(
-            _apply_guardrails(item, now_utc=now_utc, tz_str=tz_str)
-        )
-
+        items.extend(_classify_single_clause(clause, now_utc, tz_str))
     return _dedupe_items(items)
 
 
@@ -1682,6 +1711,14 @@ _QUERY_MEAL_CHECK_ASK_RE = re.compile(
 )
 
 
+_MEAL_CHECK_TAIL_STRIP_RE = re.compile(
+    r"(?iu)(?:,?\s*(?:как\s+думаешь|стоит\s*(?:ли)?|норм\w*|можно\s*(?:ли)?|влезет\s*(?:ли)?|впишется\s*(?:ли)?|\?)+)+$"
+)
+_NON_WORD_SPACE_RE = re.compile(r"[^\w\s]+")
+_TRAILING_PUNCT_RE = re.compile(r"[?!.,;:\s]+$")
+_DIARY_QUERY_PUNCT_RE = re.compile(r"[?!.,;:\"'«»]+")
+
+
 def _extract_meal_check_candidate(raw: str) -> Optional[str]:
     txt = (raw or "").strip()
     if not txt or _IDEA_GUARDRAIL_RE.search(txt):
@@ -1689,11 +1726,7 @@ def _extract_meal_check_candidate(raw: str) -> Optional[str]:
     for pat in (_QUERY_MEAL_CHECK_THINK_RE, _QUERY_MEAL_CHECK_ASK_RE):
         m = pat.search(txt)
         if m:
-            cand = re.sub(
-                r"(?iu)(?:,?\s*(?:как\s+думаешь|стоит\s*(?:ли)?|норм\w*|можно\s*(?:ли)?|влезет\s*(?:ли)?|впишется\s*(?:ли)?|\?)+)+$",
-                "",
-                m.group(1),
-            ).strip(" ,.?!\"'«»")
+            cand = _MEAL_CHECK_TAIL_STRIP_RE.sub("", m.group(1)).strip(" ,.?!\"'«»")
             if cand and len(cand) >= 2:
                 return cand
     return None
@@ -1735,7 +1768,7 @@ def _format_recent_context(recent_context: Optional[list[dict[str, Any]]]) -> st
         else:
             role = "Пользователь" if turn.get("role") == "user" else "HiDL"
             max_len = 180
-        txt = re.sub(r"\s+", " ", str(turn.get("text") or "").strip())
+        txt = _MULTISPACE_RE.sub(" ", str(turn.get("text") or "").strip())
         if not txt:
             continue
         if len(txt) > max_len:
@@ -1749,8 +1782,8 @@ def _match_deterministic_chat(clean_text: str) -> Optional[InboxParseResult]:
     raw = (clean_text or "").strip()
     if not raw or len(raw) > 45:
         return None
-    norm = re.sub(r"[^\w\s]+", " ", raw.lower()).strip()
-    norm = re.sub(r"\s+", " ", norm)
+    norm = _NON_WORD_SPACE_RE.sub(" ", raw.lower()).strip()
+    norm = _MULTISPACE_RE.sub(" ", norm)
     reply = _CHAT_REPLY_BY_PHRASE.get(norm)
     if reply is None:
         return None
@@ -1777,8 +1810,10 @@ def _try_deterministic_intent(
         return None
 
     prev_qt = _latest_assistant_query_type(recent_context)
-    if not _QUERY_FOOD_RE.search(raw) and (
-        _COOKING_QUESTION_RE.search(raw)
+    is_food_query = bool(_QUERY_FOOD_RE.search(raw))
+    is_cooking_q = bool(_COOKING_QUESTION_RE.search(raw))
+    if not is_food_query and (
+        is_cooking_q
         or (
             "?" in raw
             and prev_qt == "recipe_view"
@@ -1791,7 +1826,7 @@ def _try_deterministic_intent(
     if len(_split_clauses(raw)) > 1:
         return None
 
-    stripped_punct = re.sub(r"[?!.,;:\s]+$", "", raw).strip()
+    stripped_punct = _TRAILING_PUNCT_RE.sub("", raw).strip()
     if prev_qt and _MORE_FOLLOWUP_RE.fullmatch(stripped_punct):
         return InboxParseResult(
             items=[],
@@ -1834,17 +1869,17 @@ def _try_deterministic_intent(
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="advice", query_term=raw)
     if _QUERY_SHOPPING_RE.search(raw):
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="shopping")
-    if _COOKING_QUESTION_RE.search(raw) and not _QUERY_FOOD_RE.search(raw):
+    if is_cooking_q and not is_food_query:
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="advice", query_term=raw)
-    if _QUERY_FOOD_RE.search(raw):
+    if is_food_query:
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="food")
-    if "?" in raw and _latest_assistant_query_type(recent_context) == "recipe_view":
+    if "?" in raw and prev_qt == "recipe_view":
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="advice", query_term=raw)
     m_diary = _QUERY_DIARY_RE.search(raw)
     if m_diary:
         term = next((g for g in m_diary.groups() if g and g.strip()), "") or ""
-        term = re.sub(r"[?!.,;:\"'«»]+", " ", term).strip()
-        term = re.sub(r"\s+", " ", term)
+        term = _DIARY_QUERY_PUNCT_RE.sub(" ", term).strip()
+        term = _MULTISPACE_RE.sub(" ", term)
         return InboxParseResult(
             items=[],
             used_llm=False,
@@ -2125,7 +2160,7 @@ async def analyze_inbox_text(
     if chat_hit is not None:
         return chat_hit
 
-    stripped_punct = re.sub(r"[?!.,;:\s]+$", "", clean_text).strip()
+    stripped_punct = _TRAILING_PUNCT_RE.sub("", clean_text).strip()
     prev_qt = _latest_assistant_query_type(recent_context)
     if prev_qt and _MORE_FOLLOWUP_RE.fullmatch(stripped_punct):
         return InboxParseResult(

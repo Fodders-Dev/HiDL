@@ -43,6 +43,26 @@ from utils.sender import clamp_telegram_text
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 from utils.profile import is_student_mode
 
+_DIARY_FATIGUE_RE = re.compile(
+    r"(?iu)\b(?:устал\w*|выжат\w*|выгорел\w*|нет\s+сил|мало\s+сил|не\s+до\s+слежки\s+за\s+собой)\b"
+)
+_PANTRY_EATEN_FALLBACK_RE = re.compile(
+    r"(?iu)^(?:я\s+|мы\s+|уже\s+|только\s+что\s+)?(?:съел|доел|выпил|поел|позавтракал|пообедал|поужинал|перекусил)\b"
+)
+_WORKOUT_DUR_MIN_RE = re.compile(r"(\d+)\s*(?:мин\w*|м)\b")
+_WORKOUT_DUR_HR_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:час\w*|ч)\b")
+_EXCLUDED_TERM_RE = re.compile(r"(?iu)\bбез\s+([а-яёa-z-]+)")
+_IDEA_LINE_NUM_PREFIX_RE = re.compile(r"^\s*\d+[\).]\s*")
+_IDEA_NAME_SPLIT_RE = re.compile(r"[·—–-]")
+_TODAY_FOOD_MORNING_RE = re.compile(
+    r"(?iu)\b(?:завтрак\w*|поесть|съесть|покушать|приготов\w*|холодильник\w*|из\s+того\s+что\s+(?:есть\s+)?дома)\b"
+)
+_SHOPPING_GAP_QUERY_RE = re.compile(
+    r"(?iu)(?:не\s+хвата|чего\s+(?:нет|мало)|докупить|на\s+(?:пару|ближайш\w+)\s+дн|заш[её]л\w*\s+в\s+магазин)"
+)
+_WRAPUP_MARKER_RE = re.compile(r"(?iu)(?:\bитог\w*|\bдень\s+был|\bподвест\w*\s+итог)")
+_TOMORROW_PRIO_MARKER_RE = re.compile(r"(?iu)(?:\bна\s+завтра\b|\bприоритет\w*|\bглавн\w*\s+дел)")
+
 KIND_LABELS = {
     "task": ("✅", "Задача"),
     "reminder": ("🔔", "Напоминание"),
@@ -457,10 +477,7 @@ def render_inbox_summary(
             lines.append(_esc(support_reply.strip()))
         elif intent == "capture" and any(
             a.get("item_kind") == "diary"
-            and re.search(
-                r"(?iu)\b(?:устал\w*|выжат\w*|выгорел\w*|нет\s+сил|мало\s+сил|не\s+до\s+слежки\s+за\s+собой)\b",
-                f"{a.get('source_quote') or ''} {a.get('title') or ''}",
-            )
+            and _DIARY_FATIGUE_RE.search(f"{a.get('source_quote') or ''} {a.get('title') or ''}")
             for a in active
         ):
             lines.append("Слышу, что вымотался — без давления, просто бережно всё зафиксировала.")
@@ -862,6 +879,999 @@ def _resolve_task_plan_date(
     return local_date
 
 
+_STUDENT_REMAPPED_KINDS = frozenset(
+    {
+        "shopping",
+        "shopping_remove",
+        "pantry_add",
+        "pantry_remove",
+        "pantry_use",
+        "meal_done",
+        "expense",
+        "meal_log",
+        "weight_log",
+        "workout_log",
+    }
+)
+
+
+@dataclass
+class _PersistBatchContext:
+    db: Any
+    user: dict[str, Any]
+    inbox_row: dict[str, Any]
+    inbox_id: int
+    source: str
+    local_date: str
+    now: datetime.datetime
+    tz_user: str
+    student_mode: bool
+    is_single_item: bool
+    llm_client_instance: Optional[LLMClient]
+    pre_parsed_meals: dict[int, dict[str, Any]]
+
+
+async def _pre_parse_batch_meals(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    items: list[ParsedInboxItem],
+    *,
+    is_single_item: bool,
+    llm_client_instance: Optional[LLMClient],
+) -> dict[int, dict[str, Any]]:
+    if is_student_mode(user):
+        return {}
+    meal_indices = [idx for idx, it in enumerate(items) if it.kind == "meal_log"]
+    if len(meal_indices) < 2:
+        return {}
+
+    async def _pre_parse(it: ParsedInboxItem) -> dict[str, Any]:
+        raw_q, _, th_q = _build_meal_raw_for_parse(
+            inbox_row,
+            source_quote=it.source_quote,
+            title_hint=it.title,
+            is_single_item=is_single_item,
+        )
+        return await fitness_nutrition.parse_meal_input(
+            raw_text=raw_q,
+            llm_client_instance=llm_client_instance,
+            db=db,
+            user_id=int(user["id"]),
+            allow_clarification=True,
+            allow_web_lookup=True,
+            title_hint=th_q,
+            meal_slot_hint=it.category,
+        )
+
+    results = await asyncio.gather(
+        *(_pre_parse(items[idx]) for idx in meal_indices),
+        return_exceptions=True,
+    )
+    pre_parsed: dict[int, dict[str, Any]] = {}
+    for idx, res in zip(meal_indices, results):
+        if isinstance(res, dict):
+            pre_parsed[idx] = res
+    return pre_parsed
+
+
+async def _persist_task_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    task_date = _resolve_task_plan_date(item, ctx.local_date, ctx.now, ctx.tz_user)
+    item_id = await repo.add_day_plan_item(
+        ctx.db,
+        ctx.user["id"],
+        task_date,
+        item.title,
+        category="inbox",
+        is_important=False,
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="task",
+        target_table="day_plan_items",
+        target_id=item_id,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={
+            "plan_date": task_date,
+            "created_date": ctx.local_date,
+            "model_note": item.model_note,
+            "tags": item.tags,
+        },
+        status="active",
+    )
+
+
+async def _persist_shopping_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    shop_id = await repo.create_shopping_item(
+        ctx.db,
+        ctx.user["id"],
+        item.title,
+        qty=item.quantity,
+        unit=item.unit,
+        category="food",
+        scope="household",
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="shopping",
+        target_table="shopping_list",
+        target_id=shop_id,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={"quantity": item.quantity, "unit": item.unit, "model_note": item.model_note},
+        status="active",
+    )
+
+
+async def _persist_expense_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    amt = float(item.amount or 0.0)
+    cat = (item.category or item.title or "другое").strip().lower()
+    if amt <= 0:
+        entry_id = await repo.create_journal_entry(
+            ctx.db,
+            user_id=ctx.user["id"],
+            entry_type="diary",
+            entry_date=ctx.local_date,
+            source=ctx.source,
+            user_text=item.source_quote,
+            title=item.title,
+            model_note=item.model_note,
+            tags=item.tags,
+            inbox_message_id=ctx.inbox_id,
+        )
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="diary",
+            target_table="journal_entries",
+            target_id=entry_id,
+            title=item.title,
+            source_quote=item.source_quote,
+            payload={"model_note": item.model_note, "tags": item.tags},
+            status="active",
+        )
+
+    exp_id = await repo.add_expense(ctx.db, ctx.user["id"], amt, cat)
+    limit_payload: dict[str, Any] = {}
+    try:
+        cats = await repo.list_budget_categories(ctx.db, ctx.user["id"])
+        match_cat = next(
+            (dict(c) for c in cats if str(c["category"] or "").strip().casefold() == cat.casefold()),
+            None,
+        )
+        if match_cat and float(match_cat.get("limit_amount") or 0) > 0:
+            cat_lim = float(match_cat["limit_amount"])
+            spent_30 = float(await repo.category_expense_sum(ctx.db, ctx.user["id"], cat, days=30))
+            if spent_30 > cat_lim:
+                limit_payload = {
+                    "limit_exceeded": True,
+                    "cat_limit": cat_lim,
+                    "spent_month": spent_30,
+                }
+    except Exception:
+        pass
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="expense",
+        target_table="expenses",
+        target_id=exp_id,
+        title=item.title or cat.capitalize(),
+        source_quote=item.source_quote,
+        payload={"amount": amt, "category": cat, "model_note": item.model_note, **limit_payload},
+        status="active",
+    )
+
+
+async def _persist_shopping_remove_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    removed = await repo.find_and_delete_shopping_item_by_name(
+        ctx.db, ctx.user["id"], item.title or item.source_quote, scope="household"
+    )
+    if removed:
+        removed_name = str(removed.get("item_name") or item.title)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="shopping_remove",
+            target_table="shopping_list_removed",
+            target_id=int(removed["id"]) if removed.get("id") else None,
+            title=removed_name,
+            source_quote=item.source_quote,
+            payload={"removed_item": dict(removed), "model_note": item.model_note},
+            status="active",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="shopping_remove",
+        target_table="shopping_list_removed",
+        target_id=None,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={"not_found": True, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_pantry_add_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    qty, unit = _resolve_pantry_qty_unit(
+        float(item.quantity or 1.0),
+        str(item.unit or "шт"),
+        item.source_quote or "",
+    )
+    cat = (item.category or "").strip()
+    if not cat or cat.lower() in {"продукты", "прочее", "misc", "food"}:
+        cat = kitchen_ai.guess_pantry_category(item.title)
+    up_res = await repo.upsert_pantry_item_with_meta(
+        ctx.db,
+        ctx.user["id"],
+        item.title,
+        amount=qty,
+        unit=unit,
+        expires_at=None,
+        category=cat,
+    )
+    pantry_id = int(up_res["id"])
+    synced_shop = await repo.find_and_delete_shopping_item_by_name(
+        ctx.db, ctx.user["id"], item.title, scope="household"
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pantry_add",
+        target_table="pantry_items",
+        target_id=pantry_id,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={
+            "quantity": qty,
+            "unit": unit,
+            "merged": bool(up_res.get("merged")),
+            "prev_amount": up_res.get("prev_amount"),
+            "prev_unit": up_res.get("prev_unit"),
+            "total_amount": up_res.get("new_amount"),
+            "total_unit": up_res.get("new_unit"),
+            "synced_shopping_item": dict(synced_shop) if synced_shop else None,
+            "model_note": item.model_note,
+        },
+        status="active",
+    )
+
+
+async def _persist_pantry_remove_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    matched_p = await repo.find_pantry_item_by_name(
+        ctx.db, ctx.user["id"], item.title or item.source_quote
+    )
+    if matched_p:
+        req_qty, req_unit = kitchen_ai.parse_requested_deduct_qty(
+            item.source_quote or item.title or ""
+        )
+        deduct_amt = kitchen_ai.compute_pantry_deduct_amount(
+            matched_p, req_qty, req_unit, default_single=False
+        )
+        dres = await kitchen_ai.deduct_pantry_entry(
+            ctx.db, ctx.user["id"], int(matched_p["id"]), deduct_amt
+        )
+        removed_p = dres.get("prev_item") or matched_p
+        removed_name = str(removed_p.get("name") or item.title)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="pantry_remove",
+            target_table="pantry_removed",
+            target_id=int(removed_p["id"]) if removed_p.get("id") else None,
+            title=removed_name,
+            source_quote=item.source_quote,
+            payload={
+                "removed_item": dict(removed_p),
+                "partial": not bool(dres.get("deleted", True)),
+                "deducted": dres.get("deducted"),
+                "remaining": dres.get("remaining"),
+                "unit": dres.get("unit"),
+                "model_note": item.model_note,
+            },
+            status="active",
+        )
+    if _PANTRY_EATEN_FALLBACK_RE.match((item.source_quote or "").strip()):
+        return await _persist_meal_item(
+            ctx.db,
+            ctx.user,
+            ctx.inbox_row,
+            source_quote=item.source_quote,
+            title_hint=item.title,
+            local_date=ctx.local_date,
+            now_utc=ctx.now,
+            llm_client_instance=ctx.llm_client_instance,
+            is_single_item=ctx.is_single_item,
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pantry_remove",
+        target_table="pantry_removed",
+        target_id=None,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={"not_found": True, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_recipe_add_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    raw_for_recipe = (item.source_quote or ctx.inbox_row.get("raw_text") or item.title or "").strip()
+    wellness_row = await repo.get_wellness(ctx.db, int(ctx.user["id"]))
+    raw_prof = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "omnivore").strip().lower()
+    meal_profile = raw_prof if raw_prof in {"omnivore", "vegetarian", "vegan"} else "omnivore"
+    offline_raw = kitchen_ai._parse_recipe_text_offline(raw_for_recipe)  # noqa: SLF001
+    parsed_rec: Optional[dict[str, Any]] = None
+    if (
+        offline_raw
+        and len(offline_raw.get("ingredients") or []) >= 2
+        and len(offline_raw.get("steps") or []) >= 1
+    ):
+        parsed_rec = kitchen_ai._normalize_ai_recipe(  # noqa: SLF001
+            offline_raw,
+            profile=meal_profile,
+            eff_slot="lunch",
+            source="chat_capture",
+        )
+    if parsed_rec is None:
+        imp = await kitchen_ai.parse_recipe_from_input(
+            raw_text=raw_for_recipe,
+            profile=meal_profile,
+            llm_client_instance=ctx.llm_client_instance,
+        )
+        if imp.get("ok") and isinstance(imp.get("recipe"), dict):
+            parsed_rec = imp["recipe"]
+
+    if parsed_rec:
+        saved = await repo.upsert_user_recipe(
+            ctx.db,
+            int(ctx.user["id"]),
+            title=str(parsed_rec.get("title") or item.title or "Рецепт"),
+            desc=str(parsed_rec.get("desc") or ""),
+            tags=list(parsed_rec.get("tags") or item.tags or []),
+            base_servings=int(parsed_rec.get("base_servings") or 2),
+            time_minutes=int(parsed_rec.get("time_minutes") or 20),
+            ingredients=list(parsed_rec.get("ingredients") or []),
+            steps=list(parsed_rec.get("steps") or []),
+            nutrition=parsed_rec.get("nutrition") if isinstance(parsed_rec.get("nutrition"), dict) else None,
+            source="chat_capture",
+            source_label="Из чата",
+        )
+        recipe_key = str(saved.get("id") or saved.get("recipe_key") or "").strip()
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="recipe_add",
+            target_table="user_recipes",
+            target_id=int(saved.get("db_id") or 0) or None,
+            title=str(saved.get("title") or item.title or "Рецепт"),
+            source_quote=item.source_quote[:500],
+            payload={
+                "recipe_key": recipe_key,
+                "servings": saved.get("base_servings"),
+                "time_minutes": saved.get("time_minutes"),
+                "ingredients_count": len(saved.get("ingredients") or []),
+                "model_note": item.model_note,
+            },
+            status="active",
+        )
+
+    entry_id = await repo.create_journal_entry(
+        ctx.db,
+        user_id=ctx.user["id"],
+        entry_type="diary",
+        entry_date=ctx.local_date,
+        source=ctx.source,
+        user_text=item.source_quote,
+        title=item.title or "Рецепт",
+        model_note=item.model_note or "Не удалось структурировать рецепт; сохранено заметкой.",
+        tags=item.tags or ["рецепт"],
+        inbox_message_id=ctx.inbox_id,
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="diary",
+        target_table="journal_entries",
+        target_id=entry_id,
+        title=item.title or "Рецепт",
+        source_quote=item.source_quote[:500],
+        payload={"model_note": item.model_note},
+        status="active",
+    )
+
+
+async def _persist_meal_log_item(ctx: _PersistBatchContext, idx: int, item: ParsedInboxItem) -> int:
+    return await _persist_meal_item(
+        ctx.db,
+        ctx.user,
+        ctx.inbox_row,
+        source_quote=item.source_quote,
+        title_hint=item.title,
+        local_date=ctx.local_date,
+        now_utc=ctx.now,
+        llm_client_instance=ctx.llm_client_instance,
+        is_single_item=ctx.is_single_item,
+        meal_slot_hint=item.category,
+        pre_parsed_meal=ctx.pre_parsed_meals.get(idx),
+    )
+
+
+async def _persist_weight_log_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    scale_res = await fitness_nutrition.parse_smart_scale_input(
+        raw_text=item.source_quote or item.title,
+        llm_client_instance=ctx.llm_client_instance,
+    )
+    if scale_res.get("ok"):
+        wid = await repo.add_weight(
+            ctx.db,
+            int(ctx.user["id"]),
+            float(scale_res["weight"]),
+            body_fat_pct=scale_res.get("body_fat_pct"),
+            muscle_mass_kg=scale_res.get("muscle_mass_kg"),
+            water_pct=scale_res.get("water_pct"),
+            visceral_fat=scale_res.get("visceral_fat"),
+            bmi=scale_res.get("bmi"),
+            source=str(scale_res.get("source") or ctx.source),
+        )
+        trend = await repo.body_metrics_trend(ctx.db, int(ctx.user["id"]), days=30)
+        t_fb = fitness_nutrition.format_body_trend_feedback(
+            trend, str(ctx.user.get("weight_goal") or "loss")
+        )
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="weight_log",
+            target_table="weights",
+            target_id=wid,
+            title=f"{float(scale_res['weight']):.1f} кг",
+            source_quote=item.source_quote,
+            payload={
+                "weight": scale_res["weight"],
+                "body_fat_pct": scale_res.get("body_fat_pct"),
+                "muscle_mass_kg": scale_res.get("muscle_mass_kg"),
+                "trend_note": t_fb,
+            },
+            status="active",
+        )
+
+    entry_id = await repo.create_journal_entry(
+        ctx.db,
+        user_id=ctx.user["id"],
+        entry_type="diary",
+        entry_date=ctx.local_date,
+        source=ctx.source,
+        user_text=item.source_quote,
+        title=item.title,
+        model_note=item.model_note,
+        tags=item.tags,
+        inbox_message_id=ctx.inbox_id,
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="diary",
+        target_table="journal_entries",
+        target_id=entry_id,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={"model_note": item.model_note},
+        status="active",
+    )
+
+
+async def _persist_workout_log_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    raw_w = (item.source_quote or item.title).lower()
+    m_dur = _WORKOUT_DUR_MIN_RE.search(raw_w)
+    m_hr = _WORKOUT_DUR_HR_RE.search(raw_w)
+    if m_dur:
+        dur_min = max(2, min(180, int(m_dur.group(1))))
+    elif m_hr:
+        dur_min = max(5, min(180, int(round(float(m_hr.group(1).replace(",", ".")) * 60))))
+    else:
+        dur_min = 15
+    w_res = await fitness_nutrition.complete_workout(
+        ctx.db,
+        ctx.user,
+        {
+            "title": item.title or "Тренировка",
+            "duration_min": dur_min,
+            "focus_area": "full_body",
+            "equipment_used": ", ".join(repo.get_user_equipment(ctx.user)) or "свой вес",
+            "intensity": "moderate" if dur_min >= 12 else "easy",
+            "kcal_burned": max(20, int(round(dur_min * 6.0))),
+        },
+        is_lazy_start=(dur_min <= 6),
+        now_utc=ctx.now,
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="workout_log",
+        target_table="workout_logs",
+        target_id=int(w_res["log_id"]),
+        title=w_res["title"],
+        source_quote=item.source_quote,
+        payload={
+            "duration_min": w_res["duration_min"],
+            "kcal_burned": w_res["kcal_burned"],
+            "karma_delta": w_res["karma_delta"],
+            "points_delta": 3 if dur_min <= 6 else 5,
+            "local_date": ctx.local_date,
+        },
+        status="active",
+    )
+
+
+async def _persist_pulse_log_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    slot = (item.category or "lunch").strip().lower()
+    local_hhmm = format_time_local(ctx.now, ctx.tz_user)
+    if slot == "bedtime":
+        p_res = await pulse_service.confirm_bedtime(ctx.db, ctx.user, now_utc=ctx.now)
+        cid = int((p_res.get("checkin") or {}).get("id") or 0) or None
+        karma = p_res.get("karma") or {}
+    elif slot in {"water", "teeth"}:
+        slot_host = "winddown" if slot == "teeth" and ctx.now.hour >= 15 else "wake"
+        dom_host = "tasks" if slot_host == "winddown" else "sleep"
+        chk = await repo.get_pulse_checkin(ctx.db, ctx.user["id"], ctx.local_date, slot_host)
+        if chk is None:
+            chk = await repo.upsert_pulse_checkin(
+                ctx.db,
+                ctx.user["id"],
+                ctx.local_date,
+                slot_host,
+                dom_host,
+                ctx.now.isoformat(),
+                ctx.now.isoformat(),
+            )
+        cid = int(chk["id"])
+        p_res = await pulse_service.record_hygiene_tick(ctx.db, ctx.user, cid, slot, now_utc=ctx.now)
+        karma = {"delta": p_res.get("delta", 0), "score_after": p_res.get("score_after")}
+    else:
+        slot_key = slot if slot in {"wake", "breakfast", "lunch", "dinner"} else "lunch"
+        dom = "sleep" if slot_key == "wake" else "food"
+        chk = await repo.get_pulse_checkin(ctx.db, ctx.user["id"], ctx.local_date, slot_key)
+        if chk is None:
+            chk = await repo.upsert_pulse_checkin(
+                ctx.db,
+                ctx.user["id"],
+                ctx.local_date,
+                slot_key,
+                dom,
+                ctx.now.isoformat(),
+                ctx.now.isoformat(),
+            )
+        cid = int(chk["id"])
+        p_res = await pulse_service.complete_checkin(ctx.db, ctx.user, cid, now_utc=ctx.now)
+        karma = p_res.get("karma") or {}
+    already_resolved = bool(p_res.get("already_resolved") or p_res.get("already_marked"))
+    prev_status = str(p_res.get("status") or ("done" if p_res.get("already_marked") else ""))
+    late_wake_recorded = bool(p_res.get("late_wake_recorded"))
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pulse_log",
+        target_table="pulse_checkins",
+        target_id=cid,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload={
+            "slot": slot,
+            "delta": int(karma.get("delta") or 0),
+            "score_after": karma.get("score_after"),
+            "already_resolved": already_resolved,
+            "prev_status": prev_status,
+            "late_wake_recorded": late_wake_recorded,
+            "had_early_calendar_event": bool(p_res.get("had_early_calendar_event")),
+            "local_time": local_hhmm,
+            "model_note": item.model_note,
+        },
+        status="active",
+    )
+
+
+async def _persist_rollover_tasks_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    plan_items = rows_to_dicts(await repo.list_day_plan_items(ctx.db, ctx.user["id"], ctx.local_date))
+    unfinished = [p for p in plan_items if not p.get("done")]
+    to_date = (datetime.date.fromisoformat(ctx.local_date) + datetime.timedelta(days=1)).isoformat()
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="rollover_tasks",
+        target_table="confirm_pending",
+        target_id=None,
+        title=f"Перенести хвосты на завтра ({len(unfinished)} шт.)",
+        source_quote=item.source_quote,
+        payload={
+            "kind": "rollover_tasks",
+            "from_date": ctx.local_date,
+            "to_date": to_date,
+            "pending_count": len(unfinished),
+            "short_label": f"перенести {len(unfinished)}",
+        },
+        status="awaiting_confirm",
+    )
+
+
+async def _persist_shift_bedtime_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    target_hhmm = item.schedule.resolved_time if item.schedule else None
+    _, _, is_weekend = pulse_service.get_effective_schedule(ctx.user, ctx.local_date)
+    if target_hhmm:
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="shift_bedtime",
+            target_table="confirm_pending",
+            target_id=None,
+            title=f"Сдвинуть отбой на {target_hhmm}",
+            source_quote=item.source_quote,
+            payload={
+                "kind": "shift_bedtime",
+                "target_hhmm": target_hhmm,
+                "is_weekend": is_weekend,
+                "local_date": ctx.local_date,
+                "short_label": f"отбой {target_hhmm}",
+            },
+            status="awaiting_confirm",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="shift_bedtime",
+        target_table="confirm_pending",
+        target_id=None,
+        title="Уточнить время отбоя (нужен формат HH:MM)",
+        source_quote=item.source_quote,
+        payload={"not_found": True},
+        status="skipped",
+    )
+
+
+async def _persist_shift_wake_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    target_hhmm = item.schedule.resolved_time if item.schedule else None
+    if target_hhmm:
+        prev_wake = str(ctx.user.get("wake_up_time") or "08:00")
+        await repo.update_user_wake(ctx.db, ctx.user["id"], target_hhmm)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="shift_wake",
+            target_table="user_wake_updated",
+            target_id=ctx.user["id"],
+            title=f"Подъём обновлён на {target_hhmm}",
+            source_quote=item.source_quote,
+            payload={"previous_wake": prev_wake, "new_wake": target_hhmm, "model_note": item.model_note},
+            status="active",
+        )
+    if item.category == "no_alarm":
+        target_d = (
+            (datetime.date.fromisoformat(ctx.local_date) + datetime.timedelta(days=1)).isoformat()
+            if "завтра" in (item.source_quote or "").lower()
+            else ctx.local_date
+        )
+        prev_day_off = str(ctx.user.get("day_off_date") or "")
+        await repo.set_user_day_off(ctx.db, ctx.user["id"], target_d)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="shift_wake",
+            target_table="user_day_off",
+            target_id=ctx.user["id"],
+            title=f"Без будильника на {format_date_display(target_d)}",
+            source_quote=item.source_quote,
+            payload={"day_off_date": target_d, "previous_day_off": prev_day_off, "model_note": item.model_note},
+            status="active",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="shift_wake",
+        target_table="confirm_pending",
+        target_id=None,
+        title="Режим без будильника на завтра (уточни время подъёма HH:MM, чтобы изменить расписание)",
+        source_quote=item.source_quote,
+        payload={"no_alarm": False, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_task_delete_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    q_title = item.title or item.source_quote
+    matched = await repo.find_open_day_plan_item_by_title(ctx.db, ctx.user["id"], q_title, ctx.local_date)
+    if matched is None:
+        tom_date = (datetime.date.fromisoformat(ctx.local_date) + datetime.timedelta(days=1)).isoformat()
+        matched = await repo.find_open_day_plan_item_by_title(ctx.db, ctx.user["id"], q_title, tom_date)
+        matched_date = tom_date if matched else ctx.local_date
+    else:
+        matched_date = str(matched.get("plan_date") or ctx.local_date)
+    if matched:
+        await repo.delete_day_plan_item(ctx.db, ctx.user["id"], int(matched["id"]))
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="task_delete",
+            target_table="day_plan_removed",
+            target_id=int(matched["id"]),
+            title=str(matched.get("title") or item.title),
+            source_quote=item.source_quote,
+            payload={"removed_item": dict(matched), "plan_date": matched_date, "model_note": item.model_note},
+            status="active",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="task_delete",
+        target_table="day_plan_removed",
+        target_id=None,
+        title=q_title,
+        source_quote=item.source_quote,
+        payload={"not_found": True, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_reminder_delete_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    q_title = item.title or item.source_quote
+    matched_rem = await repo.find_custom_reminder_by_title(ctx.db, ctx.user["id"], q_title)
+    if matched_rem:
+        await repo.delete_custom_reminder(ctx.db, ctx.user["id"], int(matched_rem["id"]))
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="reminder_delete",
+            target_table="custom_reminder_removed",
+            target_id=int(matched_rem["id"]),
+            title=str(matched_rem.get("title") or item.title),
+            source_quote=item.source_quote,
+            payload={"removed_item": dict(matched_rem), "model_note": item.model_note},
+            status="active",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="reminder_delete",
+        target_table="custom_reminder_removed",
+        target_id=None,
+        title=q_title,
+        source_quote=item.source_quote,
+        payload={"not_found": True, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_reminder_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    sched = item.schedule
+    if sched and not sched.is_ambiguous and sched.resolved_date and sched.resolved_time:
+        rem_id = await repo.create_custom_reminder(
+            ctx.db,
+            user_id=ctx.user["id"],
+            title=item.title,
+            reminder_time=sched.resolved_time,
+            frequency_days=9999,
+            target_weekday=None,
+        )
+        last_sent = compute_one_time_last_sent(sched.resolved_date, ctx.local_date, 9999)
+        if last_sent:
+            await repo.set_custom_reminder_sent(ctx.db, rem_id, last_sent)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="reminder",
+            target_table="custom_reminders",
+            target_id=rem_id,
+            title=item.title,
+            source_quote=item.source_quote,
+            payload={
+                "resolved_date": sched.resolved_date,
+                "resolved_time": sched.resolved_time,
+                "model_note": item.model_note,
+            },
+            status="active",
+        )
+    payload = {
+        "title": item.title,
+        "resolved_date": sched.resolved_date if sched else None,
+        "ambiguity_reason": sched.ambiguity_reason if sched else "vague_when",
+        "candidate_times": sched.candidate_times if sched else [],
+        "question": sched.question if sched else "На какую дату и время поставить напоминание?",
+        "model_note": item.model_note,
+    }
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pending_clarification",
+        target_table="pending",
+        target_id=None,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload=payload,
+        status="clarifying",
+    )
+
+
+async def _persist_calendar_event_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    sched = item.schedule
+    if sched and not sched.is_ambiguous and sched.resolved_date and sched.resolved_time:
+        st_hhmm = sched.resolved_time
+        en_hhmm = _compute_end_hhmm(st_hhmm, item.duration_minutes)
+        cal_res = await calendar_service.create_unified_event(
+            ctx.db,
+            ctx.user,
+            title=item.title,
+            event_date=sched.resolved_date,
+            start_time=st_hhmm,
+            end_time=en_hhmm,
+            location=item.location,
+            category="inbox",
+            push_to_google=True,
+            now_utc=ctx.now,
+        )
+        ev_obj = cal_res.get("event") or {}
+        ev_id = int(ev_obj["id"]) if ev_obj.get("id") else None
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="calendar_event",
+            target_table="calendar_event_created",
+            target_id=ev_id,
+            title=item.title,
+            source_quote=item.source_quote,
+            payload={
+                "storage": cal_res.get("storage") or "local",
+                "google_synced": bool(cal_res.get("google_synced")),
+                "google_event_id": str(cal_res.get("google_event_id") or ""),
+                "external_uid": str(ev_obj.get("external_uid") or ""),
+                "resolved_date": sched.resolved_date,
+                "start_time": st_hhmm,
+                "end_time": en_hhmm,
+                "location": item.location,
+                "model_note": item.model_note,
+            },
+            status="active",
+        )
+    payload = {
+        "title": item.title,
+        "is_calendar_event": True,
+        "duration_minutes": int(item.duration_minutes or 60),
+        "location": item.location,
+        "resolved_date": sched.resolved_date if sched else None,
+        "ambiguity_reason": sched.ambiguity_reason if sched else "vague_when",
+        "candidate_times": sched.candidate_times if sched else [],
+        "question": sched.question if sched else "На какую дату и время добавить событие в календарь?",
+        "model_note": item.model_note,
+    }
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pending_clarification",
+        target_table="pending",
+        target_id=None,
+        title=item.title,
+        source_quote=item.source_quote,
+        payload=payload,
+        status="clarifying",
+    )
+
+
+async def _persist_journal_or_done_item(
+    ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem, eff_kind: str
+) -> int:
+    entry_type = eff_kind if eff_kind in {"diary", "idea", "done"} else "diary"
+    action_payload: dict[str, Any] = {
+        "model_note": item.model_note,
+        "tags": item.tags,
+    }
+    action_title = item.title
+    if entry_type == "done":
+        matched_task = await repo.find_open_day_plan_item_by_title(
+            ctx.db, ctx.user["id"], item.title or item.source_quote, ctx.local_date
+        )
+        if matched_task is None and item.source_quote and item.source_quote != item.title:
+            matched_task = await repo.find_open_day_plan_item_by_title(
+                ctx.db, ctx.user["id"], item.source_quote, ctx.local_date
+            )
+        if matched_task:
+            task_id = int(matched_task["id"])
+            task_title = str(matched_task.get("title") or item.title)
+            await repo.mark_day_plan_item_done(ctx.db, task_id, done=True)
+            karma_res = await karma_service.record_karma_event(
+                ctx.db,
+                ctx.user,
+                domain="tasks",
+                event_type="task_done",
+                delta=2,
+                reason=f"Выполнена задача «{task_title}»",
+                now_utc=ctx.now,
+            )
+            action_payload["completed_task_id"] = task_id
+            action_payload["completed_task_title"] = task_title
+            action_payload["karma_delta"] = int(karma_res.get("delta") or 0)
+            action_payload["score_after"] = karma_res.get("score_after")
+            if not repo._normalize_task_tokens(item.title)[1]:
+                action_title = task_title
+
+    entry_id = await repo.create_journal_entry(
+        ctx.db,
+        user_id=ctx.user["id"],
+        entry_type=entry_type,
+        entry_date=ctx.local_date,
+        source=ctx.source,
+        user_text=item.source_quote,
+        title=action_title,
+        model_note=item.model_note,
+        tags=item.tags,
+        inbox_message_id=ctx.inbox_id,
+    )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind=entry_type,
+        target_table="journal_entries",
+        target_id=entry_id,
+        title=action_title,
+        source_quote=item.source_quote,
+        payload=action_payload,
+        status="active",
+    )
+
+
+_PERSIST_ITEM_HANDLERS: dict[str, Callable[..., Any]] = {
+    "task": _persist_task_item,
+    "shopping": _persist_shopping_item,
+    "expense": _persist_expense_item,
+    "shopping_remove": _persist_shopping_remove_item,
+    "pantry_add": _persist_pantry_add_item,
+    "pantry_remove": _persist_pantry_remove_item,
+    "recipe_add": _persist_recipe_add_item,
+    "meal_log": _persist_meal_log_item,
+    "weight_log": _persist_weight_log_item,
+    "workout_log": _persist_workout_log_item,
+    "pulse_log": _persist_pulse_log_item,
+    "rollover_tasks": _persist_rollover_tasks_item,
+    "shift_bedtime": _persist_shift_bedtime_item,
+    "shift_wake": _persist_shift_wake_item,
+    "task_delete": _persist_task_delete_item,
+    "reminder_delete": _persist_reminder_delete_item,
+    "reminder": _persist_reminder_item,
+    "calendar_event": _persist_calendar_event_item,
+}
+
+
 async def _persist_parsed_items(
     db,
     user: dict[str, Any],
@@ -873,923 +1883,40 @@ async def _persist_parsed_items(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     actions: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
-    source = inbox_row.get("source") or "text"
-    inbox_id = int(inbox_row["id"])
     now = now_utc or utc_now()
     is_single_item = len(parsed.items) == 1
-    pre_parsed_meals: dict[int, dict[str, Any]] = {}
-    if not is_student_mode(user):
-        meal_indices = [idx for idx, it in enumerate(parsed.items) if it.kind == "meal_log"]
-        if len(meal_indices) >= 2:
-            async def _pre_parse(it: ParsedInboxItem) -> dict[str, Any]:
-                raw_q, _, th_q = _build_meal_raw_for_parse(
-                    inbox_row,
-                    source_quote=it.source_quote,
-                    title_hint=it.title,
-                    is_single_item=is_single_item,
-                )
-                return await fitness_nutrition.parse_meal_input(
-                    raw_text=raw_q,
-                    llm_client_instance=llm_client_instance,
-                    db=db,
-                    user_id=int(user["id"]),
-                    allow_clarification=True,
-                    allow_web_lookup=True,
-                    title_hint=th_q,
-                    meal_slot_hint=it.category,
-                )
-
-            results = await asyncio.gather(
-                *(_pre_parse(parsed.items[idx]) for idx in meal_indices),
-                return_exceptions=True,
-            )
-            for idx, res in zip(meal_indices, results):
-                if isinstance(res, dict):
-                    pre_parsed_meals[idx] = res
+    pre_parsed_meals = await _pre_parse_batch_meals(
+        db,
+        user,
+        inbox_row,
+        parsed.items,
+        is_single_item=is_single_item,
+        llm_client_instance=llm_client_instance,
+    )
+    ctx = _PersistBatchContext(
+        db=db,
+        user=user,
+        inbox_row=inbox_row,
+        inbox_id=int(inbox_row["id"]),
+        source=str(inbox_row.get("source") or "text"),
+        local_date=local_date,
+        now=now,
+        tz_user=str(user.get("timezone") or "UTC"),
+        student_mode=is_student_mode(user),
+        is_single_item=is_single_item,
+        llm_client_instance=llm_client_instance,
+        pre_parsed_meals=pre_parsed_meals,
+    )
 
     for idx, item in enumerate(parsed.items):
         kind = item.kind
-        if is_student_mode(user) and kind in {
-            "shopping",
-            "shopping_remove",
-            "pantry_add",
-            "pantry_remove",
-            "pantry_use",
-            "meal_done",
-            "expense",
-            "meal_log",
-            "weight_log",
-            "workout_log",
-        }:
+        if ctx.student_mode and kind in _STUDENT_REMAPPED_KINDS:
             kind = "task" if kind == "shopping" else "diary"
-        if kind == "task":
-            tz_user = str(user.get("timezone") or "UTC")
-            task_date = _resolve_task_plan_date(item, local_date, now, tz_user)
-            item_id = await repo.add_day_plan_item(
-                db,
-                user["id"],
-                task_date,
-                item.title,
-                category="inbox",
-                is_important=False,
-            )
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="task",
-                target_table="day_plan_items",
-                target_id=item_id,
-                title=item.title,
-                source_quote=item.source_quote,
-                payload={
-                    "plan_date": task_date,
-                    "created_date": local_date,
-                    "model_note": item.model_note,
-                    "tags": item.tags,
-                },
-                status="active",
-            )
-        elif kind == "shopping":
-            shop_id = await repo.create_shopping_item(
-                db,
-                user["id"],
-                item.title,
-                qty=item.quantity,
-                unit=item.unit,
-                category="food",
-                scope="household",
-            )
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="shopping",
-                target_table="shopping_list",
-                target_id=shop_id,
-                title=item.title,
-                source_quote=item.source_quote,
-                payload={"quantity": item.quantity, "unit": item.unit, "model_note": item.model_note},
-                status="active",
-            )
-        elif kind == "expense":
-            amt = float(item.amount or 0.0)
-            cat = (item.category or item.title or "другое").strip().lower()
-            if amt > 0:
-                exp_id = await repo.add_expense(db, user["id"], amt, cat)
-                limit_payload: dict[str, Any] = {}
-                try:
-                    cats = await repo.list_budget_categories(db, user["id"])
-                    match_cat = next(
-                        (dict(c) for c in cats if str(c["category"] or "").strip().casefold() == cat.casefold()),
-                        None,
-                    )
-                    if match_cat and float(match_cat.get("limit_amount") or 0) > 0:
-                        cat_lim = float(match_cat["limit_amount"])
-                        spent_30 = float(await repo.category_expense_sum(db, user["id"], cat, days=30))
-                        if spent_30 > cat_lim:
-                            limit_payload = {
-                                "limit_exceeded": True,
-                                "cat_limit": cat_lim,
-                                "spent_month": spent_30,
-                            }
-                except Exception:
-                    pass
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="expense",
-                    target_table="expenses",
-                    target_id=exp_id,
-                    title=item.title or cat.capitalize(),
-                    source_quote=item.source_quote,
-                    payload={"amount": amt, "category": cat, "model_note": item.model_note, **limit_payload},
-                    status="active",
-                )
-            else:
-                entry_id = await repo.create_journal_entry(
-                    db,
-                    user_id=user["id"],
-                    entry_type="diary",
-                    entry_date=local_date,
-                    source=source,
-                    user_text=item.source_quote,
-                    title=item.title,
-                    model_note=item.model_note,
-                    tags=item.tags,
-                    inbox_message_id=inbox_id,
-                )
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="diary",
-                    target_table="journal_entries",
-                    target_id=entry_id,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={"model_note": item.model_note, "tags": item.tags},
-                    status="active",
-                )
-        elif kind == "shopping_remove":
-            removed = await repo.find_and_delete_shopping_item_by_name(
-                db, user["id"], item.title or item.source_quote, scope="household"
-            )
-            if removed:
-                removed_name = str(removed.get("item_name") or item.title)
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shopping_remove",
-                    target_table="shopping_list_removed",
-                    target_id=int(removed["id"]) if removed.get("id") else None,
-                    title=removed_name,
-                    source_quote=item.source_quote,
-                    payload={"removed_item": dict(removed), "model_note": item.model_note},
-                    status="active",
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shopping_remove",
-                    target_table="shopping_list_removed",
-                    target_id=None,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={"not_found": True, "model_note": item.model_note},
-                    status="skipped",
-                )
-        elif kind == "pantry_add":
-            qty, unit = _resolve_pantry_qty_unit(
-                float(item.quantity or 1.0),
-                str(item.unit or "шт"),
-                item.source_quote or "",
-            )
-            cat = (item.category or "").strip()
-            if not cat or cat.lower() in {"продукты", "прочее", "misc", "food"}:
-                cat = kitchen_ai.guess_pantry_category(item.title)
-            up_res = await repo.upsert_pantry_item_with_meta(
-                db,
-                user["id"],
-                item.title,
-                amount=qty,
-                unit=unit,
-                expires_at=None,
-                category=cat,
-            )
-            pantry_id = int(up_res["id"])
-            synced_shop = await repo.find_and_delete_shopping_item_by_name(
-                db, user["id"], item.title, scope="household"
-            )
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="pantry_add",
-                target_table="pantry_items",
-                target_id=pantry_id,
-                title=item.title,
-                source_quote=item.source_quote,
-                payload={
-                    "quantity": qty,
-                    "unit": unit,
-                    "merged": bool(up_res.get("merged")),
-                    "prev_amount": up_res.get("prev_amount"),
-                    "prev_unit": up_res.get("prev_unit"),
-                    "total_amount": up_res.get("new_amount"),
-                    "total_unit": up_res.get("new_unit"),
-                    "synced_shopping_item": dict(synced_shop) if synced_shop else None,
-                    "model_note": item.model_note,
-                },
-                status="active",
-            )
-        elif kind == "pantry_remove":
-            matched_p = await repo.find_pantry_item_by_name(
-                db, user["id"], item.title or item.source_quote
-            )
-            if matched_p:
-                req_qty, req_unit = kitchen_ai.parse_requested_deduct_qty(
-                    item.source_quote or item.title or ""
-                )
-                deduct_amt = kitchen_ai.compute_pantry_deduct_amount(
-                    matched_p, req_qty, req_unit, default_single=False
-                )
-                dres = await kitchen_ai.deduct_pantry_entry(
-                    db, user["id"], int(matched_p["id"]), deduct_amt
-                )
-                removed_p = dres.get("prev_item") or matched_p
-                removed_name = str(removed_p.get("name") or item.title)
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="pantry_remove",
-                    target_table="pantry_removed",
-                    target_id=int(removed_p["id"]) if removed_p.get("id") else None,
-                    title=removed_name,
-                    source_quote=item.source_quote,
-                    payload={
-                        "removed_item": dict(removed_p),
-                        "partial": not bool(dres.get("deleted", True)),
-                        "deducted": dres.get("deducted"),
-                        "remaining": dres.get("remaining"),
-                        "unit": dres.get("unit"),
-                        "model_note": item.model_note,
-                    },
-                    status="active",
-                )
-            elif re.match(
-                r"(?iu)^(?:я\s+|мы\s+|уже\s+|только\s+что\s+)?(?:съел|доел|выпил|поел|позавтракал|пообедал|поужинал|перекусил)\b",
-                (item.source_quote or "").strip(),
-            ):
-                action_id = await _persist_meal_item(
-                    db,
-                    user,
-                    inbox_row,
-                    source_quote=item.source_quote,
-                    title_hint=item.title,
-                    local_date=local_date,
-                    now_utc=now,
-                    llm_client_instance=llm_client_instance,
-                    is_single_item=is_single_item,
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="pantry_remove",
-                    target_table="pantry_removed",
-                    target_id=None,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={"not_found": True, "model_note": item.model_note},
-                    status="skipped",
-                )
-        elif kind == "recipe_add":
-            raw_for_recipe = (item.source_quote or inbox_row.get("raw_text") or item.title or "").strip()
-            wellness_row = await repo.get_wellness(db, int(user["id"]))
-            raw_prof = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "omnivore").strip().lower()
-            meal_profile = raw_prof if raw_prof in {"omnivore", "vegetarian", "vegan"} else "omnivore"
-            offline_raw = kitchen_ai._parse_recipe_text_offline(raw_for_recipe)  # noqa: SLF001
-            parsed_rec: Optional[dict[str, Any]] = None
-            if (
-                offline_raw
-                and len(offline_raw.get("ingredients") or []) >= 2
-                and len(offline_raw.get("steps") or []) >= 1
-            ):
-                parsed_rec = kitchen_ai._normalize_ai_recipe(  # noqa: SLF001
-                    offline_raw,
-                    profile=meal_profile,
-                    eff_slot="lunch",
-                    source="chat_capture",
-                )
-            if parsed_rec is None:
-                imp = await kitchen_ai.parse_recipe_from_input(
-                    raw_text=raw_for_recipe,
-                    profile=meal_profile,
-                    llm_client_instance=llm_client_instance,
-                )
-                if imp.get("ok") and isinstance(imp.get("recipe"), dict):
-                    parsed_rec = imp["recipe"]
-
-            if parsed_rec:
-                saved = await repo.upsert_user_recipe(
-                    db,
-                    int(user["id"]),
-                    title=str(parsed_rec.get("title") or item.title or "Рецепт"),
-                    desc=str(parsed_rec.get("desc") or ""),
-                    tags=list(parsed_rec.get("tags") or item.tags or []),
-                    base_servings=int(parsed_rec.get("base_servings") or 2),
-                    time_minutes=int(parsed_rec.get("time_minutes") or 20),
-                    ingredients=list(parsed_rec.get("ingredients") or []),
-                    steps=list(parsed_rec.get("steps") or []),
-                    nutrition=parsed_rec.get("nutrition") if isinstance(parsed_rec.get("nutrition"), dict) else None,
-                    source="chat_capture",
-                    source_label="Из чата",
-                )
-                recipe_key = str(saved.get("id") or saved.get("recipe_key") or "").strip()
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="recipe_add",
-                    target_table="user_recipes",
-                    target_id=int(saved.get("db_id") or 0) or None,
-                    title=str(saved.get("title") or item.title or "Рецепт"),
-                    source_quote=item.source_quote[:500],
-                    payload={
-                        "recipe_key": recipe_key,
-                        "servings": saved.get("base_servings"),
-                        "time_minutes": saved.get("time_minutes"),
-                        "ingredients_count": len(saved.get("ingredients") or []),
-                        "model_note": item.model_note,
-                    },
-                    status="active",
-                )
-            else:
-                entry_id = await repo.create_journal_entry(
-                    db,
-                    user_id=user["id"],
-                    entry_type="diary",
-                    entry_date=local_date,
-                    source=source,
-                    user_text=item.source_quote,
-                    title=item.title or "Рецепт",
-                    model_note=item.model_note or "Не удалось структурировать рецепт; сохранено заметкой.",
-                    tags=item.tags or ["рецепт"],
-                    inbox_message_id=inbox_id,
-                )
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="diary",
-                    target_table="journal_entries",
-                    target_id=entry_id,
-                    title=item.title or "Рецепт",
-                    source_quote=item.source_quote[:500],
-                    payload={"model_note": item.model_note},
-                    status="active",
-                )
-        elif kind == "meal_log":
-            action_id = await _persist_meal_item(
-                db,
-                user,
-                inbox_row,
-                source_quote=item.source_quote,
-                title_hint=item.title,
-                local_date=local_date,
-                now_utc=now,
-                llm_client_instance=llm_client_instance,
-                is_single_item=is_single_item,
-                meal_slot_hint=item.category,
-                pre_parsed_meal=pre_parsed_meals.get(idx),
-            )
-        elif kind == "weight_log":
-            scale_res = await fitness_nutrition.parse_smart_scale_input(
-                raw_text=item.source_quote or item.title,
-                llm_client_instance=llm_client_instance,
-            )
-            if scale_res.get("ok"):
-                wid = await repo.add_weight(
-                    db,
-                    int(user["id"]),
-                    float(scale_res["weight"]),
-                    body_fat_pct=scale_res.get("body_fat_pct"),
-                    muscle_mass_kg=scale_res.get("muscle_mass_kg"),
-                    water_pct=scale_res.get("water_pct"),
-                    visceral_fat=scale_res.get("visceral_fat"),
-                    bmi=scale_res.get("bmi"),
-                    source=str(scale_res.get("source") or source),
-                )
-                trend = await repo.body_metrics_trend(db, int(user["id"]), days=30)
-                t_fb = fitness_nutrition.format_body_trend_feedback(
-                    trend, str(user.get("weight_goal") or "loss")
-                )
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="weight_log",
-                    target_table="weights",
-                    target_id=wid,
-                    title=f"{float(scale_res['weight']):.1f} кг",
-                    source_quote=item.source_quote,
-                    payload={
-                        "weight": scale_res["weight"],
-                        "body_fat_pct": scale_res.get("body_fat_pct"),
-                        "muscle_mass_kg": scale_res.get("muscle_mass_kg"),
-                        "trend_note": t_fb,
-                    },
-                    status="active",
-                )
-            else:
-                entry_id = await repo.create_journal_entry(
-                    db,
-                    user_id=user["id"],
-                    entry_type="diary",
-                    entry_date=local_date,
-                    source=source,
-                    user_text=item.source_quote,
-                    title=item.title,
-                    model_note=item.model_note,
-                    tags=item.tags,
-                    inbox_message_id=inbox_id,
-                )
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="diary",
-                    target_table="journal_entries",
-                    target_id=entry_id,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={"model_note": item.model_note},
-                    status="active",
-                )
-        elif kind == "workout_log":
-            raw_w = item.source_quote or item.title
-            m_dur = re.search(r"(\d+)\s*(?:мин\w*|м)\b", raw_w.lower())
-            m_hr = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:час\w*|ч)\b", raw_w.lower())
-            if m_dur:
-                dur_min = max(2, min(180, int(m_dur.group(1))))
-            elif m_hr:
-                dur_min = max(5, min(180, int(round(float(m_hr.group(1).replace(",", ".")) * 60))))
-            else:
-                dur_min = 15
-            w_res = await fitness_nutrition.complete_workout(
-                db,
-                user,
-                {
-                    "title": item.title or "Тренировка",
-                    "duration_min": dur_min,
-                    "focus_area": "full_body",
-                    "equipment_used": ", ".join(repo.get_user_equipment(user)) or "свой вес",
-                    "intensity": "moderate" if dur_min >= 12 else "easy",
-                    "kcal_burned": max(20, int(round(dur_min * 6.0))),
-                },
-                is_lazy_start=(dur_min <= 6),
-                now_utc=now,
-            )
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="workout_log",
-                target_table="workout_logs",
-                target_id=int(w_res["log_id"]),
-                title=w_res["title"],
-                source_quote=item.source_quote,
-                payload={
-                    "duration_min": w_res["duration_min"],
-                    "kcal_burned": w_res["kcal_burned"],
-                    "karma_delta": w_res["karma_delta"],
-                    "points_delta": 3 if dur_min <= 6 else 5,
-                    "local_date": local_date,
-                },
-                status="active",
-            )
-        elif kind == "pulse_log":
-            slot = (item.category or "lunch").strip().lower()
-            tz = user.get("timezone") or "UTC"
-            local_hhmm = format_time_local(now, tz)
-            if slot == "bedtime":
-                p_res = await pulse_service.confirm_bedtime(db, user, now_utc=now)
-                cid = int((p_res.get("checkin") or {}).get("id") or 0) or None
-                karma = p_res.get("karma") or {}
-            elif slot in {"water", "teeth"}:
-                slot_host = "winddown" if slot == "teeth" and now.hour >= 15 else "wake"
-                dom_host = "tasks" if slot_host == "winddown" else "sleep"
-                chk = await repo.get_pulse_checkin(db, user["id"], local_date, slot_host)
-                if chk is None:
-                    chk = await repo.upsert_pulse_checkin(
-                        db,
-                        user["id"],
-                        local_date,
-                        slot_host,
-                        dom_host,
-                        now.isoformat(),
-                        now.isoformat(),
-                    )
-                cid = int(chk["id"])
-                p_res = await pulse_service.record_hygiene_tick(db, user, cid, slot, now_utc=now)
-                karma = {"delta": p_res.get("delta", 0), "score_after": p_res.get("score_after")}
-            else:
-                slot_key = slot if slot in {"wake", "breakfast", "lunch", "dinner"} else "lunch"
-                dom = "sleep" if slot_key == "wake" else "food"
-                chk = await repo.get_pulse_checkin(db, user["id"], local_date, slot_key)
-                if chk is None:
-                    chk = await repo.upsert_pulse_checkin(
-                        db,
-                        user["id"],
-                        local_date,
-                        slot_key,
-                        dom,
-                        now.isoformat(),
-                        now.isoformat(),
-                    )
-                cid = int(chk["id"])
-                p_res = await pulse_service.complete_checkin(db, user, cid, now_utc=now)
-                karma = p_res.get("karma") or {}
-            already_resolved = bool(p_res.get("already_resolved") or p_res.get("already_marked"))
-            prev_status = str(p_res.get("status") or ("done" if p_res.get("already_marked") else ""))
-            late_wake_recorded = bool(p_res.get("late_wake_recorded"))
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="pulse_log",
-                target_table="pulse_checkins",
-                target_id=cid,
-                title=item.title,
-                source_quote=item.source_quote,
-                payload={
-                    "slot": slot,
-                    "delta": int(karma.get("delta") or 0),
-                    "score_after": karma.get("score_after"),
-                    "already_resolved": already_resolved,
-                    "prev_status": prev_status,
-                    "late_wake_recorded": late_wake_recorded,
-                    "had_early_calendar_event": bool(p_res.get("had_early_calendar_event")),
-                    "local_time": local_hhmm,
-                    "model_note": item.model_note,
-                },
-                status="active",
-            )
-        elif kind == "rollover_tasks":
-            plan_items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
-            unfinished = [p for p in plan_items if not p.get("done")]
-            to_date = (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind="rollover_tasks",
-                target_table="confirm_pending",
-                target_id=None,
-                title=f"Перенести хвосты на завтра ({len(unfinished)} шт.)",
-                source_quote=item.source_quote,
-                payload={
-                    "kind": "rollover_tasks",
-                    "from_date": local_date,
-                    "to_date": to_date,
-                    "pending_count": len(unfinished),
-                    "short_label": f"перенести {len(unfinished)}",
-                },
-                status="awaiting_confirm",
-            )
-        elif kind == "shift_bedtime":
-            target_hhmm = item.schedule.resolved_time if item.schedule else None
-            _, _, is_weekend = pulse_service.get_effective_schedule(user, local_date)
-            if target_hhmm:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shift_bedtime",
-                    target_table="confirm_pending",
-                    target_id=None,
-                    title=f"Сдвинуть отбой на {target_hhmm}",
-                    source_quote=item.source_quote,
-                    payload={
-                        "kind": "shift_bedtime",
-                        "target_hhmm": target_hhmm,
-                        "is_weekend": is_weekend,
-                        "local_date": local_date,
-                        "short_label": f"отбой {target_hhmm}",
-                    },
-                    status="awaiting_confirm",
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shift_bedtime",
-                    target_table="confirm_pending",
-                    target_id=None,
-                    title="Уточнить время отбоя (нужен формат HH:MM)",
-                    source_quote=item.source_quote,
-                    payload={"not_found": True},
-                    status="skipped",
-                )
-        elif kind == "shift_wake":
-            target_hhmm = item.schedule.resolved_time if item.schedule else None
-            if target_hhmm:
-                prev_wake = str(user.get("wake_up_time") or "08:00")
-                await repo.update_user_wake(db, user["id"], target_hhmm)
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shift_wake",
-                    target_table="user_wake_updated",
-                    target_id=user["id"],
-                    title=f"Подъём обновлён на {target_hhmm}",
-                    source_quote=item.source_quote,
-                    payload={"previous_wake": prev_wake, "new_wake": target_hhmm, "model_note": item.model_note},
-                    status="active",
-                )
-            elif item.category == "no_alarm":
-                target_d = (
-                    (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
-                    if "завтра" in (item.source_quote or "").lower()
-                    else local_date
-                )
-                prev_day_off = str(user.get("day_off_date") or "")
-                await repo.set_user_day_off(db, user["id"], target_d)
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shift_wake",
-                    target_table="user_day_off",
-                    target_id=user["id"],
-                    title=f"Без будильника на {format_date_display(target_d)}",
-                    source_quote=item.source_quote,
-                    payload={"day_off_date": target_d, "previous_day_off": prev_day_off, "model_note": item.model_note},
-                    status="active",
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="shift_wake",
-                    target_table="confirm_pending",
-                    target_id=None,
-                    title="Режим без будильника на завтра (уточни время подъёма HH:MM, чтобы изменить расписание)",
-                    source_quote=item.source_quote,
-                    payload={"no_alarm": False, "model_note": item.model_note},
-                    status="skipped",
-                )
-        elif kind == "task_delete":
-            q_title = item.title or item.source_quote
-            matched = await repo.find_open_day_plan_item_by_title(db, user["id"], q_title, local_date)
-            if matched is None:
-                tom_date = (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
-                matched = await repo.find_open_day_plan_item_by_title(db, user["id"], q_title, tom_date)
-                matched_date = tom_date if matched else local_date
-            else:
-                matched_date = str(matched.get("plan_date") or local_date)
-            if matched:
-                await repo.delete_day_plan_item(db, user["id"], int(matched["id"]))
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="task_delete",
-                    target_table="day_plan_removed",
-                    target_id=int(matched["id"]),
-                    title=str(matched.get("title") or item.title),
-                    source_quote=item.source_quote,
-                    payload={"removed_item": dict(matched), "plan_date": matched_date, "model_note": item.model_note},
-                    status="active",
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="task_delete",
-                    target_table="day_plan_removed",
-                    target_id=None,
-                    title=q_title,
-                    source_quote=item.source_quote,
-                    payload={"not_found": True, "model_note": item.model_note},
-                    status="skipped",
-                )
-        elif kind == "reminder_delete":
-            q_title = item.title or item.source_quote
-            matched_rem = await repo.find_custom_reminder_by_title(db, user["id"], q_title)
-            if matched_rem:
-                await repo.delete_custom_reminder(db, user["id"], int(matched_rem["id"]))
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="reminder_delete",
-                    target_table="custom_reminder_removed",
-                    target_id=int(matched_rem["id"]),
-                    title=str(matched_rem.get("title") or item.title),
-                    source_quote=item.source_quote,
-                    payload={"removed_item": dict(matched_rem), "model_note": item.model_note},
-                    status="active",
-                )
-            else:
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="reminder_delete",
-                    target_table="custom_reminder_removed",
-                    target_id=None,
-                    title=q_title,
-                    source_quote=item.source_quote,
-                    payload={"not_found": True, "model_note": item.model_note},
-                    status="skipped",
-                )
-        elif kind == "reminder":
-            sched = item.schedule
-            if sched and not sched.is_ambiguous and sched.resolved_date and sched.resolved_time:
-                rem_id = await repo.create_custom_reminder(
-                    db,
-                    user_id=user["id"],
-                    title=item.title,
-                    reminder_time=sched.resolved_time,
-                    frequency_days=9999,
-                    target_weekday=None,
-                )
-                last_sent = compute_one_time_last_sent(sched.resolved_date, local_date, 9999)
-                if last_sent:
-                    await repo.set_custom_reminder_sent(db, rem_id, last_sent)
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="reminder",
-                    target_table="custom_reminders",
-                    target_id=rem_id,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={
-                        "resolved_date": sched.resolved_date,
-                        "resolved_time": sched.resolved_time,
-                        "model_note": item.model_note,
-                    },
-                    status="active",
-                )
-            else:
-                payload = {
-                    "title": item.title,
-                    "resolved_date": sched.resolved_date if sched else None,
-                    "ambiguity_reason": sched.ambiguity_reason if sched else "vague_when",
-                    "candidate_times": sched.candidate_times if sched else [],
-                    "question": sched.question if sched else "На какую дату и время поставить напоминание?",
-                    "model_note": item.model_note,
-                }
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="pending_clarification",
-                    target_table="pending",
-                    target_id=None,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload=payload,
-                    status="clarifying",
-                )
-        elif kind == "calendar_event":
-            sched = item.schedule
-            if sched and not sched.is_ambiguous and sched.resolved_date and sched.resolved_time:
-                st_hhmm = sched.resolved_time
-                en_hhmm = _compute_end_hhmm(st_hhmm, item.duration_minutes)
-                cal_res = await calendar_service.create_unified_event(
-                    db,
-                    user,
-                    title=item.title,
-                    event_date=sched.resolved_date,
-                    start_time=st_hhmm,
-                    end_time=en_hhmm,
-                    location=item.location,
-                    category="inbox",
-                    push_to_google=True,
-                    now_utc=now,
-                )
-                ev_obj = cal_res.get("event") or {}
-                ev_id = int(ev_obj["id"]) if ev_obj.get("id") else None
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="calendar_event",
-                    target_table="calendar_event_created",
-                    target_id=ev_id,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload={
-                        "storage": cal_res.get("storage") or "local",
-                        "google_synced": bool(cal_res.get("google_synced")),
-                        "google_event_id": str(cal_res.get("google_event_id") or ""),
-                        "external_uid": str(ev_obj.get("external_uid") or ""),
-                        "resolved_date": sched.resolved_date,
-                        "start_time": st_hhmm,
-                        "end_time": en_hhmm,
-                        "location": item.location,
-                        "model_note": item.model_note,
-                    },
-                    status="active",
-                )
-            else:
-                payload = {
-                    "title": item.title,
-                    "is_calendar_event": True,
-                    "duration_minutes": int(item.duration_minutes or 60),
-                    "location": item.location,
-                    "resolved_date": sched.resolved_date if sched else None,
-                    "ambiguity_reason": sched.ambiguity_reason if sched else "vague_when",
-                    "candidate_times": sched.candidate_times if sched else [],
-                    "question": sched.question if sched else "На какую дату и время добавить событие в календарь?",
-                    "model_note": item.model_note,
-                }
-                action_id = await repo.create_inbox_action(
-                    db,
-                    user_id=user["id"],
-                    inbox_message_id=inbox_id,
-                    item_kind="pending_clarification",
-                    target_table="pending",
-                    target_id=None,
-                    title=item.title,
-                    source_quote=item.source_quote,
-                    payload=payload,
-                    status="clarifying",
-                )
+        handler = _PERSIST_ITEM_HANDLERS.get(kind)
+        if handler is not None:
+            action_id = await handler(ctx, idx, item)
         else:
-            entry_type = kind if kind in {"diary", "idea", "done"} else "diary"
-            action_payload: dict[str, Any] = {
-                "model_note": item.model_note,
-                "tags": item.tags,
-            }
-            action_title = item.title
-            if entry_type == "done":
-                matched_task = await repo.find_open_day_plan_item_by_title(
-                    db, user["id"], item.title or item.source_quote, local_date
-                )
-                if matched_task is None and item.source_quote and item.source_quote != item.title:
-                    matched_task = await repo.find_open_day_plan_item_by_title(
-                        db, user["id"], item.source_quote, local_date
-                    )
-                if matched_task:
-                    task_id = int(matched_task["id"])
-                    task_title = str(matched_task.get("title") or item.title)
-                    await repo.mark_day_plan_item_done(db, task_id, done=True)
-                    karma_res = await karma_service.record_karma_event(
-                        db,
-                        user,
-                        domain="tasks",
-                        event_type="task_done",
-                        delta=2,
-                        reason=f"Выполнена задача «{task_title}»",
-                        now_utc=now,
-                    )
-                    action_payload["completed_task_id"] = task_id
-                    action_payload["completed_task_title"] = task_title
-                    action_payload["karma_delta"] = int(karma_res.get("delta") or 0)
-                    action_payload["score_after"] = karma_res.get("score_after")
-                    if not repo._normalize_task_tokens(item.title)[1]:
-                        action_title = task_title
-
-            entry_id = await repo.create_journal_entry(
-                db,
-                user_id=user["id"],
-                entry_type=entry_type,
-                entry_date=local_date,
-                source=source,
-                user_text=item.source_quote,
-                title=action_title,
-                model_note=item.model_note,
-                tags=item.tags,
-                inbox_message_id=inbox_id,
-            )
-            action_id = await repo.create_inbox_action(
-                db,
-                user_id=user["id"],
-                inbox_message_id=inbox_id,
-                item_kind=entry_type,
-                target_table="journal_entries",
-                target_id=entry_id,
-                title=action_title,
-                source_quote=item.source_quote,
-                payload=action_payload,
-                status="active",
-            )
+            action_id = await _persist_journal_or_done_item(ctx, idx, item, kind)
 
         action_row = await repo.get_inbox_action(db, user["id"], action_id)
         if action_row:
@@ -1911,7 +2038,7 @@ def _latest_food_meta(recent_context: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _extract_excluded_terms(text: str) -> list[str]:
     terms: list[str] = []
-    for m in re.finditer(r"(?iu)\bбез\s+([а-яёa-z-]+)", text or ""):
+    for m in _EXCLUDED_TERM_RE.finditer(text or ""):
         raw = m.group(1).strip().lower()
         if len(raw) >= 3:
             terms.append(repo._ru_stem(raw) or raw)
@@ -2111,8 +2238,8 @@ async def _render_food_suggestions_with_meta(
             if res.ok and res.text.strip():
                 raw_ideas = res.text.strip()
                 for line in raw_ideas.splitlines():
-                    cleaned = re.sub(r"^\s*\d+[\).]\s*", "", line).strip()
-                    name_part = re.split(r"[·—–-]", cleaned, maxsplit=1)[0].strip(" *•_")
+                    cleaned = _IDEA_LINE_NUM_PREFIX_RE.sub("", line).strip()
+                    name_part = _IDEA_NAME_SPLIT_RE.split(cleaned, maxsplit=1)[0].strip(" *•_")
                     if name_part and name_part not in new_meta["shown_titles"]:
                         new_meta["shown_titles"].append(name_part)
                 text = f"🍳 <b>Новые идеи:</b>\n{_esc(raw_ideas)}"
@@ -2240,6 +2367,651 @@ def _is_kbju_coaching_question(raw_text: str) -> bool:
     return False
 
 
+async def _render_query_today(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    if not is_student_mode(user) and _TODAY_FOOD_MORNING_RE.search(raw_text or ""):
+        now = now_utc or utc_now()
+        tz = user.get("timezone") or "UTC"
+        d_today = local_date_str(now, tz)
+        uid_i = int(user["id"])
+        events = await calendar_service.get_unified_events_range(db, uid_i, d_today, d_today)
+        plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid_i, d_today))
+        open_tasks = [t for t in plan_items if not t.get("done")]
+        meal_slot = "breakfast" if "завтрак" in (raw_text or "").casefold() else "normal"
+        picked = await kitchen_ai.suggest_meals_now(
+            db,
+            user,
+            meal_slot=(meal_slot if meal_slot == "breakfast" else None),
+            limit=2,
+            now_utc=now,
+        )
+        lines = [f"☀️ <b>Утренний брифинг на {format_date_display(d_today)}</b>"]
+        if events:
+            lines.append("\n🗓 <b>Встречи и слоты:</b>")
+            for ev in events[:5]:
+                when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
+                lines.append(f"• {when} — {_esc(ev.get('title'))}")
+        if open_tasks:
+            lines.append(f"\n🎯 <b>Главное по плану ({len(open_tasks)} откр.):</b>")
+            for t in open_tasks[:3]:
+                lines.append(f"• {'❗️ ' if t.get('is_important') else ''}{_esc(t.get('title'))}")
+        elif not events:
+            lines.append("\n🗓 На сегодня свободный день и открытых задач пока нет.")
+
+        suggs = picked.get("suggestions") or []
+        slot_lbl = "На завтрак из холодильника" if meal_slot == "breakfast" else "Быстро поесть из холодильника"
+        if suggs:
+            lines.append(f"\n🍳 <b>{slot_lbl}:</b>")
+            for s in suggs:
+                rec = s.get("recipe") or {}
+                miss_n = len(s.get("missing") or [])
+                miss_txt = "✅ всё дома" if miss_n == 0 else f"не хватает {miss_n}"
+                lines.append(
+                    f"• <b>{_esc(rec.get('title'))}</b> · {int(rec.get('time_minutes') or 15)} мин ({miss_txt})"
+                )
+        kb_rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(text="📅 Полный /today", callback_data="today:menu"),
+                InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
+            ],
+            [InlineKeyboardButton(text="❄️ Холодильник", callback_data="kitchen:fridge")],
+        ]
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows), {"query_type": "today"}
+
+    from utils.today import render_today
+
+    txt, kb = await render_today(db, user)
+    return txt, kb, {"query_type": "today"}
+
+
+async def _render_query_calendar(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    now = now_utc or utc_now()
+    tz = user.get("timezone") or "UTC"
+    d_today = local_date_str(now, tz)
+    d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
+    events = await calendar_service.get_unified_events_range(db, int(user["id"]), d_today, d_tomorrow)
+    today_evs = [e for e in events if e.get("event_date") == d_today]
+    tom_evs = [e for e in events if e.get("event_date") == d_tomorrow]
+    lines = [f"🗓 <b>Календарь на {format_date_display(d_today)} и завтра</b>"]
+    if not events:
+        lines.append("\nНа ближайшие два дня событий не запланировано.")
+    if today_evs:
+        lines.append("\n<b>Сегодня:</b>")
+        for ev in today_evs[:8]:
+            when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
+            lines.append(f"• {when} — {_esc(ev.get('title'))}")
+    if tom_evs:
+        lines.append("\n<b>Завтра:</b>")
+        for ev in tom_evs[:8]:
+            when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
+            lines.append(f"• {when} — {_esc(ev.get('title'))}")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗓 Расписание", callback_data="sched:home"),
+                InlineKeyboardButton(text="🔄 Синхр.", callback_data="sched:sync"),
+            ],
+            [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+        ]
+    )
+    return "\n".join(lines), kb, {"query_type": "calendar"}
+
+
+async def _render_query_karma(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    now = now_utc or utc_now()
+    tz = user.get("timezone") or "UTC"
+    local_date = local_date_str(now, tz)
+    state = await repo.get_or_create_karma_state(db, int(user["id"]))
+    events = await repo.list_karma_events(db, int(user["id"]), limit=5)
+    checkins = await repo.list_pulse_checkins_for_date(db, int(user["id"]), local_date)
+    eff = pulse_service.get_effective_schedule(user, local_date)
+    txt = karma_service.format_karma_screen(
+        user, state, events, checkins, now_utc=now, effective_schedule=eff
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🌙 Открыть «Сон и карма»", callback_data="pulse:hub"),
+                InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
+            ],
+            [InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more")],
+        ]
+    )
+    return txt, kb, {"query_type": "karma"}
+
+
+async def _render_query_pantry(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    items = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    if not items:
+        text = (
+            "❄️ <b>Холодильник</b>\nПока пусто. Можешь просто написать или надиктовать: "
+            "«купил тофу, гречку и огурцы»."
+        )
+    else:
+        lines = [f"❄️ <b>В холодильнике сейчас ({len(items)}):</b>"]
+        for idx, it in enumerate(items[:20], 1):
+            qty_s = format_quantity(it.get("amount"), it.get("unit"))
+            exp = f" · до {format_date_display(it['expires_at'])}" if it.get("expires_at") else ""
+            lines.append(f"{idx}. {_esc(it.get('name'))} ({_esc(qty_s)}){exp}")
+        text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
+                InlineKeyboardButton(text="❄️ Открыть холодильник", callback_data="kitchen:fridge"),
+            ],
+            [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+        ]
+    )
+    return text, kb, {"query_type": "pantry"}
+
+
+async def _render_query_advice(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    is_more = parsed.query_term.strip().lower() == "more"
+    prev_ids = _latest_advice_ids(recent_context) if is_more else set()
+    reply_html, meta = await advice_service.build_situational_advice_reply(
+        db,
+        user,
+        user_text="" if is_more else raw_text,
+        reply_context="" if is_more else reply_context,
+        recent_context=None if is_more else recent_context,
+        llm_client_instance=llm_client_instance,
+        exclude_ids=prev_ids,
+        now_utc=now_utc,
+    )
+    card = meta.get("card") or {}
+    if card.get("id"):
+        prev_ids.add(str(card["id"]))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💡 Ещё совет", callback_data="advice:more"),
+                InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu"),
+            ],
+            [InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub")],
+        ]
+    )
+    return reply_html, kb, {"query_type": "advice", "shown_advice_ids": sorted(prev_ids)}
+
+
+async def _render_query_shopping(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    from handlers import kitchen
+
+    items = rows_to_dicts(await repo.list_shopping_items(db, user["id"], scope="household"))
+    gap_query = bool(_SHOPPING_GAP_QUERY_RE.search(raw_text or ""))
+    lines: list[str] = []
+    if gap_query and not is_student_mode(user):
+        now = now_utc or utc_now()
+        tz = user.get("timezone") or "UTC"
+        d_today = local_date_str(now, tz)
+        pantry = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+        expired = [
+            str(p.get("name") or "")
+            for p in pantry
+            if p.get("expires_at") and str(p["expires_at"]) <= d_today and p.get("name")
+        ]
+        plan_view = await kitchen_ai.get_meal_plan_view(
+            db, user, days=2, start_date=d_today, auto_generate=False, now_utc=now
+        )
+        missing_names: list[str] = []
+        seen_miss: set[str] = set()
+        for m in plan_view.get("missing_shopping") or []:
+            nm = str(m.get("name") or "").strip()
+            key = nm.casefold()
+            if nm and key not in seen_miss:
+                seen_miss.add(key)
+                missing_names.append(nm)
+        lines.append("🛍 <b>Что стоит докупить в магазине (на 2 дня):</b>")
+        if missing_names:
+            lines.append("• 📅 По меню не хватает: " + ", ".join(_esc(x) for x in missing_names[:10]))
+        if expired:
+            lines.append(f"• ❌ Истекло / обновить ({len(expired)}): " + ", ".join(_esc(x) for x in expired[:6]))
+        if not missing_names and not expired:
+            lines.append("• ✅ По ближайшему меню и свежести холодильника всё ок.")
+        lines.append("")
+
+    if not items:
+        if lines:
+            lines.append("🛒 <b>Список покупок</b> сейчас пуст — можешь надиктовать, что взять.")
+        else:
+            lines.append("🛒 <b>Список покупок</b>\nПока пусто. Можешь просто написать или надиктовать, что купить.")
+        text = "\n".join(lines)
+    else:
+        bought_cnt = sum(1 for i in items if i.get("is_bought"))
+        lines.append(f"🛒 <b>Список покупок</b> (всего: {len(items)}, отмечено: {bought_cnt}):")
+        for idx, it in enumerate(items[:15], 1):
+            mark = "✅" if it.get("is_bought") else "⭕️"
+            lines.append(
+                f"{idx}. {mark} {_esc(it['item_name'])} ({_esc(format_quantity(it.get('quantity'), it.get('unit')))})"
+            )
+        text = "\n".join(lines)
+    return text, kitchen.shopping_list_keyboard(items, scope="household"), {"query_type": "shopping"}
+
+
+async def _render_query_food(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    return await _render_food_suggestions_with_meta(
+        db,
+        user,
+        raw_text=raw_text,
+        more=(parsed.query_term.strip().lower() == "more"),
+        query_term=parsed.query_term,
+        llm_client_instance=llm_client_instance,
+        now_utc=now_utc,
+        record_history=False,
+    )
+
+
+async def _render_query_diary(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    term = (parsed.query_term or "").strip()
+    notes = await repo.search_user_notes(db, user["id"], term, limit=8)
+    header = (
+        f"🔍 <b>Нашла по запросу «{_esc(term)}»:</b>"
+        if term
+        else "📓 <b>Последние записи дневника:</b>"
+    )
+    lines = [header]
+    if not notes:
+        lines.append("Пока ничего похожего не нашла.")
+    else:
+        for idx, item in enumerate(notes, 1):
+            d = format_date_display(item.get("entry_date") or "")
+            src_icon = "🎙" if item.get("source") == "voice" else "💬"
+            txt = (item.get("user_text") or item.get("title") or "").strip()
+            if len(txt) > 160:
+                txt = txt[:157] + "..."
+            lines.append(f"{idx}. {d} {src_icon} {_esc(txt)}")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📓 Открыть дневник", callback_data="diary:tab:diary")],
+            [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+        ]
+    )
+    return "\n".join(lines), kb, {"query_type": "diary", "query_term": term}
+
+
+async def _render_query_kbju(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    if is_student_mode(user):
+        return (
+            "В режиме «Ученик» подсчёт калорий отключён — ориентируйся на спокойный ритм и самочувствие.",
+            None,
+            {"query_type": "kbju"},
+        )
+    if _is_kbju_coaching_question(raw_text):
+        reply_html, _meta = await advice_service.build_situational_advice_reply(
+            db,
+            user,
+            user_text=raw_text,
+            reply_context=reply_context,
+            recent_context=recent_context,
+            llm_client_instance=llm_client_instance,
+            now_utc=now_utc,
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+                    InlineKeyboardButton(text="⚖ Тело и весы", callback_data="fit:body"),
+                ]
+            ]
+        )
+        return reply_html, kb, {"query_type": "advice", "routed_from": "kbju"}
+    from handlers import nutrition
+
+    txt, kb = await nutrition.render_kbju_card(db, user, now_utc=now_utc)
+    return txt, kb, {"query_type": "kbju"}
+
+
+async def _render_query_meal_check(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    if is_student_mode(user):
+        return (
+            "В режиме «Ученик» мы не считаем калории. Ешь спокойно по голоду и настроению — всё ок!",
+            None,
+            {"query_type": "meal_check"},
+        )
+    now = now_utc or utc_now()
+    tz = user.get("timezone") or "UTC"
+    local_date = local_date_str(now, tz)
+    cand = (parsed.query_term or raw_text).strip()
+    chk = await fitness_nutrition.evaluate_meal_check(
+        db,
+        user,
+        cand,
+        now_utc=now,
+        llm_client_instance=llm_client_instance,
+    )
+    if not chk.get("ok"):
+        return (
+            "Не совсем поняла блюдо для примерки — назови чуть конкретнее (например: «пицца 2 куска» или «блин в Теремке»).",
+            None,
+            {"query_type": "meal_check"},
+        )
+    dish = chk["dish"]
+    pid = await repo.create_pending_meal_clarification(
+        db,
+        int(user["id"]),
+        0,
+        local_date,
+        cand,
+        str(dish["title"]),
+        str(dish.get("meal_slot") or "snack"),
+        dish,
+        "",
+        status="check",
+        source="meal_check",
+        auto_commit_minutes=60,
+        now_utc=now,
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Съел(а)", callback_data=f"kbju:pcommit:{pid}:1"),
+                InlineKeyboardButton(text="🍽 Полпорции", callback_data=f"kbju:pcommit:{pid}:0.5"),
+            ],
+            [
+                InlineKeyboardButton(text="❌ Не буду", callback_data=f"kbju:pdrop:{pid}"),
+                InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+            ],
+            [
+                InlineKeyboardButton(text="🧊 Что из холодильника?", callback_data="kitchen:quick_pick"),
+            ],
+        ]
+    )
+    return chk["advice_html"], kb, {"query_type": "meal_check", "pending_id": pid}
+
+
+async def _render_query_wardrobe(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    if is_student_mode(user):
+        return (
+            "Режим «Ученик» сейчас сфокусирован на учёбе — раздел гардероба доступен в основном режиме.",
+            None,
+            {"query_type": "wardrobe"},
+        )
+    res = await wardrobe_service.suggest_daily_outfit(
+        db, user, occasion=raw_text, llm_client_instance=llm_client_instance, now_utc=now_utc
+    )
+    if not res.get("ok"):
+        err = res.get("error")
+        msg = (
+            "🧺 Все вещи сейчас в стирке! Отметь постиранные в Гардеробе."
+            if err == "laundry_only"
+            else "👗 В гардеробе пока нет вещей. Пришли фото одежды в чат с подписью «гардероб» или открой раздел."
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="➕ Добавить вещь", callback_data="wardrobe:add"),
+                    InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
+                ],
+            ]
+        )
+        return msg, kb, {"query_type": "wardrobe"}
+
+    items = list(res["items"])
+    photo_ids = [
+        str(it["telegram_file_id"]) for it in items if str(it.get("telegram_file_id") or "").strip()
+    ][:6]
+    lines = [
+        f"✨ <b>Образ дня</b> ({_esc(res['weather']['label'])})",
+        _esc(res["reason"]),
+        "",
+    ]
+    for it in items:
+        c_emoji = wardrobe_service.WARDROBE_CAT_LABELS.get(it["category"], "👕").split(" ")[0]
+        ph_tag = " 📸" if it.get("telegram_file_id") else ""
+        lines.append(f"• {c_emoji} <b>{_esc(it['title'])}</b>{ph_tag}")
+    tok = "-".join(str(int(it["id"])) for it in items[:6])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="👕 Надеваю это", callback_data=f"wardrobe:wear:{tok}"),
+                InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"wardrobe:outfit_alt:{tok}"),
+            ],
+            [InlineKeyboardButton(text="👗 Открыть гардероб", callback_data="wardrobe:hub")],
+        ]
+    )
+    return "\n".join(lines), kb, {"query_type": "wardrobe", "media_file_ids": photo_ids}
+
+
+async def _render_query_vault(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    res = await life_vault_service.answer_vault_query(db, user, raw_text)
+    kind_hint = str(res.get("kind_hint") or "place")
+    rows_kb = [
+        [
+            InlineKeyboardButton(text="🧠 Открыть раздел", callback_data=f"vault:list:{kind_hint}:0"),
+            InlineKeyboardButton(text="🔎 Поиск", callback_data="vault:search"),
+        ],
+    ]
+    if not res.get("found"):
+        rows_kb.append([InlineKeyboardButton(text="➕ Запомнить сейчас", callback_data=f"vault:add:{kind_hint}")])
+    rows_kb.append([InlineKeyboardButton(text="🏠 Память дома", callback_data="vault:hub")])
+    top_fid = str(res.get("top_file_id") or "").strip()
+    return (
+        res["text"],
+        InlineKeyboardMarkup(inline_keyboard=rows_kb),
+        {"query_type": "vault", "media_file_ids": ([top_fid] if top_fid else [])},
+    )
+
+
+async def _render_query_culture(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    from handlers import day_agent as day_agent_handler
+
+    txt, kb = await day_agent_handler.render_culture_picks(
+        db, user, now_utc=now_utc, user_request=raw_text
+    )
+    return txt, kb, {"query_type": "culture"}
+
+
+async def _render_query_agent(
+    db,
+    user: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    from handlers import day_agent as day_agent_handler
+
+    low_q = (raw_text or "").casefold()
+    want_rebuild = any(k in low_q for k in ("остаток дня", "до сна", "на остаток", "на вечер", "пересобер"))
+    want_full_hub = want_rebuild or any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))
+    tz_str = str(user.get("timezone") or "UTC")
+    local_d = local_date_str(now_utc, tz_str)
+    now_hhmm = format_time_local(now_utc, tz_str)
+    local_hour = int(now_hhmm.split(":")[0]) if ":" in now_hhmm else 12
+    if not want_full_hub and local_hour >= 5:
+        plan = await day_agent_service.build_day_schedule(db, user, local_date=local_d, now_utc=now_utc)
+        active_blk, _, _ = day_agent_service.get_current_and_next_block(plan["blocks"], now_hhmm)
+        if active_blk:
+            card = await day_agent_handler.render_block_playbook_card(db, user, int(active_blk["id"]))
+            if card:
+                return card[0], card[1], {"query_type": "agent", "block_id": int(active_blk["id"])}
+    txt, kb = await day_agent_handler.render_agent_hub(
+        db, user, now_utc=now_utc, force_rebuild=want_rebuild
+    )
+    if 0 <= local_hour < 5:
+        txt = (
+            f"🌙 <i>Сейчас {now_hhmm} ночи — лучше отдохнуть и поспать; на наступивший день график готов ниже:</i>\n\n"
+            + txt
+        )
+    return clamp_telegram_text(txt), kb, {"query_type": "agent"}
+
+
+async def _render_query_fallback(
+    _db,
+    _user: dict[str, Any],
+    parsed: InboxParseResult,
+    _raw_text: str,
+    *,
+    reply_context: str = "",
+    llm_client_instance: Optional[LLMClient] = None,
+    now_utc: Optional[datetime.datetime] = None,
+    recent_context: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
+    fallback_reply = _esc(parsed.reply_text) if parsed.reply_text else (
+        "Не совсем поняла, где искать. Могу открыть план на сегодня или дневник."
+    )
+    return (
+        fallback_reply,
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📓 Открыть дневник", callback_data="diary:tab:diary")],
+                [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+            ]
+        ),
+        {"query_type": "none"},
+    )
+
+
+_QUERY_RENDERERS: dict[str, Callable[..., Any]] = {
+    "today": _render_query_today,
+    "calendar": _render_query_calendar,
+    "karma": _render_query_karma,
+    "pantry": _render_query_pantry,
+    "advice": _render_query_advice,
+    "shopping": _render_query_shopping,
+    "food": _render_query_food,
+    "diary": _render_query_diary,
+    "kbju": _render_query_kbju,
+    "meal_check": _render_query_meal_check,
+    "wardrobe": _render_query_wardrobe,
+    "vault": _render_query_vault,
+    "culture": _render_query_culture,
+    "agent": _render_query_agent,
+}
+
+
 async def _build_query_response(
     db,
     user: dict[str, Any],
@@ -2258,475 +3030,309 @@ async def _build_query_response(
             None,
             {"query_type": "hidden_household"},
         )
-    if qt == "today":
-        if not is_student_mode(user) and re.search(
-            r"(?iu)\b(?:завтрак\w*|поесть|съесть|покушать|приготов\w*|холодильник\w*|из\s+того\s+что\s+(?:есть\s+)?дома)\b",
-            raw_text or "",
-        ):
-            now = now_utc or utc_now()
-            tz = user.get("timezone") or "UTC"
-            d_today = local_date_str(now, tz)
-            uid_i = int(user["id"])
-            events = await calendar_service.get_unified_events_range(db, uid_i, d_today, d_today)
-            plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid_i, d_today))
-            open_tasks = [t for t in plan_items if not t.get("done")]
-            meal_slot = "breakfast" if "завтрак" in (raw_text or "").casefold() else "normal"
-            picked = await kitchen_ai.suggest_meals_now(
-                db,
-                user,
-                meal_slot=(meal_slot if meal_slot == "breakfast" else None),
-                limit=2,
-                now_utc=now,
-            )
-            lines = [f"☀️ <b>Утренний брифинг на {format_date_display(d_today)}</b>"]
-            if events:
-                lines.append("\n🗓 <b>Встречи и слоты:</b>")
-                for ev in events[:5]:
-                    when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
-                    lines.append(f"• {when} — {_esc(ev.get('title'))}")
-            if open_tasks:
-                lines.append(f"\n🎯 <b>Главное по плану ({len(open_tasks)} откр.):</b>")
-                for t in open_tasks[:3]:
-                    lines.append(f"• {'❗️ ' if t.get('is_important') else ''}{_esc(t.get('title'))}")
-            elif not events:
-                lines.append("\n🗓 На сегодня свободный день и открытых задач пока нет.")
+    renderer = _QUERY_RENDERERS.get(qt, _render_query_fallback)
+    return await renderer(
+        db,
+        user,
+        parsed,
+        raw_text,
+        reply_context=reply_context,
+        llm_client_instance=llm_client_instance,
+        now_utc=now_utc,
+        recent_context=recent_context,
+    )
 
-            suggs = picked.get("suggestions") or []
-            slot_lbl = "На завтрак из холодильника" if meal_slot == "breakfast" else "Быстро поесть из холодильника"
-            if suggs:
-                lines.append(f"\n🍳 <b>{slot_lbl}:</b>")
-                for s in suggs:
-                    rec = s.get("recipe") or {}
-                    miss_n = len(s.get("missing") or [])
-                    miss_txt = "✅ всё дома" if miss_n == 0 else f"не хватает {miss_n}"
-                    lines.append(
-                        f"• <b>{_esc(rec.get('title'))}</b> · {int(rec.get('time_minutes') or 15)} мин ({miss_txt})"
-                    )
-            kb_rows: List[List[InlineKeyboardButton]] = [
-                [
-                    InlineKeyboardButton(text="📅 Полный /today", callback_data="today:menu"),
-                    InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
-                ],
-                [InlineKeyboardButton(text="❄️ Холодильник", callback_data="kitchen:fridge")],
-            ]
-            return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows), {"query_type": "today"}
 
-        from utils.today import render_today
+async def _handle_pending_meal_reply(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    raw_text: str,
+    now_utc: datetime.datetime,
+    llm_client_instance: Optional[LLMClient],
+) -> tuple[Optional[InboxProcessOutcome], str]:
+    """Обработать ответ на активное уточнение еды (или авто-зафиксировать при смене темы)."""
+    if is_student_mode(user):
+        return None, ""
+    uid = int(user["id"])
+    inbox_id = int(inbox_row["id"])
+    pending = await repo.get_active_pending_meal(db, uid, now_utc=now_utc)
+    if pending is None:
+        return None, ""
 
-        txt, kb = await render_today(db, user)
-        return txt, kb, {"query_type": "today"}
-
-    if qt == "calendar":
-        now = now_utc or utc_now()
-        tz = user.get("timezone") or "UTC"
-        d_today = local_date_str(now, tz)
-        d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
-        events = await calendar_service.get_unified_events_range(db, int(user["id"]), d_today, d_tomorrow)
-        today_evs = [e for e in events if e.get("event_date") == d_today]
-        tom_evs = [e for e in events if e.get("event_date") == d_tomorrow]
-        lines = [f"🗓 <b>Календарь на {format_date_display(d_today)} и завтра</b>"]
-        if not events:
-            lines.append("\nНа ближайшие два дня событий не запланировано.")
-        if today_evs:
-            lines.append("\n<b>Сегодня:</b>")
-            for ev in today_evs[:8]:
-                when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
-                lines.append(f"• {when} — {_esc(ev.get('title'))}")
-        if tom_evs:
-            lines.append("\n<b>Завтра:</b>")
-            for ev in tom_evs[:8]:
-                when = "Весь день" if ev.get("is_all_day") else f"{ev.get('start_time')}–{ev.get('end_time')}"
-                lines.append(f"• {when} — {_esc(ev.get('title'))}")
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="🗓 Расписание", callback_data="sched:home"),
-                    InlineKeyboardButton(text="🔄 Синхр.", callback_data="sched:sync"),
-                ],
-                [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
-            ]
-        )
-        return "\n".join(lines), kb, {"query_type": "calendar"}
-
-    if qt == "karma":
-        now = now_utc or utc_now()
-        tz = user.get("timezone") or "UTC"
-        local_date = local_date_str(now, tz)
-        state = await repo.get_or_create_karma_state(db, int(user["id"]))
-        events = await repo.list_karma_events(db, int(user["id"]), limit=5)
-        checkins = await repo.list_pulse_checkins_for_date(db, int(user["id"]), local_date)
-        eff = pulse_service.get_effective_schedule(user, local_date)
-        txt = karma_service.format_karma_screen(
-            user, state, events, checkins, now_utc=now, effective_schedule=eff
-        )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="🌙 Открыть «Сон и карма»", callback_data="pulse:hub"),
-                    InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
-                ],
-                [InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more")],
-            ]
-        )
-        return txt, kb, {"query_type": "karma"}
-
-    if qt == "pantry":
-        items = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
-        if not items:
-            text = (
-                "❄️ <b>Холодильник</b>\nПока пусто. Можешь просто написать или надиктовать: "
-                "«купил тофу, гречку и огурцы»."
-            )
-        else:
-            lines = [f"❄️ <b>В холодильнике сейчас ({len(items)}):</b>"]
-            for idx, it in enumerate(items[:20], 1):
-                qty_s = format_quantity(it.get("amount"), it.get("unit"))
-                exp = f" · до {format_date_display(it['expires_at'])}" if it.get("expires_at") else ""
-                lines.append(f"{idx}. {_esc(it.get('name'))} ({_esc(qty_s)}){exp}")
-            text = "\n".join(lines)
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
-                    InlineKeyboardButton(text="❄️ Открыть холодильник", callback_data="kitchen:fridge"),
-                ],
-                [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
-            ]
-        )
-        return text, kb, {"query_type": "pantry"}
-
-    if qt == "advice":
-        is_more = parsed.query_term.strip().lower() == "more"
-        prev_ids = _latest_advice_ids(recent_context) if is_more else set()
-        reply_html, meta = await advice_service.build_situational_advice_reply(
-            db,
-            user,
-            user_text="" if is_more else raw_text,
-            reply_context="" if is_more else reply_context,
-            recent_context=None if is_more else recent_context,
-            llm_client_instance=llm_client_instance,
-            exclude_ids=prev_ids,
-            now_utc=now_utc,
-        )
-        card = meta.get("card") or {}
-        if card.get("id"):
-            prev_ids.add(str(card["id"]))
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="💡 Ещё совет", callback_data="advice:more"),
-                    InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu"),
-                ],
-                [InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub")],
-            ]
-        )
-        return reply_html, kb, {"query_type": "advice", "shown_advice_ids": sorted(prev_ids)}
-
-    if qt == "shopping":
-        from handlers import kitchen
-
-        items = rows_to_dicts(await repo.list_shopping_items(db, user["id"], scope="household"))
-        gap_query = bool(
-            re.search(
-                r"(?iu)(?:не\s+хвата|чего\s+(?:нет|мало)|докупить|на\s+(?:пару|ближайш\w+)\s+дн|заш[её]л\w*\s+в\s+магазин)",
-                raw_text or "",
-            )
-        )
-        lines: List[str] = []
-        if gap_query and not is_student_mode(user):
-            now = now_utc or utc_now()
-            tz = user.get("timezone") or "UTC"
-            d_today = local_date_str(now, tz)
-            pantry = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
-            expired = [
-                str(p.get("name") or "")
-                for p in pantry
-                if p.get("expires_at") and str(p["expires_at"]) <= d_today and p.get("name")
-            ]
-            plan_view = await kitchen_ai.get_meal_plan_view(
-                db, user, days=2, start_date=d_today, auto_generate=False, now_utc=now
-            )
-            missing_names: List[str] = []
-            seen_miss: set[str] = set()
-            for m in plan_view.get("missing_shopping") or []:
-                nm = str(m.get("name") or "").strip()
-                key = nm.casefold()
-                if nm and key not in seen_miss:
-                    seen_miss.add(key)
-                    missing_names.append(nm)
-            lines.append("🛍 <b>Что стоит докупить в магазине (на 2 дня):</b>")
-            if missing_names:
-                lines.append("• 📅 По меню не хватает: " + ", ".join(_esc(x) for x in missing_names[:10]))
-            if expired:
-                lines.append(f"• ❌ Истекло / обновить ({len(expired)}): " + ", ".join(_esc(x) for x in expired[:6]))
-            if not missing_names and not expired:
-                lines.append("• ✅ По ближайшему меню и свежести холодильника всё ок.")
-            lines.append("")
-
-        if not items:
-            if lines:
-                lines.append("🛒 <b>Список покупок</b> сейчас пуст — можешь надиктовать, что взять.")
-            else:
-                lines.append("🛒 <b>Список покупок</b>\nПока пусто. Можешь просто написать или надиктовать, что купить.")
-            text = "\n".join(lines)
-        else:
-            bought_cnt = sum(1 for i in items if i.get("is_bought"))
-            lines.append(f"🛒 <b>Список покупок</b> (всего: {len(items)}, отмечено: {bought_cnt}):")
-            for idx, it in enumerate(items[:15], 1):
-                mark = "✅" if it.get("is_bought") else "⭕️"
-                lines.append(
-                    f"{idx}. {mark} {_esc(it['item_name'])} ({_esc(format_quantity(it.get('quantity'), it.get('unit')))})"
-                )
-            text = "\n".join(lines)
-        return text, kitchen.shopping_list_keyboard(items, scope="household"), {"query_type": "shopping"}
-
-    if qt == "food":
-        txt, kb, meta = await _render_food_suggestions_with_meta(
-            db,
-            user,
-            raw_text=raw_text,
-            more=(parsed.query_term.strip().lower() == "more"),
-            query_term=parsed.query_term,
-            llm_client_instance=llm_client_instance,
-            now_utc=now_utc,
-            record_history=False,
-        )
-        return txt, kb, meta
-
-    if qt == "diary":
-        term = (parsed.query_term or "").strip()
-        notes = await repo.search_user_notes(db, user["id"], term, limit=8)
-        header = (
-            f"🔍 <b>Нашла по запросу «{_esc(term)}»:</b>"
-            if term
-            else "📓 <b>Последние записи дневника:</b>"
-        )
-        lines = [header]
-        if not notes:
-            lines.append("Пока ничего похожего не нашла.")
-        else:
-            for idx, item in enumerate(notes, 1):
-                d = format_date_display(item.get("entry_date") or "")
-                src_icon = "🎙" if item.get("source") == "voice" else "💬"
-                txt = (item.get("user_text") or item.get("title") or "").strip()
-                if len(txt) > 160:
-                    txt = txt[:157] + "..."
-                lines.append(f"{idx}. {d} {src_icon} {_esc(txt)}")
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="📓 Открыть дневник", callback_data="diary:tab:diary")],
-                [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
-            ]
-        )
-        return "\n".join(lines), kb, {"query_type": "diary", "query_term": term}
-
-    if qt == "kbju":
-        if is_student_mode(user):
-            return (
-                "В режиме «Ученик» подсчёт калорий отключён — ориентируйся на спокойный ритм и самочувствие.",
-                None,
-                {"query_type": "kbju"},
-            )
-        if _is_kbju_coaching_question(raw_text):
-            reply_html, meta = await advice_service.build_situational_advice_reply(
-                db,
-                user,
-                user_text=raw_text,
-                reply_context=reply_context,
-                recent_context=recent_context,
-                llm_client_instance=llm_client_instance,
-                now_utc=now_utc,
-            )
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
-                        InlineKeyboardButton(text="⚖ Тело и весы", callback_data="fit:body"),
-                    ]
-                ]
-            )
-            return reply_html, kb, {"query_type": "advice", "routed_from": "kbju"}
-        from handlers import nutrition
-
-        txt, kb = await nutrition.render_kbju_card(db, user, now_utc=now_utc)
-        return txt, kb, {"query_type": "kbju"}
-
-    if qt == "meal_check":
-        if is_student_mode(user):
-            return (
-                "В режиме «Ученик» мы не считаем калории. Ешь спокойно по голоду и настроению — всё ок!",
-                None,
-                {"query_type": "meal_check"},
-            )
-        now = now_utc or utc_now()
-        tz = user.get("timezone") or "UTC"
-        local_date = local_date_str(now, tz)
-        cand = (parsed.query_term or raw_text).strip()
-        chk = await fitness_nutrition.evaluate_meal_check(
-            db,
-            user,
-            cand,
-            now_utc=now,
-            llm_client_instance=llm_client_instance,
-        )
-        if not chk.get("ok"):
-            return (
-                "Не совсем поняла блюдо для примерки — назови чуть конкретнее (например: «пицца 2 куска» или «блин в Теремке»).",
-                None,
-                {"query_type": "meal_check"},
-            )
-        dish = chk["dish"]
-        pid = await repo.create_pending_meal_clarification(
-            db,
-            int(user["id"]),
-            0,
-            local_date,
-            cand,
-            str(dish["title"]),
-            str(dish.get("meal_slot") or "snack"),
-            dish,
-            "",
-            status="check",
-            source="meal_check",
-            auto_commit_minutes=60,
-            now_utc=now,
-        )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="✅ Съел(а)", callback_data=f"kbju:pcommit:{pid}:1"),
-                    InlineKeyboardButton(text="🍽 Полпорции", callback_data=f"kbju:pcommit:{pid}:0.5"),
-                ],
-                [
-                    InlineKeyboardButton(text="❌ Не буду", callback_data=f"kbju:pdrop:{pid}"),
-                    InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
-                ],
-                [
-                    InlineKeyboardButton(text="🧊 Что из холодильника?", callback_data="kitchen:quick_pick"),
-                ],
-            ]
-        )
-        return chk["advice_html"], kb, {"query_type": "meal_check", "pending_id": pid}
-
-    if qt == "wardrobe":
-        if is_student_mode(user):
-            return (
-                "Режим «Ученик» сейчас сфокусирован на учёбе — раздел гардероба доступен в основном режиме.",
-                None,
-                {"query_type": "wardrobe"},
-            )
-        res = await wardrobe_service.suggest_daily_outfit(
-            db, user, occasion=raw_text, llm_client_instance=llm_client_instance, now_utc=now_utc
-        )
-        if not res.get("ok"):
-            err = res.get("error")
-            msg = (
-                "🧺 Все вещи сейчас в стирке! Отметь постиранные в Гардеробе."
-                if err == "laundry_only"
-                else "👗 В гардеробе пока нет вещей. Пришли фото одежды в чат с подписью «гардероб» или открой раздел."
-            )
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text="➕ Добавить вещь", callback_data="wardrobe:add"),
-                        InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
-                    ],
-                ]
-            )
-            return msg, kb, {"query_type": "wardrobe"}
-
-        items = list(res["items"])
-        photo_ids = [
-            str(it["telegram_file_id"]) for it in items if str(it.get("telegram_file_id") or "").strip()
-        ][:6]
-        lines = [
-            f"✨ <b>Образ дня</b> ({_esc(res['weather']['label'])})",
-            _esc(res["reason"]),
-            "",
-        ]
-        for it in items:
-            c_emoji = wardrobe_service.WARDROBE_CAT_LABELS.get(it["category"], "👕").split(" ")[0]
-            ph_tag = " 📸" if it.get("telegram_file_id") else ""
-            lines.append(f"• {c_emoji} <b>{_esc(it['title'])}</b>{ph_tag}")
-        tok = "-".join(str(int(it["id"])) for it in items[:6])
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="👕 Надеваю это", callback_data=f"wardrobe:wear:{tok}"),
-                    InlineKeyboardButton(text="🔄 Другой вариант", callback_data=f"wardrobe:outfit_alt:{tok}"),
-                ],
-                [InlineKeyboardButton(text="👗 Открыть гардероб", callback_data="wardrobe:hub")],
-            ]
-        )
-        return "\n".join(lines), kb, {"query_type": "wardrobe", "media_file_ids": photo_ids}
-
-    if qt == "vault":
-        res = await life_vault_service.answer_vault_query(db, user, raw_text)
-        kind_hint = str(res.get("kind_hint") or "place")
-        rows_kb = [
-            [
-                InlineKeyboardButton(text="🧠 Открыть раздел", callback_data=f"vault:list:{kind_hint}:0"),
-                InlineKeyboardButton(text="🔎 Поиск", callback_data="vault:search"),
-            ],
-        ]
-        if not res.get("found"):
-            rows_kb.append([InlineKeyboardButton(text="➕ Запомнить сейчас", callback_data=f"vault:add:{kind_hint}")])
-        rows_kb.append([InlineKeyboardButton(text="🏠 Память дома", callback_data="vault:hub")])
-        top_fid = str(res.get("top_file_id") or "").strip()
+    if fitness_nutrition.is_meal_cancel_reply(raw_text):
+        await repo.resolve_pending_meal(db, int(pending["id"]), status="cancelled")
+        await repo.update_inbox_message(db, inbox_id, status="processed")
+        updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+        v_line = _voice_prefix_line(updated_row)
+        body = "👌 Ок, не записываю этот приём."
         return (
-            res["text"],
-            InlineKeyboardMarkup(inline_keyboard=rows_kb),
-            {"query_type": "vault", "media_file_ids": ([top_fid] if top_fid else [])},
+            InboxProcessOutcome(
+                inbox_id=inbox_id,
+                status="processed",
+                is_duplicate=False,
+                source=updated_row.get("source") or "text",
+                raw_text=raw_text,
+                actions=[],
+                clarifications=[],
+                used_llm=False,
+                reply_text=(f"{v_line}\n\n{body}" if v_line else body),
+                reply_markup=None,
+            ),
+            "",
         )
 
-    if qt == "culture":
-        from handlers import day_agent as day_agent_handler
-
-        txt, kb = await day_agent_handler.render_culture_picks(
-            db, user, now_utc=now_utc, user_request=raw_text
+    if fitness_nutrition.is_lazy_accept_reply(raw_text):
+        committed = await commit_pending_meal(
+            db, user, pending, mult=1.0, status="committed", now_utc=now_utc
         )
-        return txt, kb, {"query_type": "culture"}
-
-    if qt == "agent":
-        from handlers import day_agent as day_agent_handler
-
-        low_q = (raw_text or "").casefold()
-        want_rebuild = any(k in low_q for k in ("остаток дня", "до сна", "на остаток", "на вечер", "пересобер"))
-        want_full_hub = want_rebuild or any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))
-        tz_str = str(user.get("timezone") or "UTC")
-        local_d = local_date_str(now_utc, tz_str)
-        now_hhmm = format_time_local(now_utc, tz_str)
-        local_hour = int(now_hhmm.split(":")[0]) if ":" in now_hhmm else 12
-        if not want_full_hub and local_hour >= 5:
-            plan = await day_agent_service.build_day_schedule(db, user, local_date=local_d, now_utc=now_utc)
-            active_blk, _, _ = day_agent_service.get_current_and_next_block(plan["blocks"], now_hhmm)
-            if active_blk:
-                card = await day_agent_handler.render_block_playbook_card(db, user, int(active_blk["id"]))
-                if card:
-                    return card[0], card[1], {"query_type": "agent", "block_id": int(active_blk["id"])}
-        txt, kb = await day_agent_handler.render_agent_hub(
-            db, user, now_utc=now_utc, force_rebuild=want_rebuild
+        await repo.update_inbox_message(db, inbox_id, status="processed")
+        updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+        v_line = _voice_prefix_line(updated_row)
+        rem_txt = ""
+        if not committed["advice"]["targets"].get("mindful_mode"):
+            rem = committed["advice"]["remaining"]
+            rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
+        reply_body = (
+            f"👌 Без заморочек — записала примерно: <b>{_esc(committed['title'])}</b>\n"
+            f"🔥 ~<b>{committed['kcal']} ккал</b> (Б {committed['protein_g']:g}/Ж {committed['fat_g']:g}/У {committed['carbs_g']:g}){rem_txt}"
         )
-        if 0 <= local_hour < 5:
-            txt = (
-                f"🌙 <i>Сейчас {now_hhmm} ночи — лучше отдохнуть и поспать; на наступивший день график готов ниже:</i>\n\n"
-                + txt
-            )
-        return clamp_telegram_text(txt), kb, {"query_type": "agent"}
-
-    fallback_reply = _esc(parsed.reply_text) if parsed.reply_text else (
-        "Не совсем поняла, где искать. Могу открыть план на сегодня или дневник."
-    )
-    return (
-        fallback_reply,
-        InlineKeyboardMarkup(
+        kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="📓 Открыть дневник", callback_data="diary:tab:diary")],
-                [InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+                [
+                    InlineKeyboardButton(text="✏️ Уточнить", callback_data=f"kbju:refine:{committed['meal_id']}"),
+                    InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kbju:del:{committed['meal_id']}"),
+                ],
+                [InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today")],
             ]
-        ),
-        {"query_type": "none"},
+        )
+        return (
+            InboxProcessOutcome(
+                inbox_id=inbox_id,
+                status="processed",
+                is_duplicate=False,
+                source=updated_row.get("source") or "text",
+                raw_text=raw_text,
+                actions=[],
+                clarifications=[],
+                used_llm=False,
+                reply_text=(f"{v_line}\n\n{reply_body}" if v_line else reply_body),
+                reply_markup=kb,
+            ),
+            "",
+        )
+
+    if fitness_nutrition.looks_like_meal_clarification(raw_text):
+        combined = f"{pending['raw_text']} ({raw_text})"
+        refined = await fitness_nutrition.parse_meal_input(
+            raw_text=combined,
+            llm_client_instance=llm_client_instance,
+            db=db,
+            user_id=uid,
+            allow_clarification=False,
+            allow_web_lookup=True,
+        )
+        committed = await commit_pending_meal(
+            db,
+            user,
+            pending,
+            mult=1.0,
+            status="refined",
+            refined_meal=(refined if refined.get("ok") else None),
+            now_utc=now_utc,
+        )
+        await repo.update_inbox_message(db, inbox_id, status="processed")
+        updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+        v_line = _voice_prefix_line(updated_row)
+        rem_txt = ""
+        if not committed["advice"]["targets"].get("mindful_mode"):
+            rem = committed["advice"]["remaining"]
+            rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
+        reply_body = (
+            f"✅ Уточнила и записала: <b>{_esc(committed['title'])}</b>\n"
+            f"🔥 <b>{committed['kcal']} ккал</b> (Б {committed['protein_g']:g}/Ж {committed['fat_g']:g}/У {committed['carbs_g']:g}){rem_txt}"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✏️ Поправить", callback_data=f"kbju:refine:{committed['meal_id']}"),
+                    InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kbju:del:{committed['meal_id']}"),
+                ],
+                [InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today")],
+            ]
+        )
+        return (
+            InboxProcessOutcome(
+                inbox_id=inbox_id,
+                status="processed",
+                is_duplicate=False,
+                source=updated_row.get("source") or "text",
+                raw_text=raw_text,
+                actions=[],
+                clarifications=[],
+                used_llm=bool(refined.get("used_llm")),
+                reply_text=(f"{v_line}\n\n{reply_body}" if v_line else reply_body),
+                reply_markup=kb,
+            ),
+            "",
+        )
+
+    # Пользователь переключился на другую тему — тихо фиксируем прошлый приём примерно
+    auto_res = await commit_pending_meal(
+        db, user, pending, mult=1.0, status="auto_committed", now_utc=now_utc
     )
+    preface = (
+        f"📌 Прошлый приём записала примерно: <i>{_esc(auto_res['title'])}</i> (~{auto_res['kcal']} ккал)\n\n"
+    )
+    return None, preface
+
+
+async def _handle_query_intent(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    reply_context: str,
+    llm_client_instance: Optional[LLMClient],
+    now_utc: datetime.datetime,
+    recent_ctx: list[dict[str, Any]],
+    preface_note: str,
+) -> InboxProcessOutcome:
+    uid = int(user["id"])
+    inbox_id = int(inbox_row["id"])
+    await repo.update_inbox_message(
+        db,
+        inbox_id,
+        status="answered",
+        llm_provider=parsed.llm_provider,
+        llm_model=parsed.llm_model,
+        llm_raw_json=parsed.llm_raw_json,
+        llm_error=parsed.llm_error or "",
+    )
+    updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
+    body_text, reply_markup, query_meta = await _build_query_response(
+        db,
+        user,
+        parsed,
+        raw_text,
+        reply_context=reply_context,
+        llm_client_instance=llm_client_instance,
+        now_utc=now_utc,
+        recent_context=recent_ctx,
+    )
+    voice_line = _voice_prefix_line(updated_row)
+    reply_text = f"{voice_line}\n\n{body_text}" if voice_line else body_text
+    if preface_note:
+        reply_text = preface_note + reply_text
+    _append_dialog_turn(uid, "user", raw_text, now_utc)
+    _append_dialog_turn(uid, "assistant", body_text, now_utc, meta=query_meta)
+    return InboxProcessOutcome(
+        inbox_id=inbox_id,
+        status="answered",
+        is_duplicate=False,
+        source=updated_row.get("source") or "text",
+        raw_text=raw_text,
+        actions=[],
+        clarifications=[],
+        llm_error=parsed.llm_error,
+        used_llm=parsed.used_llm,
+        reply_text=reply_text,
+        reply_markup=reply_markup,
+        media_file_ids=list((query_meta or {}).get("media_file_ids") or []),
+    )
+
+
+async def _handle_chat_intent(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    parsed: InboxParseResult,
+    raw_text: str,
+    *,
+    now_utc: datetime.datetime,
+    preface_note: str,
+) -> InboxProcessOutcome:
+    uid = int(user["id"])
+    inbox_id = int(inbox_row["id"])
+    await repo.update_inbox_message(
+        db,
+        inbox_id,
+        status="replied",
+        llm_provider=parsed.llm_provider,
+        llm_model=parsed.llm_model,
+        llm_raw_json=parsed.llm_raw_json,
+        llm_error=parsed.llm_error or "",
+    )
+    updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
+    chat_msg = _esc(parsed.reply_text or "На связи! Напиши или надиктуй, что сделать или записать.")
+    voice_line = _voice_prefix_line(updated_row)
+    reply_text = f"{voice_line}\n\n{chat_msg}" if voice_line else chat_msg
+    if preface_note:
+        reply_text = preface_note + reply_text
+    _append_dialog_turn(uid, "user", raw_text, now_utc)
+    _append_dialog_turn(uid, "assistant", chat_msg, now_utc, meta={"query_type": "none"})
+    return InboxProcessOutcome(
+        inbox_id=inbox_id,
+        status="replied",
+        is_duplicate=False,
+        source=updated_row.get("source") or "text",
+        raw_text=raw_text,
+        actions=[],
+        clarifications=[],
+        llm_error=parsed.llm_error,
+        used_llm=parsed.used_llm,
+        reply_text=reply_text,
+        reply_markup=None,
+    )
+
+
+async def _append_wrapup_priorities_or_support(
+    db,
+    uid: int,
+    raw_text: str,
+    parsed: InboxParseResult,
+    snapshot: dict[str, Any],
+    now_utc: datetime.datetime,
+    tz: str,
+) -> str:
+    support_reply = parsed.reply_text
+    if _WRAPUP_MARKER_RE.search(raw_text or "") and _TOMORROW_PRIO_MARKER_RE.search(raw_text or ""):
+        d_today = local_date_str(now_utc, tz)
+        d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
+        tom_tasks = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_tomorrow)) if not t.get("done")]
+        if len(tom_tasks) < 3:
+            today_open = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_today)) if not t.get("done")]
+            seen_t = {str(t.get("title") or "").strip().casefold() for t in tom_tasks}
+            for t in today_open:
+                nm = str(t.get("title") or "").strip().casefold()
+                if nm and nm not in seen_t:
+                    tom_tasks.append(t)
+                    seen_t.add(nm)
+        tom_evs = await calendar_service.get_unified_events_range(db, uid, d_tomorrow, d_tomorrow)
+        prio_lines: list[str] = []
+        if tom_tasks:
+            prio_lines.append("На завтра предлагаю 3 фокуса из твоих дел:")
+            for idx, t in enumerate(tom_tasks[:3], 1):
+                prio_lines.append(f"{idx}. {t.get('title')}")
+        if tom_evs:
+            ev_s = ", ".join(
+                f"{e.get('start_time') or 'день'} {e.get('title')}" for e in tom_evs[:3]
+            )
+            prio_lines.append(f"По календарю завтра: {ev_s}.")
+        if prio_lines:
+            extra = "\n".join(prio_lines)
+            support_reply = f"{support_reply}\n\n{extra}".strip() if support_reply else extra
+            if parsed.intent != "support":
+                parsed.intent = "support"
+    elif parsed.intent == "support" and (not parsed.used_llm or not (support_reply or "").strip()):
+        card = advice_service.pick_situational_advice(snapshot, raw_text)
+        micro = str(card.get("micro_step") or "").strip()
+        tone_line = str(card.get("selected_tone_text") or "").strip()
+        if tone_line and micro:
+            support_reply = f"{tone_line}\nМикро-шаг сейчас: {micro}"
+    return support_reply
 
 
 async def _analyze_and_persist(
@@ -2742,134 +3348,12 @@ async def _analyze_and_persist(
     local_date = inbox_row.get("local_date") or local_date_str(now_utc, tz)
     uid = int(user["id"])
     inbox_id = int(inbox_row["id"])
-    preface_note = ""
 
-    # 0. Ленивое доуточнение еды: не мешаем обычной беседе и уважаем отмену!
-    if not is_student_mode(user):
-        pending = await repo.get_active_pending_meal(db, uid, now_utc=now_utc)
-        if pending is not None:
-            if fitness_nutrition.is_meal_cancel_reply(raw_text):
-                await repo.resolve_pending_meal(db, int(pending["id"]), status="cancelled")
-                await repo.update_inbox_message(db, inbox_id, status="processed")
-                updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
-                v_line = _voice_prefix_line(updated_row)
-                body = "👌 Ок, не записываю этот приём."
-                reply_text = f"{v_line}\n\n{body}" if v_line else body
-                return InboxProcessOutcome(
-                    inbox_id=inbox_id,
-                    status="processed",
-                    is_duplicate=False,
-                    source=updated_row.get("source") or "text",
-                    raw_text=raw_text,
-                    actions=[],
-                    clarifications=[],
-                    used_llm=False,
-                    reply_text=reply_text,
-                    reply_markup=None,
-                )
-
-            if fitness_nutrition.is_lazy_accept_reply(raw_text):
-                committed = await commit_pending_meal(
-                    db, user, pending, mult=1.0, status="committed", now_utc=now_utc
-                )
-                await repo.update_inbox_message(db, inbox_id, status="processed")
-                updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
-                v_line = _voice_prefix_line(updated_row)
-                rem_txt = ""
-                if not committed["advice"]["targets"].get("mindful_mode"):
-                    rem = committed["advice"]["remaining"]
-                    rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
-                reply_body = (
-                    f"👌 Без заморочек — записала примерно: <b>{_esc(committed['title'])}</b>\n"
-                    f"🔥 ~<b>{committed['kcal']} ккал</b> (Б {committed['protein_g']:g}/Ж {committed['fat_g']:g}/У {committed['carbs_g']:g}){rem_txt}"
-                )
-                reply_text = f"{v_line}\n\n{reply_body}" if v_line else reply_body
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(text="✏️ Уточнить", callback_data=f"kbju:refine:{committed['meal_id']}"),
-                            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kbju:del:{committed['meal_id']}"),
-                        ],
-                        [
-                            InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
-                        ],
-                    ]
-                )
-                return InboxProcessOutcome(
-                    inbox_id=inbox_id,
-                    status="processed",
-                    is_duplicate=False,
-                    source=updated_row.get("source") or "text",
-                    raw_text=raw_text,
-                    actions=[],
-                    clarifications=[],
-                    used_llm=False,
-                    reply_text=reply_text,
-                    reply_markup=kb,
-                )
-
-            if fitness_nutrition.looks_like_meal_clarification(raw_text):
-                combined = f"{pending['raw_text']} ({raw_text})"
-                refined = await fitness_nutrition.parse_meal_input(
-                    raw_text=combined,
-                    llm_client_instance=llm_client_instance,
-                    db=db,
-                    user_id=uid,
-                    allow_clarification=False,
-                    allow_web_lookup=True,
-                )
-                committed = await commit_pending_meal(
-                    db,
-                    user,
-                    pending,
-                    mult=1.0,
-                    status="refined",
-                    refined_meal=(refined if refined.get("ok") else None),
-                    now_utc=now_utc,
-                )
-                await repo.update_inbox_message(db, inbox_id, status="processed")
-                updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
-                v_line = _voice_prefix_line(updated_row)
-                rem_txt = ""
-                if not committed["advice"]["targets"].get("mindful_mode"):
-                    rem = committed["advice"]["remaining"]
-                    rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
-                reply_body = (
-                    f"✅ Уточнила и записала: <b>{_esc(committed['title'])}</b>\n"
-                    f"🔥 <b>{committed['kcal']} ккал</b> (Б {committed['protein_g']:g}/Ж {committed['fat_g']:g}/У {committed['carbs_g']:g}){rem_txt}"
-                )
-                reply_text = f"{v_line}\n\n{reply_body}" if v_line else reply_body
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(text="✏️ Поправить", callback_data=f"kbju:refine:{committed['meal_id']}"),
-                            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kbju:del:{committed['meal_id']}"),
-                        ],
-                        [
-                            InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
-                        ],
-                    ]
-                )
-                return InboxProcessOutcome(
-                    inbox_id=inbox_id,
-                    status="processed",
-                    is_duplicate=False,
-                    source=updated_row.get("source") or "text",
-                    raw_text=raw_text,
-                    actions=[],
-                    clarifications=[],
-                    used_llm=bool(refined.get("used_llm")),
-                    reply_text=reply_text,
-                    reply_markup=kb,
-                )
-
-            # Пользователь переключился на другую тему — тихо фиксируем прошлый приём примерно
-            auto_res = await commit_pending_meal(
-                db, user, pending, mult=1.0, status="auto_committed", now_utc=now_utc
-            )
-            preface_note = (
-                f"📌 Прошлый приём записала примерно: <i>{_esc(auto_res['title'])}</i> (~{auto_res['kcal']} ккал)\n\n"
-            )
+    early_outcome, preface_note = await _handle_pending_meal_reply(
+        db, user, inbox_row, raw_text, now_utc, llm_client_instance
+    )
+    if early_outcome is not None:
+        return early_outcome
 
     recent_ctx = _get_recent_context(uid, now_utc)
     ctx_for_parser = list(recent_ctx)
@@ -2902,77 +3386,28 @@ async def _analyze_and_persist(
         )
 
     if parsed.intent == "query":
-        await repo.update_inbox_message(
-            db,
-            inbox_id,
-            status="answered",
-            llm_provider=parsed.llm_provider,
-            llm_model=parsed.llm_model,
-            llm_raw_json=parsed.llm_raw_json,
-            llm_error=parsed.llm_error or "",
-        )
-        updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
-        body_text, reply_markup, query_meta = await _build_query_response(
+        return await _handle_query_intent(
             db,
             user,
+            inbox_row,
             parsed,
             raw_text,
             reply_context=reply_context,
             llm_client_instance=llm_client_instance,
             now_utc=now_utc,
-            recent_context=recent_ctx,
-        )
-        voice_line = _voice_prefix_line(updated_row)
-        reply_text = f"{voice_line}\n\n{body_text}" if voice_line else body_text
-        if preface_note:
-            reply_text = preface_note + reply_text
-        _append_dialog_turn(uid, "user", raw_text, now_utc)
-        _append_dialog_turn(uid, "assistant", body_text, now_utc, meta=query_meta)
-        return InboxProcessOutcome(
-            inbox_id=inbox_id,
-            status="answered",
-            is_duplicate=False,
-            source=updated_row.get("source") or "text",
-            raw_text=raw_text,
-            actions=[],
-            clarifications=[],
-            llm_error=parsed.llm_error,
-            used_llm=parsed.used_llm,
-            reply_text=reply_text,
-            reply_markup=reply_markup,
-            media_file_ids=list((query_meta or {}).get("media_file_ids") or []),
+            recent_ctx=recent_ctx,
+            preface_note=preface_note,
         )
 
     if parsed.intent == "chat" and not parsed.items:
-        await repo.update_inbox_message(
+        return await _handle_chat_intent(
             db,
-            inbox_id,
-            status="replied",
-            llm_provider=parsed.llm_provider,
-            llm_model=parsed.llm_model,
-            llm_raw_json=parsed.llm_raw_json,
-            llm_error=parsed.llm_error or "",
-        )
-        updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
-        chat_msg = _esc(parsed.reply_text or "На связи! Напиши или надиктуй, что сделать или записать.")
-        voice_line = _voice_prefix_line(updated_row)
-        reply_text = f"{voice_line}\n\n{chat_msg}" if voice_line else chat_msg
-        if preface_note:
-            reply_text = preface_note + reply_text
-        _append_dialog_turn(uid, "user", raw_text, now_utc)
-        _append_dialog_turn(uid, "assistant", chat_msg, now_utc, meta={"query_type": "none"})
-        return InboxProcessOutcome(
-            inbox_id=inbox_id,
-            status="replied",
-            is_duplicate=False,
-            source=updated_row.get("source") or "text",
-            raw_text=raw_text,
-            actions=[],
-            clarifications=[],
-            llm_error=parsed.llm_error,
-            used_llm=parsed.used_llm,
-            reply_text=reply_text,
-            reply_markup=None,
+            user,
+            inbox_row,
+            parsed,
+            raw_text,
+            now_utc=now_utc,
+            preface_note=preface_note,
         )
 
     actions, clarifications = await _persist_parsed_items(
@@ -2984,44 +3419,9 @@ async def _analyze_and_persist(
         now_utc=now_utc,
         llm_client_instance=llm_client_instance,
     )
-    support_reply = parsed.reply_text
-    if (
-        re.search(r"(?iu)(?:\bитог\w*|\bдень\s+был|\bподвест\w*\s+итог)", raw_text or "")
-        and re.search(r"(?iu)(?:\bна\s+завтра\b|\bприоритет\w*|\bглавн\w*\s+дел)", raw_text or "")
-    ):
-        d_today = local_date_str(now_utc, tz)
-        d_tomorrow = (datetime.date.fromisoformat(d_today) + datetime.timedelta(days=1)).isoformat()
-        tom_tasks = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_tomorrow)) if not t.get("done")]
-        if len(tom_tasks) < 3:
-            today_open = [t for t in rows_to_dicts(await repo.list_day_plan_items(db, uid, d_today)) if not t.get("done")]
-            seen_t = {str(t.get("title") or "").strip().casefold() for t in tom_tasks}
-            for t in today_open:
-                nm = str(t.get("title") or "").strip().casefold()
-                if nm and nm not in seen_t:
-                    tom_tasks.append(t)
-                    seen_t.add(nm)
-        tom_evs = await calendar_service.get_unified_events_range(db, uid, d_tomorrow, d_tomorrow)
-        prio_lines: List[str] = []
-        if tom_tasks:
-            prio_lines.append("На завтра предлагаю 3 фокуса из твоих дел:")
-            for idx, t in enumerate(tom_tasks[:3], 1):
-                prio_lines.append(f"{idx}. {t.get('title')}")
-        if tom_evs:
-            ev_s = ", ".join(
-                f"{e.get('start_time') or 'день'} {e.get('title')}" for e in tom_evs[:3]
-            )
-            prio_lines.append(f"По календарю завтра: {ev_s}.")
-        if prio_lines:
-            extra = "\n".join(prio_lines)
-            support_reply = f"{support_reply}\n\n{extra}".strip() if support_reply else extra
-            if parsed.intent != "support":
-                parsed.intent = "support"
-    elif parsed.intent == "support" and (not parsed.used_llm or not (support_reply or "").strip()):
-        card = advice_service.pick_situational_advice(snapshot, raw_text)
-        micro = str(card.get("micro_step") or "").strip()
-        tone_line = str(card.get("selected_tone_text") or "").strip()
-        if tone_line and micro:
-            support_reply = f"{tone_line}\nМикро-шаг сейчас: {micro}"
+    support_reply = await _append_wrapup_priorities_or_support(
+        db, uid, raw_text, parsed, snapshot, now_utc, tz
+    )
 
     new_status = "needs_clarification" if clarifications else "processed"
     await repo.update_inbox_message(
@@ -3265,191 +3665,208 @@ async def capture_and_process_voice(
     )
 
 
+async def _rollback_karma_score(db, user_id: int, delta: int) -> None:
+    if delta <= 0:
+        return
+    k_state = await repo.get_or_create_karma_state(db, user_id)
+    old_score = int(k_state.get("score") if k_state.get("score") is not None else 70)
+    await repo.update_karma_state(db, user_id, score=max(0, old_score - delta))
+
+
+async def _rollback_shopping_list_removed(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    removed = payload.get("removed_item")
+    if isinstance(removed, dict) and removed.get("item_name"):
+        await repo.create_shopping_item(
+            db,
+            user_id,
+            str(removed["item_name"]),
+            qty=float(removed.get("quantity") or 1.0),
+            unit=str(removed.get("unit") or "шт"),
+            category=str(removed.get("category") or "food"),
+            scope=str(removed.get("scope") or "household"),
+        )
+
+
+async def _rollback_pantry_removed(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    removed = payload.get("removed_item")
+    if isinstance(removed, dict) and removed.get("name"):
+        if payload.get("partial") and action.get("target_id") and removed.get("amount") is not None:
+            pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+            if any(int(r["id"]) == int(action["target_id"]) for r in pantry_rows):
+                await repo.update_pantry_item(
+                    db, user_id, int(action["target_id"]), amount=float(removed["amount"])
+                )
+                return
+        await repo.restore_pantry_item(db, user_id, removed)
+
+
+async def _rollback_day_plan_removed(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    removed = payload.get("removed_item")
+    if isinstance(removed, dict) and removed.get("title"):
+        plan_date = str(payload.get("plan_date") or removed.get("plan_date") or "")
+        if not plan_date:
+            plan_date = local_date_str(utc_now(), "UTC")
+        await repo.add_day_plan_item(
+            db,
+            user_id,
+            plan_date,
+            str(removed["title"]),
+            category=str(removed.get("category") or "inbox"),
+            is_important=bool(removed.get("is_important")),
+        )
+
+
+async def _rollback_custom_reminder_removed(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    removed = payload.get("removed_item")
+    if isinstance(removed, dict) and removed.get("title"):
+        new_rem_id = await repo.create_custom_reminder(
+            db,
+            user_id=user_id,
+            title=str(removed["title"]),
+            reminder_time=str(removed.get("reminder_time") or "12:00"),
+            frequency_days=int(removed.get("frequency_days") or 1),
+            target_weekday=removed.get("target_weekday"),
+        )
+        if removed.get("last_sent_date"):
+            await repo.set_custom_reminder_sent(db, new_rem_id, str(removed["last_sent_date"]))
+
+
+async def _rollback_user_wake_updated(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    prev_wake = str(payload.get("previous_wake") or "").strip()
+    if prev_wake:
+        await repo.update_user_wake(db, user_id, prev_wake)
+
+
+async def _rollback_user_day_off(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    await repo.set_user_day_off(db, user_id, str(payload.get("previous_day_off") or ""))
+
+
+async def _rollback_user_recipe(db, user_id: int, _action: dict[str, Any], payload: dict[str, Any]) -> None:
+    recipe_key = str(payload.get("recipe_key") or "").strip()
+    if recipe_key:
+        await repo.delete_user_recipe_by_key(db, user_id, recipe_key)
+
+
+async def _rollback_pantry_added(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    tid = action.get("target_id")
+    if tid:
+        if payload.get("merged") and payload.get("prev_amount") is not None:
+            await repo.update_pantry_item(
+                db,
+                user_id,
+                int(tid),
+                amount=float(payload["prev_amount"]),
+                unit=str(payload.get("prev_unit") or "шт"),
+            )
+        else:
+            await repo.delete_pantry_item(db, user_id, int(tid))
+    synced_shop = payload.get("synced_shopping_item")
+    if isinstance(synced_shop, dict) and synced_shop.get("item_name"):
+        await repo.create_shopping_item(
+            db,
+            user_id,
+            str(synced_shop["item_name"]),
+            qty=float(synced_shop.get("quantity") or 1.0),
+            unit=str(synced_shop.get("unit") or "шт"),
+            category=str(synced_shop.get("category") or "food"),
+            scope=str(synced_shop.get("scope") or "household"),
+        )
+
+
+async def _rollback_calendar_event(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    tid = action.get("target_id")
+    user_row = await repo.get_user(db, user_id)
+    await calendar_service.delete_unified_event(
+        db,
+        dict(user_row) if user_row else {"id": user_id},
+        storage=str(payload.get("storage") or "local"),
+        event_id=int(tid) if tid else None,
+        google_event_id=str(payload.get("google_event_id") or ""),
+        external_uid=str(payload.get("external_uid") or ""),
+        event_date=str(payload.get("resolved_date") or ""),
+        start_time=str(payload.get("start_time") or ""),
+    )
+
+
+async def _rollback_journal_entry(db, user_id: int, tid_int: int, payload: dict[str, Any]) -> None:
+    await repo.delete_journal_entry(db, user_id, tid_int, hard=False)
+    completed_task_id = payload.get("completed_task_id")
+    if completed_task_id:
+        await repo.mark_day_plan_item_done(db, int(completed_task_id), done=False)
+        await _rollback_karma_score(db, user_id, int(payload.get("karma_delta") or 2))
+
+
+async def _rollback_pulse_checkin(db, user_id: int, tid_int: int, payload: dict[str, Any]) -> None:
+    if not payload.get("already_resolved"):
+        await repo.update_pulse_checkin(db, tid_int, status="pending", resolved_at_utc=None)
+        await _rollback_karma_score(db, user_id, int(payload.get("delta") or 0))
+
+
+async def _rollback_workout_log(db, user_id: int, tid_int: int, payload: dict[str, Any]) -> None:
+    deleted_w = await repo.delete_workout_log(db, user_id, tid_int)
+    if deleted_w:
+        await _rollback_karma_score(db, user_id, int(payload.get("karma_delta") or 0))
+        p_delta = int(payload.get("points_delta") or 0)
+        if p_delta > 0:
+            await repo.add_points(
+                db,
+                user_id,
+                -p_delta,
+                local_date=str(payload.get("local_date") or "") or None,
+            )
+
+
+_ROLLBACK_NO_ID_HANDLERS: dict[str, Callable[..., Any]] = {
+    "shopping_list_removed": _rollback_shopping_list_removed,
+    "pantry_removed": _rollback_pantry_removed,
+    "day_plan_removed": _rollback_day_plan_removed,
+    "custom_reminder_removed": _rollback_custom_reminder_removed,
+    "user_wake_updated": _rollback_user_wake_updated,
+    "user_day_off": _rollback_user_day_off,
+    "user_recipes": _rollback_user_recipe,
+    "pantry_items": _rollback_pantry_added,
+    "calendar_event_created": _rollback_calendar_event,
+}
+
+_ROLLBACK_BY_ID_HANDLERS: dict[str, Callable[..., Any]] = {
+    "day_plan_items": lambda db, uid, tid, _p: repo.delete_day_plan_item(db, uid, tid),
+    "shopping_list": lambda db, uid, tid, _p: repo.delete_shopping_item(db, uid, tid, scope="household"),
+    "custom_reminders": lambda db, uid, tid, _p: repo.delete_custom_reminder(db, uid, tid),
+    "journal_entries": _rollback_journal_entry,
+    "pulse_checkins": _rollback_pulse_checkin,
+    "expenses": lambda db, uid, tid, _p: repo.delete_expense(db, uid, tid),
+    "meal_logs": lambda db, uid, tid, _p: repo.delete_meal_log(db, uid, tid),
+    "weights": lambda db, uid, tid, _p: repo.delete_weight_entry(db, uid, tid),
+    "workout_logs": _rollback_workout_log,
+    "pending_meal_clarifications": lambda db, _uid, tid, _p: repo.resolve_pending_meal(db, tid, status="cancelled"),
+}
+
+
 async def _delete_action_target(db, user_id: int, action: dict[str, Any]) -> None:
-    table = action.get("target_table")
+    table = str(action.get("target_table") or "")
     payload = _load_payload(action)
-    if table == "shopping_list_removed":
-        if action.get("status") == "skipped":
-            return
-        removed = payload.get("removed_item")
-        if isinstance(removed, dict) and removed.get("item_name"):
-            await repo.create_shopping_item(
-                db,
-                user_id,
-                str(removed["item_name"]),
-                qty=float(removed.get("quantity") or 1.0),
-                unit=str(removed.get("unit") or "шт"),
-                category=str(removed.get("category") or "food"),
-                scope=str(removed.get("scope") or "household"),
-            )
-        return
-    if table == "pantry_removed":
-        if action.get("status") == "skipped":
-            return
-        removed = payload.get("removed_item")
-        if isinstance(removed, dict) and removed.get("name"):
-            if payload.get("partial") and action.get("target_id") and removed.get("amount") is not None:
-                pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-                if any(int(r["id"]) == int(action["target_id"]) for r in pantry_rows):
-                    await repo.update_pantry_item(
-                        db, user_id, int(action["target_id"]), amount=float(removed["amount"])
-                    )
-                    return
-            await repo.restore_pantry_item(db, user_id, removed)
-        return
-    if table == "day_plan_removed":
-        if action.get("status") == "skipped":
-            return
-        removed = payload.get("removed_item")
-        if isinstance(removed, dict) and removed.get("title"):
-            plan_date = str(payload.get("plan_date") or removed.get("plan_date") or "")
-            if not plan_date:
-                plan_date = local_date_str(utc_now(), "UTC")
-            await repo.add_day_plan_item(
-                db,
-                user_id,
-                plan_date,
-                str(removed["title"]),
-                category=str(removed.get("category") or "inbox"),
-                is_important=bool(removed.get("is_important")),
-            )
-        return
-    if table == "custom_reminder_removed":
-        if action.get("status") == "skipped":
-            return
-        removed = payload.get("removed_item")
-        if isinstance(removed, dict) and removed.get("title"):
-            new_rem_id = await repo.create_custom_reminder(
-                db,
-                user_id=user_id,
-                title=str(removed["title"]),
-                reminder_time=str(removed.get("reminder_time") or "12:00"),
-                frequency_days=int(removed.get("frequency_days") or 1),
-                target_weekday=removed.get("target_weekday"),
-            )
-            if removed.get("last_sent_date"):
-                await repo.set_custom_reminder_sent(db, new_rem_id, str(removed["last_sent_date"]))
-        return
-    if table == "user_wake_updated":
-        if action.get("status") == "skipped":
-            return
-        prev_wake = str(payload.get("previous_wake") or "").strip()
-        if prev_wake:
-            await repo.update_user_wake(db, user_id, prev_wake)
-        return
-    if table == "user_day_off":
-        if action.get("status") == "skipped":
-            return
-        await repo.set_user_day_off(db, user_id, str(payload.get("previous_day_off") or ""))
-        return
-    if table == "user_recipes":
-        recipe_key = str(payload.get("recipe_key") or "").strip()
-        if recipe_key:
-            await repo.delete_user_recipe_by_key(db, user_id, recipe_key)
+    no_id_handler = _ROLLBACK_NO_ID_HANDLERS.get(table)
+    if no_id_handler is not None:
+        await no_id_handler(db, user_id, action, payload)
         return
     tid = action.get("target_id")
-    if table == "pantry_items":
-        if tid:
-            if payload.get("merged") and payload.get("prev_amount") is not None:
-                await repo.update_pantry_item(
-                    db,
-                    user_id,
-                    int(tid),
-                    amount=float(payload["prev_amount"]),
-                    unit=str(payload.get("prev_unit") or "шт"),
-                )
-            else:
-                await repo.delete_pantry_item(db, user_id, int(tid))
-        synced_shop = payload.get("synced_shopping_item")
-        if isinstance(synced_shop, dict) and synced_shop.get("item_name"):
-            await repo.create_shopping_item(
-                db,
-                user_id,
-                str(synced_shop["item_name"]),
-                qty=float(synced_shop.get("quantity") or 1.0),
-                unit=str(synced_shop.get("unit") or "шт"),
-                category=str(synced_shop.get("category") or "food"),
-                scope=str(synced_shop.get("scope") or "household"),
-            )
-        return
-    if table == "calendar_event_created":
-        user_row = await repo.get_user(db, user_id)
-        await calendar_service.delete_unified_event(
-            db,
-            dict(user_row) if user_row else {"id": user_id},
-            storage=str(payload.get("storage") or "local"),
-            event_id=int(tid) if tid else None,
-            google_event_id=str(payload.get("google_event_id") or ""),
-            external_uid=str(payload.get("external_uid") or ""),
-            event_date=str(payload.get("resolved_date") or ""),
-            start_time=str(payload.get("start_time") or ""),
-        )
-        return
     if not tid:
         return
-    tid_int = int(tid)
-    if table == "day_plan_items":
-        await repo.delete_day_plan_item(db, user_id, tid_int)
-    elif table == "shopping_list":
-        await repo.delete_shopping_item(db, user_id, tid_int, scope="household")
-    elif table == "custom_reminders":
-        await repo.delete_custom_reminder(db, user_id, tid_int)
-    elif table == "journal_entries":
-        await repo.delete_journal_entry(db, user_id, tid_int, hard=False)
-        completed_task_id = payload.get("completed_task_id")
-        if completed_task_id:
-            await repo.mark_day_plan_item_done(db, int(completed_task_id), done=False)
-            k_delta = int(payload.get("karma_delta") or 2)
-            if k_delta > 0:
-                k_state = await repo.get_or_create_karma_state(db, user_id)
-                old_score = int(k_state.get("score") if k_state.get("score") is not None else 70)
-                await repo.update_karma_state(
-                    db,
-                    user_id,
-                    score=max(0, old_score - k_delta),
-                )
-    elif table == "pulse_checkins":
-        if not payload.get("already_resolved"):
-            await repo.update_pulse_checkin(
-                db, tid_int, status="pending", resolved_at_utc=None
-            )
-            k_delta = int(payload.get("delta") or 0)
-            if k_delta > 0:
-                k_state = await repo.get_or_create_karma_state(db, user_id)
-                old_score = int(k_state.get("score") if k_state.get("score") is not None else 70)
-                await repo.update_karma_state(
-                    db,
-                    user_id,
-                    score=max(0, old_score - k_delta),
-                )
-    elif table == "expenses":
-        await repo.delete_expense(db, user_id, tid_int)
-    elif table == "meal_logs":
-        await repo.delete_meal_log(db, user_id, tid_int)
-    elif table == "weights":
-        await repo.delete_weight_entry(db, user_id, tid_int)
-    elif table == "workout_logs":
-        deleted_w = await repo.delete_workout_log(db, user_id, tid_int)
-        if deleted_w:
-            k_delta = int(payload.get("karma_delta") or 0)
-            p_delta = int(payload.get("points_delta") or 0)
-            if k_delta > 0:
-                k_state = await repo.get_or_create_karma_state(db, user_id)
-                old_score = int(k_state.get("score") if k_state.get("score") is not None else 70)
-                await repo.update_karma_state(
-                    db,
-                    user_id,
-                    score=max(0, old_score - k_delta),
-                )
-            if p_delta > 0:
-                await repo.add_points(
-                    db,
-                    user_id,
-                    -p_delta,
-                    local_date=str(payload.get("local_date") or "") or None,
-                )
-    elif table == "pending_meal_clarifications":
-        await repo.resolve_pending_meal(db, tid_int, status="cancelled")
+    id_handler = _ROLLBACK_BY_ID_HANDLERS.get(table)
+    if id_handler is not None:
+        await id_handler(db, user_id, int(tid), payload)
 
 
 async def confirm_inbox_action(

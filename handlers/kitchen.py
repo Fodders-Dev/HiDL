@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 
 RECIPES_FILE = str(kitchen_ai.RECIPES_FILE)
 
+_PARENS_BLOCK_RE = re.compile(r"\([^)]*\)")
+_WS_RE = re.compile(r"\s+")
+_AMT_HEAD_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(.*)$")
+_UNIT_KG_RE = re.compile(r"(?:^|\b|\d)(?:кг|kg)\b")
+_UNIT_ML_RE = re.compile(r"(?:^|\b|\d)(?:мл|ml)\b")
+_UNIT_G_RE = re.compile(r"(?:^|\b|\d)(?:г|гр|gram|grams)\b")
+_UNIT_L_RE = re.compile(r"(?:^|\b|\d)(?:л|литр\w*|l)\b")
+_EXPIRES_DM_RE = re.compile(r"(\d{1,2})\.(\d{1,2})")
+_DIGITS_RE = re.compile(r"(\d+)")
+_STEP_PREFIX_RE = re.compile(r"^(?:\d+[.)]|[•\-\*])\s*")
+
 from utils.sender import safe_edit
 
 DIET_TAGS = kitchen_ai.DIET_TAGS
@@ -156,8 +167,8 @@ def _get_cook_log_base(user_id: int, log_id: int) -> Optional[Dict[str, Any]]:
 
 
 def _short_pantry_label(name: str, max_len: int = 18) -> str:
-    clean = re.sub(r"\([^)]*\)", "", str(name or "")).strip()
-    clean = re.sub(r"\s+", " ", clean)
+    clean = _PARENS_BLOCK_RE.sub("", str(name or "")).strip()
+    clean = _WS_RE.sub(" ", clean)
     if len(clean) <= max_len:
         return clean
     words = clean.split()
@@ -230,21 +241,8 @@ def _h(value: object) -> str:
     return _html_escape(str(value or ""))
 
 
-def load_recipes() -> List[dict]:
-    if not os.path.exists(RECIPES_FILE):
-        return []
-    try:
-        with open(RECIPES_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        logger.error(f"Error loading recipes: {e}")
-        return []
-
-def get_recipe(rid: str) -> Optional[dict]:
-    for r in load_recipes():
-        if r["id"] == rid:
-            return r
-    return None
+load_recipes = kitchen_ai.load_recipes
+get_recipe = kitchen_ai.get_recipe
 
 
 async def _get_meal_profile(db, user_id: int) -> str:
@@ -257,20 +255,8 @@ def _diet_label(profile: str) -> str:
     return {"omnivore": "🥩 обычный", "vegetarian": "🥗 вегетарианец", "vegan": "🌱 веган"}.get(profile, "🥩 обычный")
 
 
-def _recipe_allowed_for_profile(recipe: dict, profile: str) -> bool:
-    tags = set(recipe.get("tags") or [])
-    allowed = DIET_TAGS.get(profile)
-    if allowed is None:
-        return True
-    return bool(tags.intersection(allowed))
-
-
-def get_quick_recipes(profile: str, limit: int = 3, max_minutes: int = 30) -> List[dict]:
-    """Return up to `limit` quick recipes matching the user's meal profile."""
-    allowed = [r for r in load_recipes() if _recipe_allowed_for_profile(r, profile)]
-    quick = [r for r in allowed if int(r.get("time_minutes") or 999) <= max_minutes]
-    quick.sort(key=lambda r: int(r.get("time_minutes") or 999))
-    return (quick or allowed)[:limit]
+_recipe_allowed_for_profile = kitchen_ai.recipe_allowed_for_profile
+get_quick_recipes = kitchen_ai.get_quick_recipes
 
 
 def _cancel_fsm_keyboard() -> InlineKeyboardMarkup:
@@ -341,7 +327,7 @@ def _parse_amount_unit(text: str) -> Tuple[float, str]:
     raw = (text or "").strip().replace(",", ".")
     if not raw:
         return 1.0, "шт"
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*(.*)$", raw)
+    m = _AMT_HEAD_RE.match(raw)
     if m:
         try:
             amount = float(m.group(1))
@@ -357,13 +343,13 @@ def _parse_amount_unit(text: str) -> Tuple[float, str]:
             amount = 1.0
             tail = raw.lower()
     unit = "шт"
-    if re.search(r"(?:^|\b|\d)(?:кг|kg)\b", tail) or tail in {"кг", "kg"}:
+    if _UNIT_KG_RE.search(tail) or tail in {"кг", "kg"}:
         unit = "kg"
-    elif re.search(r"(?:^|\b|\d)(?:мл|ml)\b", tail) or tail in {"мл", "ml"}:
+    elif _UNIT_ML_RE.search(tail) or tail in {"мл", "ml"}:
         unit = "ml"
-    elif re.search(r"(?:^|\b|\d)(?:г|гр|gram|grams)\b", tail) or tail in {"г", "гр", "g"}:
+    elif _UNIT_G_RE.search(tail) or tail in {"г", "гр", "g"}:
         unit = "g"
-    elif re.search(r"(?:^|\b|\d)(?:л|литр\w*|l)\b", tail) or tail in {"л", "l"}:
+    elif _UNIT_L_RE.search(tail) or tail in {"л", "l"}:
         unit = "l"
     return amount, unit
 
@@ -377,7 +363,7 @@ def _parse_expires(text: str) -> Tuple[str | None, str | None]:
             return dt.isoformat(), None
         except Exception:
             continue
-    m_dm = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", raw)
+    m_dm = _EXPIRES_DM_RE.fullmatch(raw)
     if m_dm:
         try:
             today_d = utc_now().date()
@@ -981,28 +967,22 @@ async def show_recipes_category(callback: types.CallbackQuery, db):
     )
     await callback.answer()
 
-def _render_recipe_card_payload(
+def _format_recipe_card_text(
     recipe: Dict[str, Any],
     pantry: List[Dict[str, Any]],
+    match: Dict[str, Any],
     *,
     servings: int,
-    category: str,
-    page: int,
     adapted_id: Optional[str] = None,
     substitutions: Optional[List[Dict[str, Any]]] = None,
-    viewer_user_id: Optional[int] = None,
-) -> Tuple[str, InlineKeyboardMarkup]:
-    """Сформировать текст и клавиатуру карточки рецепта (обычного или адаптированного под холодильник)."""
-    rid = str(recipe.get("adapted_from_id") or recipe.get("id") or "")
-    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings)
+) -> str:
     base = int(recipe.get("base_servings") or 1) or 1
-    servings = max(1, servings)
     factor = servings / base
-
     nutr = fitness_nutrition.estimate_recipe_nutrition(recipe)
     title = _h(recipe.get("title", "Рецепт"))
     desc = _h(recipe.get("desc", ""))
     prep_warn = kitchen_ai.detect_recipe_prep_warning(recipe)
+
     text = f"<b>{title}</b>\n{desc}\n\n"
     text += f"⏱ {int(recipe.get('time_minutes', 15))} мин • ❄️ Спишется с холодильника: <b>на {servings} порц.</b>\n"
     text += (
@@ -1059,7 +1039,23 @@ def _render_recipe_card_payload(
         text += "\n👩‍🍳 <b>Шаги</b>:\n" + "\n".join([f"{i+1}. {s}" for i, s in enumerate(safe_steps)])
         if len(steps) > 12:
             text += "\n…"
+    return text
 
+
+def _build_recipe_card_keyboard(
+    recipe: Dict[str, Any],
+    pantry: List[Dict[str, Any]],
+    match: Dict[str, Any],
+    *,
+    rid: str,
+    servings: int,
+    category: str,
+    page: int,
+    adapted_id: Optional[str] = None,
+    viewer_user_id: Optional[int] = None,
+) -> InlineKeyboardMarkup:
+    have = match["have"]
+    missing = match["missing"]
     back_cb = (
         "kitchen:meal_plan:view:3"
         if category == "plan"
@@ -1079,52 +1075,89 @@ def _render_recipe_card_payload(
             InlineKeyboardButton(text="⬅️ Вернуть оригинал", callback_data=f"kitchen:cook_view:{rid}:{servings}:{category}:{page}"),
         ])
         rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
-    else:
-        serv_row = [
-            InlineKeyboardButton(
-                text=(
-                    f"✅ {i}"
-                    if i == servings
-                    else (f"🍽 {i}" if (i == 2 and servings != 2) or (i == 1 and servings == 2) else str(i))
-                ),
-                callback_data=f"kitchen:cook_view:{rid}:{i}:{category}:{page}",
-            )
-            for i in range(1, 6)
-        ]
-        rows.append(serv_row)
-        if missing and len(missing) <= 3 and pantry and (match["coverage"] >= 0.55 or len(have) >= 2):
-            rows.append([
-                InlineKeyboardButton(
-                    text="✨ Заменить по холодильнику",
-                    callback_data=f"kitchen:adapt:{rid}:{servings}:{category}:{page}",
-                )
-            ])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    serv_row = [
+        InlineKeyboardButton(
+            text=(
+                f"✅ {i}"
+                if i == servings
+                else (f"🍽 {i}" if (i == 2 and servings != 2) or (i == 1 and servings == 2) else str(i))
+            ),
+            callback_data=f"kitchen:cook_view:{rid}:{i}:{category}:{page}",
+        )
+        for i in range(1, 6)
+    ]
+    rows.append(serv_row)
+    if missing and len(missing) <= 3 and pantry and (match["coverage"] >= 0.55 or len(have) >= 2):
         rows.append([
             InlineKeyboardButton(
-                text=f"🍳 Приготовил ({servings} порц.) + мне 1 порц. в КБЖУ",
-                callback_data=f"kitchen:cook_and_log:{rid}:{servings}:1",
+                text="✨ Заменить по холодильнику",
+                callback_data=f"kitchen:adapt:{rid}:{servings}:{category}:{page}",
             )
         ])
-        action_row = [
-            InlineKeyboardButton(text=f"❄️ Только списать {servings} порц.", callback_data=f"kitchen:cook_deduct:{rid}:{servings}")
-        ]
-        if missing:
-            action_row.append(
-                InlineKeyboardButton(text=f"🛒 Докупить ({len(missing)})", callback_data=f"kitchen:add_miss:{rid}:{servings}")
-            )
-        rows.append(action_row)
-        if (
-            bool(recipe.get("is_user_recipe"))
-            and viewer_user_id is not None
-            and int(recipe.get("owner_id") or 0) == int(viewer_user_id)
-        ):
-            rows.append([
-                InlineKeyboardButton(text="✏️ Править", callback_data=f"kitchen:ur_edit:{rid}:{servings}:{category}:{page}"),
-                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kitchen:ur_del_ask:{rid}:{servings}:{category}:{page}"),
-            ])
-        rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
+    rows.append([
+        InlineKeyboardButton(
+            text=f"🍳 Приготовил ({servings} порц.) + мне 1 порц. в КБЖУ",
+            callback_data=f"kitchen:cook_and_log:{rid}:{servings}:1",
+        )
+    ])
+    action_row = [
+        InlineKeyboardButton(text=f"❄️ Только списать {servings} порц.", callback_data=f"kitchen:cook_deduct:{rid}:{servings}")
+    ]
+    if missing:
+        action_row.append(
+            InlineKeyboardButton(text=f"🛒 Докупить ({len(missing)})", callback_data=f"kitchen:add_miss:{rid}:{servings}")
+        )
+    rows.append(action_row)
+    if (
+        bool(recipe.get("is_user_recipe"))
+        and viewer_user_id is not None
+        and int(recipe.get("owner_id") or 0) == int(viewer_user_id)
+    ):
+        rows.append([
+            InlineKeyboardButton(text="✏️ Править", callback_data=f"kitchen:ur_edit:{rid}:{servings}:{category}:{page}"),
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kitchen:ur_del_ask:{rid}:{servings}:{category}:{page}"),
+        ])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+def _render_recipe_card_payload(
+    recipe: Dict[str, Any],
+    pantry: List[Dict[str, Any]],
+    *,
+    servings: int,
+    category: str,
+    page: int,
+    adapted_id: Optional[str] = None,
+    substitutions: Optional[List[Dict[str, Any]]] = None,
+    viewer_user_id: Optional[int] = None,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Сформировать текст и клавиатуру карточки рецепта (обычного или адаптированного под холодильник)."""
+    rid = str(recipe.get("adapted_from_id") or recipe.get("id") or "")
+    eff_servings = max(1, servings)
+    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=eff_servings)
+    text = _format_recipe_card_text(
+        recipe,
+        pantry,
+        match,
+        servings=eff_servings,
+        adapted_id=adapted_id,
+        substitutions=substitutions,
+    )
+    kb = _build_recipe_card_keyboard(
+        recipe,
+        pantry,
+        match,
+        rid=rid,
+        servings=eff_servings,
+        category=category,
+        page=page,
+        adapted_id=adapted_id,
+        viewer_user_id=viewer_user_id,
+    )
+    return text, kb
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("kitchen:cook_view:"))
@@ -1346,20 +1379,20 @@ async def user_recipe_edit_input_msg(message: types.Message, state: FSMContext, 
     raw = (message.text or "").strip()
     kwargs: Dict[str, Any] = {}
     if field == "title":
-        clean_title = re.sub(r"\s+", " ", raw).strip(" «»\"")
+        clean_title = _WS_RE.sub(" ", raw).strip(" «»\"")
         if len(clean_title) < 2 or len(clean_title) > 80:
             await message.answer("Название должно быть от 2 до 80 символов.", reply_markup=cancel_kb)
             return
         kwargs["title"] = clean_title
     elif field == "time":
-        m_num = re.search(r"(\d+)", raw)
+        m_num = _DIGITS_RE.search(raw)
         mins = int(m_num.group(1)) if m_num else 0
         if not (1 <= mins <= 360):
             await message.answer("Укажи число минут от 1 до 360 (например: 35).", reply_markup=cancel_kb)
             return
         kwargs["time_minutes"] = mins
     elif field == "serv":
-        m_num = re.search(r"(\d+)", raw)
+        m_num = _DIGITS_RE.search(raw)
         new_serv = int(m_num.group(1)) if m_num else 0
         if not (1 <= new_serv <= 12):
             await message.answer("Укажи число порций от 1 до 12 (например: 4).", reply_markup=cancel_kb)
@@ -1379,7 +1412,7 @@ async def user_recipe_edit_input_msg(message: types.Message, state: FSMContext, 
         kwargs["ingredients"] = ings
     elif field == "steps":
         steps = [
-            re.sub(r"^(?:\d+[.)]|[•\-\*])\s*", "", re.sub(r"\s+", " ", ln).strip()).strip()
+            _STEP_PREFIX_RE.sub("", _WS_RE.sub(" ", ln).strip()).strip()
             for ln in raw.splitlines()
             if ln.strip()
         ]
@@ -2337,6 +2370,168 @@ async def mealplan_cmd(message: types.Message, db):
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
+async def _handle_mealplan_edit(
+    callback: types.CallbackQuery,
+    db,
+    user: Dict[str, Any],
+    *,
+    start_date: str,
+    end_date: str,
+    days: int,
+) -> None:
+    plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+    planned = [r for r in plan_rows if r.get("status") != "cooked"]
+    if not planned:
+        await safe_edit(
+            callback.message,
+            "Сейчас нет запланированных слотов для замены или удаления.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Пересобрать меню", callback_data=f"kitchen:meal_plan:gen:{days}")],
+                [InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")],
+            ]),
+        )
+        return
+    slot_names = {"breakfast": "Завтрак", "lunch": "Обед", "dinner": "Ужин"}
+    rows_ed: list[list[InlineKeyboardButton]] = []
+    for s in planned[:12]:
+        d_disp = format_date_display(str(s.get("plan_date") or ""))[:5]
+        ms_lbl = slot_names.get(str(s.get("meal_slot") or ""), "Приём")
+        title_short = str(s.get("title") or "Блюдо")[:20]
+        sid = int(s["id"])
+        rows_ed.append([
+            InlineKeyboardButton(
+                text=f"🔄 {d_disp} {ms_lbl}: {title_short}",
+                callback_data=f"kitchen:meal_plan:swap:{sid}:{days}",
+            ),
+            InlineKeyboardButton(
+                text="🗑",
+                callback_data=f"kitchen:meal_plan:drop:{sid}:{days}",
+            ),
+        ])
+    rows_ed.append([InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")])
+    await safe_edit(
+        callback.message,
+        "✏️ <b>Сменить или убрать блюдо</b>\nНажми на блюдо, чтобы подобрать замену под холодильник, или 🗑 чтобы убрать слот:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_ed),
+        parse_mode="HTML",
+    )
+
+
+async def _handle_mealplan_swap(
+    callback: types.CallbackQuery,
+    db,
+    user: Dict[str, Any],
+    *,
+    slot_id: int,
+    days: int,
+) -> None:
+    sw = await kitchen_ai.swap_meal_plan_slot(db, user, slot_id)
+    if not sw.get("ok"):
+        err = sw.get("error")
+        msg = "Слот не найден." if err == "not_found" else "Нет других подходящих рецептов под профиль."
+        await _safe_answer_callback(callback, msg, show_alert=True)
+    else:
+        new_t = str((sw.get("new_slot") or {}).get("title") or "новое блюдо")
+        await _safe_answer_callback(callback, f"🔄 Заменила на «{new_t[:36]}»")
+    plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
+    text, kb = _render_meal_plan_payload(plan_data)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def _handle_mealplan_drop(
+    callback: types.CallbackQuery,
+    db,
+    user: Dict[str, Any],
+    *,
+    slot_id: int,
+    days: int,
+) -> None:
+    deleted = await repo.delete_meal_plan_slot(db, int(user["id"]), slot_id)
+    await _safe_answer_callback(callback, "🗑 Слот убран из меню" if deleted else "Слот уже убран")
+    plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
+    text, kb = _render_meal_plan_payload(plan_data)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def _handle_mealplan_shop(
+    callback: types.CallbackQuery,
+    db,
+    user: Dict[str, Any],
+    *,
+    start_date: str,
+    end_date: str,
+    days: int,
+) -> Dict[str, Any]:
+    plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+    missing = await kitchen_ai.compute_meal_plan_missing_shopping(db, user, plan_rows)
+    res = await kitchen_ai.add_missing_ingredients_to_shopping(db, user["id"], missing, scope="household")
+    added_cnt = len(res["added"])
+    await _safe_answer_callback(
+        callback,
+        f"🛒 Добавила в список покупок: {added_cnt} поз." if added_cnt else "Всё уже в покупках 👍",
+        show_alert=True,
+    )
+    return await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=True)
+
+
+async def _handle_mealplan_export(
+    callback: types.CallbackQuery,
+    db,
+    user: Dict[str, Any],
+    *,
+    start_date: str,
+    end_date: str,
+    days: int,
+    include_active: bool,
+) -> None:
+    plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+    if not plan_rows:
+        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=True)
+        plan_rows = list(plan_data.get("items") or [])
+    exp = await kitchen_ai.build_meal_plan_shopping_export(
+        db, user, plan_rows, include_active_shopping=include_active
+    )
+    if exp["total_items"] == 0:
+        kb_empty = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}"),
+                InlineKeyboardButton(text="🛒 Покупки", callback_data="kitchen:shoplist:household"),
+            ]
+        ])
+        await safe_edit(
+            callback.message,
+            "✅ Всё нужное для этого меню уже есть дома или в списке покупок!",
+            reply_markup=kb_empty,
+        )
+        return
+
+    plain = exp["plain_text"][:3600]
+    exp_text = (
+        "📋 <b>Список продуктов для доставки / ИИ</b>\n"
+        "<i>Нажми на блок ниже, чтобы скопировать и вставить в Перекрёсток, Ленту или чат-помощник:</i>\n\n"
+        f"<pre>{_h(plain)}</pre>"
+    )
+    exp_rows: list[list[InlineKeyboardButton]] = []
+    if exp["missing_count"] > 0:
+        exp_rows.append([
+            InlineKeyboardButton(
+                text=f"🛒 Добавить недостающее в список ({exp['missing_count']})",
+                callback_data=f"kitchen:meal_plan:shop:{days}",
+            )
+        ])
+    toggle_btn = (
+        InlineKeyboardButton(text="📅 Только под меню", callback_data=f"kitchen:meal_plan:export:{days}")
+        if include_active
+        else InlineKeyboardButton(text="📦 + Текущий список покупок", callback_data=f"kitchen:meal_plan:export_all:{days}")
+    )
+    exp_rows.append([toggle_btn])
+    exp_rows.append([
+        InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}"),
+        InlineKeyboardButton(text="🛒 Покупки", callback_data="kitchen:shoplist:household"),
+    ])
+    await safe_edit(callback.message, exp_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=exp_rows), parse_mode="HTML")
+
+
 @router.callback_query(
     lambda c: c.data and (c.data == "kitchen:meal_plan" or c.data.startswith("kitchen:meal_plan:"))
 )
@@ -2368,126 +2563,30 @@ async def mealplan_callbacks(callback: types.CallbackQuery, db):
         return
 
     if action == "edit":
-        plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
-        planned = [r for r in plan_rows if r.get("status") != "cooked"]
-        if not planned:
-            await safe_edit(
-                callback.message,
-                "Сейчас нет запланированных слотов для замены или удаления.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="🔄 Пересобрать меню", callback_data=f"kitchen:meal_plan:gen:{days}")],
-                    [InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")],
-                ]),
-            )
-            return
-        slot_names = {"breakfast": "Завтрак", "lunch": "Обед", "dinner": "Ужин"}
-        rows_ed: list[list[InlineKeyboardButton]] = []
-        for s in planned[:12]:
-            d_disp = format_date_display(str(s.get("plan_date") or ""))[:5]
-            ms_lbl = slot_names.get(str(s.get("meal_slot") or ""), "Приём")
-            title_short = str(s.get("title") or "Блюдо")[:20]
-            sid = int(s["id"])
-            rows_ed.append([
-                InlineKeyboardButton(
-                    text=f"🔄 {d_disp} {ms_lbl}: {title_short}",
-                    callback_data=f"kitchen:meal_plan:swap:{sid}:{days}",
-                ),
-                InlineKeyboardButton(
-                    text="🗑",
-                    callback_data=f"kitchen:meal_plan:drop:{sid}:{days}",
-                ),
-            ])
-        rows_ed.append([InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}")])
-        await safe_edit(
-            callback.message,
-            "✏️ <b>Сменить или убрать блюдо</b>\nНажми на блюдо, чтобы подобрать замену под холодильник, или 🗑 чтобы убрать слот:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_ed),
-            parse_mode="HTML",
-        )
+        await _handle_mealplan_edit(callback, db, user, start_date=start_date, end_date=end_date, days=days)
         return
-
     if action == "swap":
-        sw = await kitchen_ai.swap_meal_plan_slot(db, user, slot_id)
-        if not sw.get("ok"):
-            err = sw.get("error")
-            msg = "Слот не найден." if err == "not_found" else "Нет других подходящих рецептов под профиль."
-            await _safe_answer_callback(callback, msg, show_alert=True)
-        else:
-            new_t = str((sw.get("new_slot") or {}).get("title") or "новое блюдо")
-            await _safe_answer_callback(callback, f"🔄 Заменила на «{new_t[:36]}»")
-        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
-        text, kb = _render_meal_plan_payload(plan_data)
-        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await _handle_mealplan_swap(callback, db, user, slot_id=slot_id, days=days)
         return
-
     if action == "drop":
-        deleted = await repo.delete_meal_plan_slot(db, int(user["id"]), slot_id)
-        await _safe_answer_callback(callback, "🗑 Слот убран из меню" if deleted else "Слот уже убран")
-        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=False)
-        text, kb = _render_meal_plan_payload(plan_data)
-        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await _handle_mealplan_drop(callback, db, user, slot_id=slot_id, days=days)
+        return
+    if action in {"export", "export_all"}:
+        await _handle_mealplan_export(
+            callback,
+            db,
+            user,
+            start_date=start_date,
+            end_date=end_date,
+            days=days,
+            include_active=(action == "export_all"),
+        )
         return
 
     if action == "shop":
-        plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
-        missing = await kitchen_ai.compute_meal_plan_missing_shopping(db, user, plan_rows)
-        res = await kitchen_ai.add_missing_ingredients_to_shopping(db, user["id"], missing, scope="household")
-        added_cnt = len(res["added"])
-        await _safe_answer_callback(
-            callback,
-            f"🛒 Добавила в список покупок: {added_cnt} поз." if added_cnt else "Всё уже в покупках 👍",
-            show_alert=True,
+        plan_data = await _handle_mealplan_shop(
+            callback, db, user, start_date=start_date, end_date=end_date, days=days
         )
-        plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=True)
-    elif action in {"export", "export_all"}:
-        plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
-        if not plan_rows:
-            plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=True)
-            plan_rows = list(plan_data.get("items") or [])
-        include_active = action == "export_all"
-        exp = await kitchen_ai.build_meal_plan_shopping_export(
-            db, user, plan_rows, include_active_shopping=include_active
-        )
-        if exp["total_items"] == 0:
-            kb_empty = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}"),
-                    InlineKeyboardButton(text="🛒 Покупки", callback_data="kitchen:shoplist:household"),
-                ]
-            ])
-            await safe_edit(
-                callback.message,
-                "✅ Всё нужное для этого меню уже есть дома или в списке покупок!",
-                reply_markup=kb_empty,
-            )
-            return
-
-        plain = exp["plain_text"][:3600]
-        exp_text = (
-            "📋 <b>Список продуктов для доставки / ИИ</b>\n"
-            "<i>Нажми на блок ниже, чтобы скопировать и вставить в Перекрёсток, Ленту или чат-помощник:</i>\n\n"
-            f"<pre>{_h(plain)}</pre>"
-        )
-        exp_rows: list[list[InlineKeyboardButton]] = []
-        if exp["missing_count"] > 0:
-            exp_rows.append([
-                InlineKeyboardButton(
-                    text=f"🛒 Добавить недостающее в список ({exp['missing_count']})",
-                    callback_data=f"kitchen:meal_plan:shop:{days}",
-                )
-            ])
-        toggle_btn = (
-            InlineKeyboardButton(text="📅 Только под меню", callback_data=f"kitchen:meal_plan:export:{days}")
-            if include_active
-            else InlineKeyboardButton(text="📦 + Текущий список покупок", callback_data=f"kitchen:meal_plan:export_all:{days}")
-        )
-        exp_rows.append([toggle_btn])
-        exp_rows.append([
-            InlineKeyboardButton(text="⬅️ К меню", callback_data=f"kitchen:meal_plan:view:{days}"),
-            InlineKeyboardButton(text="🛒 Покупки", callback_data="kitchen:shoplist:household"),
-        ])
-        await safe_edit(callback.message, exp_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=exp_rows), parse_mode="HTML")
-        return
     elif action == "gen":
         cur_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
         excl = [str(r.get("recipe_id") or "") for r in cur_rows if r.get("recipe_id")]
@@ -2986,7 +3085,7 @@ def _merge_cart_previews(existing: Optional[Dict[str, Any]], incoming: Dict[str,
             except (TypeError, ValueError):
                 amt = 1.0
             unit = str(raw_it.get("unit") or "шт").strip().lower()
-            key = (re.sub(r"\s+", " ", name.casefold().replace("ё", "е")), amt, unit)
+            key = (_WS_RE.sub(" ", name.casefold().replace("ё", "е")), amt, unit)
             if key in seen_keys:
                 continue
             seen_keys.add(key)

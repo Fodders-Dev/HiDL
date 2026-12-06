@@ -61,6 +61,10 @@ async def refresh_user_portrait_if_needed(
     now_utc: Optional[datetime.datetime] = None,
     *,
     force: bool = False,
+    karma_state: Optional[Dict[str, Any]] = None,
+    wellness_row: Optional[Dict[str, Any]] = None,
+    pantry_rows: Optional[List[Dict[str, Any]]] = None,
+    journal_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Детерминированно обновить краткий портрет привычек по истории последних 14 дней."""
     now = _naive_utc(now_utc)
@@ -86,11 +90,15 @@ async def refresh_user_portrait_if_needed(
     since_date = (datetime.date.fromisoformat(local_today) - datetime.timedelta(days=14)).isoformat()
     karma_events = await repo.list_karma_events_since(db, user_id, since_date)
     checkins = await repo.list_pulse_checkins_since(db, user_id, since_date)
-    karma_state = await repo.get_or_create_karma_state(db, user_id)
-    wellness_row = await repo.get_wellness(db, user_id)
+    if karma_state is None:
+        karma_state = await repo.get_or_create_karma_state(db, user_id)
+    if wellness_row is None:
+        wellness_row = await repo.get_wellness(db, user_id)
     meal_profile = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "omnivore")
-    pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    journal_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, limit=25))
+    if pantry_rows is None:
+        pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    if journal_rows is None:
+        journal_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, limit=25))
 
     patterns: List[str] = []
     bullets: List[str] = []
@@ -217,13 +225,19 @@ async def build_user_day_snapshot(
     plan_rows = rows_to_dicts(await repo.list_day_plan_items(db, user_id, local_date))
     pending_tasks = [p for p in plan_rows if not p.get("done")]
     done_tasks_count = sum(1 for p in plan_rows if p.get("done"))
-    idea_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, entry_type="idea", limit=6))
+    journal_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, limit=25))
+    idea_rows = [j for j in journal_rows if j.get("entry_type") == "idea"][:6]
+    diary_rows = [j for j in journal_rows if j.get("entry_type") == "diary"][:5]
+    if len(journal_rows) >= 25:
+        if len(idea_rows) < 6:
+            idea_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, entry_type="idea", limit=6))
+        if len(diary_rows) < 5:
+            diary_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, entry_type="diary", limit=5))
     active_ideas = [
         str(j.get("title") or j.get("user_text") or "").strip()
         for j in idea_rows
         if str(j.get("title") or j.get("user_text") or "").strip()
     ]
-    diary_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, entry_type="diary", limit=5))
     today_diary = [
         str(j.get("title") or j.get("user_text") or "").strip()
         for j in diary_rows
@@ -235,12 +249,19 @@ async def build_user_day_snapshot(
     events_today = await calendar_service.get_unified_events_for_date(db, user_id, local_date)
     tomorrow_date = (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
     events_tomorrow = await calendar_service.get_unified_events_for_date(db, user_id, tomorrow_date)
-    pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    shopping_rows = [
-        r for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope="household"))
-        if not r.get("is_bought")
-    ]
-    meal_plan_today = await repo.get_meal_plan_for_date(db, user_id, local_date)
+    if student:
+        pantry_rows_arg: Optional[List[Dict[str, Any]]] = None
+        pantry_rows: List[Dict[str, Any]] = []
+        shopping_rows: List[Dict[str, Any]] = []
+        meal_plan_today: List[Dict[str, Any]] = []
+    else:
+        pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+        pantry_rows_arg = pantry_rows
+        shopping_rows = [
+            r for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope="household"))
+            if not r.get("is_bought")
+        ]
+        meal_plan_today = await repo.get_meal_plan_for_date(db, user_id, local_date)
     wellness = await repo.get_wellness(db, user_id)
     meal_profile = str((dict(wellness) if wellness else {}).get("meal_profile") or "omnivore")
 
@@ -252,7 +273,15 @@ async def build_user_day_snapshot(
         next_day_excl = (local_d_obj + datetime.timedelta(days=1)).isoformat()
         month_spent = float(await repo.expenses_between(db, user_id, month_start, next_day_excl) or 0.0)
 
-    memory = await refresh_user_portrait_if_needed(db, user, now_utc=now)
+    memory = await refresh_user_portrait_if_needed(
+        db,
+        user,
+        now_utc=now,
+        karma_state=karma_state,
+        wellness_row=wellness or {},
+        pantry_rows=pantry_rows_arg,
+        journal_rows=journal_rows,
+    )
     try:
         patterns = json.loads(memory.get("patterns_json") or "[]")
         if not isinstance(patterns, list):
@@ -267,10 +296,17 @@ async def build_user_day_snapshot(
     week_workouts: Optional[Dict[str, Any]] = None
     equipment: List[str] = []
     if not student:
-        nutrition_advice = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
         body_trend = await repo.body_metrics_trend(db, user_id, days=30)
         week_workouts = await repo.workout_stats_week(db, user_id, local_date)
         equipment = repo.get_user_equipment(user)
+        nutrition_advice = await fitness_nutrition.get_daily_nutrition_advice(
+            db,
+            user,
+            now_utc=now,
+            wellness=wellness or {},
+            workout_stats=week_workouts,
+            latest_weight=body_trend.get("latest"),
+        )
 
     return {
         "local_date": local_date,
@@ -314,6 +350,112 @@ async def build_user_day_snapshot(
     }
 
 
+def _format_nutrition_block(snapshot: Dict[str, Any]) -> List[str]:
+    lines: List[str] = []
+    pantry_names = [str(p.get("name") or "") for p in snapshot["pantry_items"][:12] if p.get("name")]
+    pantry_str = ", ".join(pantry_names) if pantry_names else "пусто"
+    shop_names = [str(s.get("item_name") or "") for s in snapshot["shopping_unbought"][:6] if s.get("item_name")]
+    shop_str = ", ".join(shop_names) if shop_names else "пусто"
+
+    lines.append(
+        f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}. "
+        f"Холодильник: {pantry_str}. Покупки: {shop_str}."
+    )
+    if snapshot.get("coach_directive"):
+        lines.append(str(snapshot["coach_directive"]))
+    n_adv = snapshot.get("nutrition_advice")
+    if isinstance(n_adv, dict):
+        tgt = n_adv.get("targets") or {}
+        eat = n_adv.get("eaten") or {}
+        if not tgt.get("mindful_mode"):
+            lines.append(
+                f"КБЖУ сегодня: съедено {int(round(eat.get('kcal') or 0))}/{int(tgt.get('kcal') or 0)} ккал "
+                f"(ориентир под цель «{tgt.get('goal_label', '')}»; "
+                f"расход поддержания TDEE ~{int(tgt.get('tdee') or 0)} ккал, базовый обмен BMR ~{int(tgt.get('bmr') or 0)} ккал; "
+                f"Б {eat.get('protein_g', 0):g}/{tgt.get('protein_g', 0)}г, "
+                f"Ж {eat.get('fat_g', 0):g}/{tgt.get('fat_g', 0)}г, "
+                f"У {eat.get('carbs_g', 0):g}/{tgt.get('carbs_g', 0)}г). "
+                f"{n_adv.get('summary_line', '')}"
+            )
+        eaten_meals = n_adv.get("meals") or []
+        if eaten_meals:
+            meal_items_str = ", ".join(
+                f"{m.get('title')} (~{int(round(float(m.get('kcal') or 0)))} ккал)"
+                for m in eaten_meals[:6]
+                if m.get("title")
+            )
+            if meal_items_str:
+                lines.append(f"Съедено сегодня: {meal_items_str}.")
+    return lines
+
+
+def _format_body_trend_block(snapshot: Dict[str, Any]) -> List[str]:
+    lines: List[str] = []
+    trend = snapshot.get("body_trend") or {}
+    latest_w = trend.get("latest") if isinstance(trend, dict) else None
+    if isinstance(latest_w, dict) and latest_w.get("weight"):
+        w_val = float(latest_w["weight"])
+        w_bits = [f"{w_val:.1f} кг"]
+        if latest_w.get("body_fat_pct") is not None:
+            bf_val = float(latest_w["body_fat_pct"])
+            w_bits.append(f"жир {bf_val:.1f}%")
+            if 5.0 <= bf_val <= 60.0:
+                w_bits.append(f"сухая масса {round(w_val * (1.0 - bf_val / 100.0), 1)} кг")
+        if latest_w.get("muscle_mass_kg") is not None:
+            w_bits.append(f"мышцы {float(latest_w['muscle_mass_kg']):.1f} кг")
+        if latest_w.get("water_pct") is not None:
+            w_bits.append(f"вода {float(latest_w['water_pct']):.1f}%")
+        if latest_w.get("visceral_fat") is not None:
+            w_bits.append(f"висц. жир {float(latest_w['visceral_fat']):g}")
+        if latest_w.get("bmi") is not None:
+            w_bits.append(f"ИМТ {float(latest_w['bmi']):.1f}")
+        if trend.get("fat_delta") is not None:
+            w_bits.append(f"жир за {trend.get('days', 30)}д {float(trend['fat_delta']):+.1f}%")
+        raw_wc = _parse_iso(latest_w.get("created_at"))
+        if raw_wc is not None:
+            today_d = datetime.date.fromisoformat(snapshot["local_date"])
+            days_ago = max(0, (today_d - raw_wc.date()).days)
+            w_bits.append(f"замер {days_ago} дн. назад")
+        lines.append("Тело/весы: " + ", ".join(w_bits) + ".")
+    wk = snapshot.get("week_workouts") or {}
+    eq = snapshot.get("equipment") or []
+    if eq or int(wk.get("count") or 0) > 0:
+        lines.append(
+            f"Спорт: инвентарь [{fitness_nutrition.format_equipment_labels(eq)}], "
+            f"за 7 дн. тренировок: {int(wk.get('count') or 0)} ({int(wk.get('total_minutes') or 0)} мин)."
+        )
+    return lines
+
+
+def _format_calendar_block(snapshot: Dict[str, Any]) -> List[str]:
+    lines: List[str] = []
+    events_today = snapshot.get("events_today") or []
+    if events_today:
+        ev_parts = [
+            ("весь день" if e.get("is_all_day") else f"{e.get('start_time')}–{e.get('end_time')}")
+            + f" {e.get('title')}"
+            for e in events_today[:5]
+        ]
+        lines.append("Календарь сегодня: " + "; ".join(ev_parts) + ".")
+    events_tomorrow = snapshot.get("events_tomorrow") or []
+    if events_tomorrow:
+        tom_parts = [
+            ("весь день" if e.get("is_all_day") else f"{e.get('start_time')}–{e.get('end_time')}")
+            + f" {e.get('title')}"
+            for e in events_tomorrow[:5]
+        ]
+        lines.append("Календарь завтра: " + "; ".join(tom_parts) + ".")
+        early_tom = [
+            e
+            for e in events_tomorrow
+            if not e.get("is_all_day") and str(e.get("start_time") or "99:99") < "10:00"
+        ]
+        if early_tom:
+            e0 = early_tom[0]
+            lines.append(f"Раннее событие завтра: {e0.get('start_time')} {e0.get('title')}.")
+    return lines
+
+
 def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     """Сформировать компактный контекст жизни пользователя и директиву тона для LLM."""
     mode = snapshot["karma_mode"]
@@ -341,12 +483,6 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
 
     pending = [str(t.get("title") or "") for t in snapshot["pending_tasks"][:6] if t.get("title")]
     pending_str = "; ".join(pending) if pending else "нет открытых задач"
-
-    pantry_names = [str(p.get("name") or "") for p in snapshot["pantry_items"][:12] if p.get("name")]
-    pantry_str = ", ".join(pantry_names) if pantry_names else "пусто"
-
-    shop_names = [str(s.get("item_name") or "") for s in snapshot["shopping_unbought"][:6] if s.get("item_name")]
-    shop_str = ", ".join(shop_names) if shop_names else "пусто"
 
     slot_st = snapshot.get("slot_status") or {}
     ate_note = "" if student else (
@@ -378,65 +514,9 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     if student:
         lines.append("Профиль: ученик. Тон спокойный и бережный; не дави, не стыди и не используй нотации или КАПС.")
     else:
-        lines.append(f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}. Холодильник: {pantry_str}. Покупки: {shop_str}.")
-        if snapshot.get("coach_directive"):
-            lines.append(str(snapshot["coach_directive"]))
-        n_adv = snapshot.get("nutrition_advice")
-        if isinstance(n_adv, dict):
-            tgt = n_adv.get("targets") or {}
-            eat = n_adv.get("eaten") or {}
-            if not tgt.get("mindful_mode"):
-                lines.append(
-                    f"КБЖУ сегодня: съедено {int(round(eat.get('kcal') or 0))}/{int(tgt.get('kcal') or 0)} ккал "
-                    f"(ориентир под цель «{tgt.get('goal_label', '')}»; "
-                    f"расход поддержания TDEE ~{int(tgt.get('tdee') or 0)} ккал, базовый обмен BMR ~{int(tgt.get('bmr') or 0)} ккал; "
-                    f"Б {eat.get('protein_g', 0):g}/{tgt.get('protein_g', 0)}г, "
-                    f"Ж {eat.get('fat_g', 0):g}/{tgt.get('fat_g', 0)}г, "
-                    f"У {eat.get('carbs_g', 0):g}/{tgt.get('carbs_g', 0)}г). "
-                    f"{n_adv.get('summary_line', '')}"
-                )
-            eaten_meals = n_adv.get("meals") or []
-            if eaten_meals:
-                meal_items_str = ", ".join(
-                    f"{m.get('title')} (~{int(round(float(m.get('kcal') or 0)))} ккал)"
-                    for m in eaten_meals[:6]
-                    if m.get("title")
-                )
-                if meal_items_str:
-                    lines.append(f"Съедено сегодня: {meal_items_str}.")
-        trend = snapshot.get("body_trend") or {}
-        latest_w = trend.get("latest") if isinstance(trend, dict) else None
-        if isinstance(latest_w, dict) and latest_w.get("weight"):
-            w_val = float(latest_w["weight"])
-            w_bits = [f"{w_val:.1f} кг"]
-            if latest_w.get("body_fat_pct") is not None:
-                bf_val = float(latest_w["body_fat_pct"])
-                w_bits.append(f"жир {bf_val:.1f}%")
-                if 5.0 <= bf_val <= 60.0:
-                    w_bits.append(f"сухая масса {round(w_val * (1.0 - bf_val / 100.0), 1)} кг")
-            if latest_w.get("muscle_mass_kg") is not None:
-                w_bits.append(f"мышцы {float(latest_w['muscle_mass_kg']):.1f} кг")
-            if latest_w.get("water_pct") is not None:
-                w_bits.append(f"вода {float(latest_w['water_pct']):.1f}%")
-            if latest_w.get("visceral_fat") is not None:
-                w_bits.append(f"висц. жир {float(latest_w['visceral_fat']):g}")
-            if latest_w.get("bmi") is not None:
-                w_bits.append(f"ИМТ {float(latest_w['bmi']):.1f}")
-            if trend.get("fat_delta") is not None:
-                w_bits.append(f"жир за {trend.get('days', 30)}д {float(trend['fat_delta']):+.1f}%")
-            raw_wc = _parse_iso(latest_w.get("created_at"))
-            if raw_wc is not None:
-                today_d = datetime.date.fromisoformat(snapshot["local_date"])
-                days_ago = max(0, (today_d - raw_wc.date()).days)
-                w_bits.append(f"замер {days_ago} дн. назад")
-            lines.append("Тело/весы: " + ", ".join(w_bits) + ".")
-        wk = snapshot.get("week_workouts") or {}
-        eq = snapshot.get("equipment") or []
-        if eq or int(wk.get("count") or 0) > 0:
-            lines.append(
-                f"Спорт: инвентарь [{fitness_nutrition.format_equipment_labels(eq)}], "
-                f"за 7 дн. тренировок: {int(wk.get('count') or 0)} ({int(wk.get('total_minutes') or 0)} мин)."
-            )
+        lines.extend(_format_nutrition_block(snapshot))
+        lines.extend(_format_body_trend_block(snapshot))
+
     meal_plan_today = snapshot.get("meal_plan_today") or []
     if meal_plan_today:
         slot_names = {"breakfast": "завтрак", "lunch": "обед", "dinner": "ужин"}
@@ -448,30 +528,9 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
         ]
         if meal_parts:
             lines.append("Меню на сегодня: " + ", ".join(meal_parts) + ".")
-    events_today = snapshot.get("events_today") or []
-    if events_today:
-        ev_parts = [
-            ("весь день" if e.get("is_all_day") else f"{e.get('start_time')}–{e.get('end_time')}")
-            + f" {e.get('title')}"
-            for e in events_today[:5]
-        ]
-        lines.append("Календарь сегодня: " + "; ".join(ev_parts) + ".")
-    events_tomorrow = snapshot.get("events_tomorrow") or []
-    if events_tomorrow:
-        tom_parts = [
-            ("весь день" if e.get("is_all_day") else f"{e.get('start_time')}–{e.get('end_time')}")
-            + f" {e.get('title')}"
-            for e in events_tomorrow[:5]
-        ]
-        lines.append("Календарь завтра: " + "; ".join(tom_parts) + ".")
-        early_tom = [
-            e
-            for e in events_tomorrow
-            if not e.get("is_all_day") and str(e.get("start_time") or "99:99") < "10:00"
-        ]
-        if early_tom:
-            e0 = early_tom[0]
-            lines.append(f"Раннее событие завтра: {e0.get('start_time')} {e0.get('title')}.")
+
+    lines.extend(_format_calendar_block(snapshot))
+
     reminders = snapshot.get("reminders") or []
     if reminders:
         rem_parts = [

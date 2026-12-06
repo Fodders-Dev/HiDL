@@ -415,18 +415,48 @@ class ReminderScheduler:
 
     async def _tick(self) -> None:
         now_utc = utc_now()
+        legacy_cur = await self.conn.execute(
+            "SELECT 1 FROM users WHERE COALESCE(legacy_pings_enabled, 0) = 1 LIMIT 1"
+        )
+        has_legacy = bool(await legacy_cur.fetchone())
+        rem_rows = await repo.list_active_custom_reminders_with_users(self.conn)
+
+        if not has_legacy:
+            if not rem_rows:
+                return
+            grouped: dict[int, tuple[dict, list[dict]]] = {}
+            for row in rem_rows:
+                usr = dict(row["user"])
+                uid = int(usr["id"])
+                if uid not in grouped:
+                    grouped[uid] = (usr, [])
+                grouped[uid][1].append(dict(row["reminder"]))
+            for user, user_reminders in grouped.values():
+                local_date = local_date_str(now_utc, user["timezone"])
+                if user["pause_until"] and local_date <= (user["pause_until"] or ""):
+                    log_debug(f"[tick] skip user={user['id']} pause_until={user['pause_until']}")
+                    continue
+                await self._process_custom_reminders(user, user_reminders, now_utc, local_date)
+            return
+
+        rems_by_uid: dict[int, list[dict]] = defaultdict(list)
+        for row in rem_rows:
+            rems_by_uid[int(row["user"]["id"])].append(dict(row["reminder"]))
+
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
+            uid = int(user["id"])
             local_date = local_date_str(now_utc, user["timezone"])
             if user["pause_until"] and local_date <= (user["pause_until"] or ""):
                 log_debug(f"[tick] skip user={user['id']} pause_until={user['pause_until']}")
                 continue
+            user_reminders = rems_by_uid.get(uid, [])
             if user.get("quiet_mode"):
-                await self._tick_custom(user, now_utc, local_date)
+                await self._process_custom_reminders(user, user_reminders, now_utc, local_date)
                 continue
             if _sleep_window_active(user, now_utc):
-                await self._tick_custom(user, now_utc, local_date)
+                await self._process_custom_reminders(user, user_reminders, now_utc, local_date)
                 continue
             if self._legacy_pings_active(user):
                 await repo.ensure_user_routines(self.conn, user["id"])
@@ -453,10 +483,15 @@ class ReminderScheduler:
                         status="pending",
                         note="",
                     )
-            await self._tick_custom(user, now_utc, local_date)
+            await self._process_custom_reminders(user, user_reminders, now_utc, local_date)
 
     async def _tick_day_plan(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Утренний пинг по делам дня (в локальном утреннем окне + автоподтягивание хвостов)."""
+        pre = await self.conn.execute(
+            "SELECT 1 FROM day_plan_items WHERE COALESCE(done, 0) = 0 LIMIT 1"
+        )
+        if not await pre.fetchone():
+            return 0
         now = now_utc or utc_now()
         users = await repo.list_users(self.conn)
         sent_count = 0
@@ -500,7 +535,7 @@ class ReminderScheduler:
             if not open_items:
                 continue
 
-            plan = await repo.get_day_plan(self.conn, uid, local_date)
+            plan = existing_plan if existing_plan is not None else await repo.get_day_plan(self.conn, uid, local_date)
             if not plan:
                 continue
 
@@ -686,6 +721,11 @@ class ReminderScheduler:
         self, user: dict, now_utc: datetime.datetime, local_date: str
     ) -> None:
         reminders = await repo.list_custom_reminders(self.conn, user["id"])
+        await self._process_custom_reminders(user, reminders, now_utc, local_date)
+
+    async def _process_custom_reminders(
+        self, user: dict, reminders: list, now_utc: datetime.datetime, local_date: str
+    ) -> None:
         for reminder in reminders:
             reminder = dict(reminder)
             if reminder["last_sent_date"] == local_date:
@@ -832,9 +872,12 @@ class ReminderScheduler:
 
     async def _tick_wellness(self) -> None:
         now_utc = utc_now()
-        users = await repo.list_users(self.conn)
-        for user in users:
-            user = dict(user)
+        rows = await repo.list_wellness_users(self.conn, require_water_or_meal=True)
+        if not rows:
+            return
+        for row in rows:
+            user = dict(row["user"])
+            wellness = dict(row["wellness"])
             student_mode = is_student_mode(user)
             local_date = local_date_str(now_utc, user["timezone"])
             if user["pause_until"] and local_date <= (user["pause_until"] or ""):
@@ -843,10 +886,6 @@ class ReminderScheduler:
                 continue
             if _sleep_window_active(user, now_utc):
                 continue
-            wellness_row = await repo.get_wellness(self.conn, user["id"])
-            if not wellness_row:
-                continue
-            wellness = dict(wellness_row)
             water_times = (
                 wellness.get("water_times", "11:00,16:00").split(",")
                 if wellness.get("water_times")
@@ -890,7 +929,7 @@ class ReminderScheduler:
                             await repo.upsert_wellness(
                                 self.conn, user["id"], water_last_key=key
                             )
-                            wellness = await repo.get_wellness(self.conn, user["id"])
+                            wellness["water_last_key"] = key
             # Meal reminders (only when legacy pings active; water works regardless)
             if wellness.get("meal_enabled") and not student_mode and self._legacy_pings_active(user):
                 for t in meal_times:
@@ -934,7 +973,7 @@ class ReminderScheduler:
                             await repo.upsert_wellness(
                                 self.conn, user["id"], meal_last_key=key
                             )
-                            wellness = await repo.get_wellness(self.conn, user["id"])
+                            wellness["meal_last_key"] = key
 
     async def _tick_bills(self) -> None:
         users = await repo.list_users(self.conn)
@@ -987,10 +1026,12 @@ class ReminderScheduler:
             month_total = await repo.monthly_expense_sum(self.conn, user["id"])
             cat_limits = await repo.list_budget_categories(self.conn, user["id"])
             cat_lines = []
-            for c in cat_limits:
-                spent_cat = await repo.category_expense_sum(self.conn, user["id"], c["category"], days=30)
-                over = "⚠️" if spent_cat > c["limit_amount"] > 0 else ""
-                cat_lines.append(f"{over}{c['category']}: {spent_cat:.0f}/{c['limit_amount']:.0f}")
+            if cat_limits:
+                spent_by_cat = await repo.list_category_expense_sums_map(self.conn, user["id"], days=30)
+                for c in cat_limits:
+                    spent_cat = float(spent_by_cat.get(str(c["category"] or "").strip().lower(), 0.0))
+                    over = "⚠️" if spent_cat > c["limit_amount"] > 0 else ""
+                    cat_lines.append(f"{over}{c['category']}: {spent_cat:.0f}/{c['limit_amount']:.0f}")
             text = "Недельный отчёт по деньгам:\n"
             if total == 0:
                 text += "Нет записей за 7 дней.\n"
@@ -1259,10 +1300,13 @@ class ReminderScheduler:
         from services.knowledge import get_knowledge_service
         
         now_utc = utc_now()
-        users = await repo.list_users(self.conn)
-        
-        for user_row in users:
-            user = dict(user_row)
+        rows = await repo.list_wellness_users(self.conn, require_affirm=True)
+        if not rows:
+            return
+
+        for row in rows:
+            user = dict(row["user"])
+            wellness = dict(row["wellness"])
             local_date = local_date_str(now_utc, user["timezone"])
             
             # Проверяем паузу
@@ -1272,12 +1316,6 @@ class ReminderScheduler:
                 continue
             if _sleep_window_active(user, now_utc):
                 continue
-            
-            # Получаем настройки wellness
-            wellness_row = await repo.get_wellness(self.conn, user["id"])
-            if not wellness_row:
-                continue
-            wellness = dict(wellness_row)
             
             # Проверяем включены ли аффирмации
             if not wellness.get("affirm_enabled", 0):
@@ -1346,8 +1384,11 @@ class ReminderScheduler:
         sessions = await repo.list_active_focus_sessions(self.conn)
         if not sessions:
             return
+        users_map = await repo.list_users_by_ids(
+            self.conn, [int(s["user_id"]) for s in sessions]
+        )
         for session in sessions:
-            user_row = await repo.get_user(self.conn, session["user_id"])
+            user_row = users_map.get(int(session["user_id"]))
             if not user_row:
                 continue
             user = dict(user_row)
@@ -1580,10 +1621,15 @@ class ReminderScheduler:
         """Тихо зафиксировать просроченные черновики КБЖУ, если пользователь не стал уточнять."""
         now = now_utc or utc_now()
         due_rows = await repo.list_due_pending_meals(self.conn, now_utc=now)
+        if not due_rows:
+            return 0
+        users_map = await repo.list_users_by_ids(
+            self.conn, [int(r["user_id"]) for r in due_rows]
+        )
         committed = 0
         for row in due_rows:
             uid = int(row["user_id"])
-            user_row = await repo.get_user(self.conn, uid)
+            user_row = users_map.get(uid)
             if not user_row or is_student_mode(user_row):
                 await repo.resolve_pending_meal(self.conn, int(row["id"]), status="cancelled")
                 continue
@@ -1757,8 +1803,8 @@ class ReminderScheduler:
 
     async def _tick_life_vault_alerts(self, now_utc: Optional[datetime.datetime] = None) -> int:
         """Ежечасный тик предупреждений «Памяти жизни» (гарантии, подписки, аптечка, ДР) за 14/3/0 дней."""
-        now = now_utc or datetime.datetime.now(datetime.timezone.utc)
-        now_naive = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        now = now_utc or utc_now()
+        now_naive = now.astimezone(datetime.timezone.utc).replace(tzinfo=None) if now.tzinfo else now
         cur = await self.conn.execute(
             "SELECT 1 FROM life_vault_items WHERE status = 'active' AND event_date <> '' LIMIT 1"
         )
@@ -1837,10 +1883,13 @@ class ReminderScheduler:
             return 0
         now = now_utc or utc_now()
         user_ids = await repo.list_proactive_agent_user_ids(self.conn)
+        if not user_ids:
+            return 0
+        users_map = await repo.list_users_by_ids(self.conn, user_ids)
         sent_count = 0
 
         for uid in user_ids:
-            user_row = await repo.get_user(self.conn, uid)
+            user_row = users_map.get(int(uid))
             if not user_row:
                 continue
             user = dict(user_row)
@@ -1852,7 +1901,7 @@ class ReminderScheduler:
                 continue
 
             now_hhmm = format_time_local(now, tz)
-            now_m = day_agent_service._to_min(now_hhmm, 12 * 60)  # noqa: SLF001
+            now_m = day_agent_service.hhmm_to_minutes(now_hhmm, 12 * 60)
 
             # Не дёргаем во время активной занятой встречи календаря
             busy_now = False
@@ -1861,8 +1910,8 @@ class ReminderScheduler:
                 for ev in events:
                     if ev.get("is_all_day") or not ev.get("is_busy", 1):
                         continue
-                    s_m = day_agent_service._to_min(ev.get("start_time"), -1)  # noqa: SLF001
-                    e_m = day_agent_service._to_min(ev.get("end_time"), -1)  # noqa: SLF001
+                    s_m = day_agent_service.hhmm_to_minutes(ev.get("start_time"), -1)
+                    e_m = day_agent_service.hhmm_to_minutes(ev.get("end_time"), -1)
                     if 0 <= s_m <= now_m < e_m:
                         busy_now = True
                         break
@@ -1893,7 +1942,7 @@ class ReminderScheduler:
             for blk in blocks:
                 if blk.get("status") != "planned" or str(blk.get("notified_at") or "").strip():
                     continue
-                b_start = day_agent_service._to_min(blk.get("start_time"), -1)  # noqa: SLF001
+                b_start = day_agent_service.hhmm_to_minutes(blk.get("start_time"), -1)
                 if b_start < 0 or not (0 <= now_m - b_start <= 5):
                     continue
                 pb = await day_agent_service.get_or_build_playbook(self.conn, user, blk)

@@ -1,6 +1,6 @@
 import datetime
 import html
-from typing import Tuple
+from typing import Any, Dict, List, Tuple
 
 from aiogram import types
 
@@ -9,9 +9,8 @@ from services import antiparalysis_service, calendar_service, day_agent_service,
 from utils.finance import payday_summary
 from utils.time import local_date_str, format_date_display, format_time_local, utc_now
 from utils.formatting import format_money
-from utils.rows import row_to_dict
+from utils.rows import row_to_dict, rows_to_dicts
 from utils.texts import gentle_streak
-from utils.rows import rows_to_dicts
 from utils.affirmations import random_affirmation_text
 from utils.profile import is_student_mode
 
@@ -25,18 +24,37 @@ def _ru_plural(n: int, one: str, few: str, many: str) -> str:
     return many
 
 
-async def render_today(db, user, *, now_utc: datetime.datetime | None = None) -> Tuple[str, types.InlineKeyboardMarkup]:
-    """Build /today text and inline keyboard as dashboard."""
-    user = dict(user)
-    student = is_student_mode(user)
-    now_utc = now_utc or utc_now()
-    local_date = local_date_str(now_utc, user["timezone"])
+_ZONE_ICONS = {
+    "kitchen": "🍳",
+    "bathroom": "🚿",
+    "bedroom": "🛏",
+    "hallway": "🚪",
+    "laundry": "🧺",
+    "fridge": "🧊",
+    "misc": "🧰",
+}
+
+
+async def _collect_today_state(
+    db,
+    user: Dict[str, Any],
+    now_utc: datetime.datetime,
+    local_date: str,
+    student: bool,
+) -> Dict[str, Any]:
+    uid = user["id"]
     adhd = user.get("adhd_mode") == 1
 
     if not student:
-        await repo.ensure_user_tasks_for_date(db, user["id"], local_date)
-        tasks = await repo.get_tasks_for_day(db, user["id"], local_date)
-        routines = await repo.list_user_routines(db, user["id"])
+        routines = await repo.list_user_routines(db, uid)
+        if routines:
+            tasks = await repo.get_tasks_for_day(db, uid, local_date)
+            existing_rids = {int(t["routine_id"]) for t in tasks}
+            if any(int(r["routine_id"]) not in existing_rids for r in routines):
+                await repo.ensure_user_tasks_for_date(db, uid, local_date)
+                tasks = await repo.get_tasks_for_day(db, uid, local_date)
+        else:
+            tasks = []
     else:
         tasks, routines = [], []
 
@@ -50,7 +68,7 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
         if not r.get("routine_id"):
             continue
         st = routine_status.get(r.get("routine_id"), "pending")
-        label = f"{status_emoji.get(st,'⏳')} {r.get('title')} ({r.get('reminder_time')})"
+        label = f"{status_emoji.get(st, '⏳')} {r.get('title')} ({r.get('reminder_time')})"
         if st == "skip":
             label = f"⏭ {r.get('title')} ({r.get('reminder_time')})"
         routine_lines.append(label)
@@ -69,8 +87,8 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
     if adhd and len(routine_lines) > 3:
         routine_lines = routine_lines[:3]
 
-    custom = await repo.list_custom_reminders(db, user["id"])
-    custom_status = await repo.custom_statuses_for_date(db, user["id"], local_date)
+    custom = await repo.list_custom_reminders(db, uid)
+    custom_status = await repo.custom_statuses_for_date(db, uid, local_date)
     custom_lines = []
     custom_kb = []
     for c_raw in custom:
@@ -81,42 +99,47 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             custom_kb.append(
                 [
                     types.InlineKeyboardButton(
-                        text=f"✅ {c.get('title','')[:18]}",
+                        text=f"✅ {c.get('title', '')[:18]}",
                         callback_data=f"custom:{c.get('id')}:{local_date}:done",
                     ),
                     types.InlineKeyboardButton(
-                        text=f"↪️ {c.get('title','')[:18]}",
+                        text=f"↪️ {c.get('title', '')[:18]}",
                         callback_data=f"custom:{c.get('id')}:{local_date}:later",
                     ),
                 ]
             )
-    if adhd and len(custom_lines) > 3:
-        custom_lines = custom_lines[:3]
-        custom_kb = custom_kb[:3]
-    elif len(custom_lines) > 3:
+    if len(custom_lines) > 3:
         custom_lines = custom_lines[:3]
         custom_kb = custom_kb[:3]
 
+    today_date = datetime.date.fromisoformat(local_date)
     if not student:
-        await repo.ensure_regular_tasks(db, user["id"], local_date)
-        reg_due = await repo.list_regular_tasks(db, user["id"], due_only=True, local_date=local_date, due_in_days=1)
-        reg_done_today = await repo.list_regular_tasks_done_on_date(db, user["id"], local_date)
+        all_reg = await repo.list_regular_tasks(db, uid, due_only=False, local_date=local_date)
+        if not all_reg:
+            await repo.ensure_regular_tasks(db, uid, local_date)
+            all_reg = await repo.list_regular_tasks(db, uid, due_only=False, local_date=local_date)
+        due_cutoff = today_date + datetime.timedelta(days=1)
+        reg_due = []
+        reg_done_today = []
+        for r in all_reg:
+            nd = str(r.get("next_due_date") or "").strip()
+            if nd:
+                try:
+                    if datetime.date.fromisoformat(nd[:10]) <= due_cutoff:
+                        reg_due.append(r)
+                except Exception:
+                    pass
+            if r.get("last_done_date") == local_date:
+                reg_done_today.append(r)
+        reg_done_today.sort(key=lambda r: int(r.get("id") or 0))
     else:
         reg_due, reg_done_today = [], []
+
     regular_lines = []
-    today_date = datetime.date.fromisoformat(local_date)
     for r_raw in reg_due[:3]:
         r = row_to_dict(r_raw)
         zone = r.get("zone") or "misc"
-        icon = {
-            "kitchen": "🍳",
-            "bathroom": "🚿",
-            "bedroom": "🛏",
-            "hallway": "🚪",
-            "laundry": "🧺",
-            "fridge": "🧊",
-            "misc": "🧰",
-        }.get(zone, "🧰")
+        icon = _ZONE_ICONS.get(zone, "🧰")
         next_due = r.get("next_due_date") or ""
         due_label = "давно не обновлялось"
         if next_due:
@@ -128,66 +151,128 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
                 due_label = f"до {format_date_display(next_due)}"
         regular_lines.append(f"{icon} {r.get('title')} — {due_label}")
     if reg_done_today:
-        done_lines = [f"• {row_to_dict(r).get('title')} — следующая дата {format_date_display(row_to_dict(r).get('next_due_date'))}" for r in reg_done_today[:2]]
+        done_lines = [
+            f"• {row_to_dict(r).get('title')} — следующая дата {format_date_display(row_to_dict(r).get('next_due_date'))}"
+            for r in reg_done_today[:2]
+        ]
         regular_lines += ["Выполнено сегодня:"] + done_lines
 
-    pause_note = ""
-    if user.get("pause_until") and user["pause_until"] >= local_date:
-        pause_note = "🧘 Сейчас включён щадящий режим: уведомлений меньше, можно вернуть /resume.\n\n"
-
-    quiet_note = ""
-    if user.get("quiet_mode"):
-        quiet_note = "🔕 Тихий режим: шлёт только твои напоминания. Отключить в ⚙ Настройки.\n\n"
-
     bills_lines = []
-    bills = [] if student else await repo.bills_due_soon(db, user["id"], local_date, days_ahead=3)
+    bills = [] if student else await repo.bills_due_soon(db, uid, local_date, days_ahead=3)
     if bills:
-        bills_lines = []
         for b in bills[:3]:
             row = row_to_dict(b)
             bills_lines.append(
-                f"• {row.get('title')} — до {format_date_display(row.get('due_date'))} (~{format_money(row.get('amount',0))} ₽)"
+                f"• {row.get('title')} — до {format_date_display(row.get('due_date'))} (~{format_money(row.get('amount', 0))} ₽)"
             )
 
-    # day plan (важные/дополнительные дела)
-    await repo.sync_overdue_day_plan_items(db, user["id"], local_date)
-    plan_items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
-    cal_events_today = await calendar_service.get_unified_events_for_date(db, user["id"], local_date)
-    important_plan = [p for p in plan_items if p.get("is_important")]
-    extra_plan = [p for p in plan_items if not p.get("is_important")]
-    plan_done = [p for p in plan_items if p.get("done")]
+    await repo.sync_overdue_day_plan_items(db, uid, local_date)
+    plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_date))
+    cal_events_today = await calendar_service.get_unified_events_for_date(db, uid, local_date)
 
-    # продукты с подходящими сроками годности
     if student:
         wellness = None
-        soon_pantry, expired_pantry = [], []
+        soon_pantry_d, expired_pantry_d = [], []
     else:
-        wellness = await repo.get_wellness(db, user["id"])
+        wellness = await repo.get_wellness(db, uid)
         window_days = int((wellness or {}).get("expiring_window_days", 3))
-        soon_pantry, expired_pantry = await repo.pantry_expiring(db, user["id"], local_date, window_days=window_days)
-    soon_pantry_d = [row_to_dict(r) for r in soon_pantry]
-    expired_pantry_d = [row_to_dict(r) for r in expired_pantry]
+        soon_pantry, expired_pantry = await repo.pantry_expiring(db, uid, local_date, window_days=window_days)
+        soon_pantry_d = [row_to_dict(r) for r in soon_pantry]
+        expired_pantry_d = [row_to_dict(r) for r in expired_pantry]
 
-    # meds stats
-    meds_total, meds_taken = (0, 0) if student else await repo.meds_stats_for_date(db, user["id"], local_date)
+    meds_total, meds_taken = (0, 0) if student else await repo.meds_stats_for_date(db, uid, local_date)
+    meds_logs: List[Dict[str, Any]] = []
+    if meds_total and not student:
+        try:
+            meds_logs = [dict(l) for l in await repo.list_med_logs_for_date(db, uid, local_date)]
+        except Exception:
+            meds_logs = []
 
-    # summary block
-    points_week = await repo.points_week(db, user["id"], local_date)
-    points_today = await repo.points_today(db, user["id"], local_date)
-    streak = await repo.points_streak(db, user["id"], today=local_date)
-    stats_r = [] if student else await repo.routine_stats(db, user["id"], days=1)
-    stats_c = await repo.custom_stats(db, user["id"], days=1)
+    pts_summary = await repo.points_summary(db, uid, local_date)
+    stats_r = [] if student else await repo.routine_stats(db, uid, days=1)
+    stats_c = await repo.custom_stats(db, uid, days=1)
+    karma_state = await repo.get_or_create_karma_state(db, uid)
+    checkins_today = await repo.list_pulse_checkins_for_date(db, uid, local_date)
+    finance_line = "" if student else await payday_summary(db, user, local_date)
+    meal_plan_today = [] if student else await repo.get_meal_plan_for_date(db, uid, local_date)
+    kbju_advice = (
+        None
+        if student
+        else await fitness_nutrition.get_daily_nutrition_advice(
+            db, user, now_utc=now_utc, wellness=wellness or {}
+        )
+    )
+    try:
+        agent_blocks_today = await repo.list_agent_blocks(db, uid, local_date)
+    except Exception:
+        agent_blocks_today = []
+    stale_tasks = await antiparalysis_service.find_stale_tasks(db, uid, min_age_days=5, now_utc=now_utc)
+
+    return {
+        "user": user,
+        "student": student,
+        "adhd": adhd,
+        "now_utc": now_utc,
+        "local_date": local_date,
+        "routine_lines": routine_lines,
+        "first_pending_routine_row": first_pending_routine_row,
+        "custom": custom,
+        "custom_lines": custom_lines,
+        "custom_kb": custom_kb,
+        "reg_due": reg_due,
+        "regular_lines": regular_lines,
+        "bills_lines": bills_lines,
+        "plan_items": plan_items,
+        "cal_events_today": cal_events_today,
+        "wellness": wellness,
+        "soon_pantry_d": soon_pantry_d,
+        "expired_pantry_d": expired_pantry_d,
+        "meds_total": meds_total,
+        "meds_taken": meds_taken,
+        "meds_logs": meds_logs,
+        "points_week": pts_summary["week"],
+        "points_today": pts_summary["today"],
+        "streak": pts_summary["streak"],
+        "stats_r": stats_r,
+        "stats_c": stats_c,
+        "karma_state": karma_state,
+        "checkins_today": checkins_today,
+        "finance_line": finance_line,
+        "meal_plan_today": meal_plan_today,
+        "kbju_advice": kbju_advice,
+        "agent_blocks_today": agent_blocks_today,
+        "stale_tasks": stale_tasks,
+    }
+
+
+def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
+    user = state["user"]
+    student = state["student"]
+    adhd = state["adhd"]
+    now_utc = state["now_utc"]
+
+    stats_r = state["stats_r"]
+    stats_c = state["stats_c"]
     done_today = sum(r["cnt"] for r in stats_r if r["status"] == "done") + sum(r["cnt"] for r in stats_c if r["status"] == "done")
     total_today = sum(r["cnt"] for r in stats_r) + sum(r["cnt"] for r in stats_c)
-    important_total = min(3, len(routine_lines) + len(custom_lines) + len(regular_lines)) if adhd else total_today
+    important_total = (
+        min(3, len(state["routine_lines"]) + len(state["custom_lines"]) + len(state["regular_lines"]))
+        if adhd
+        else total_today
+    )
     routine_done_cnt = sum(r["cnt"] for r in stats_r if r["status"] == "done")
     routine_total_cnt = sum(r["cnt"] for r in stats_r)
-    karma_state = await repo.get_or_create_karma_state(db, user["id"])
+
+    karma_state = state["karma_state"]
     karma_score = int(karma_state.get("score") if karma_state.get("score") is not None else 70)
     karma_mode = karma_service.get_karma_mode(karma_score, user)
-    checkins_today = await repo.list_pulse_checkins_for_date(db, user["id"], local_date)
-    std_slots = {"wake", "afternoon", "winddown", "bedtime"} if student else {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown", "bedtime"}
-    std_checkins = [c for c in checkins_today if c.get("slot_key") in std_slots]
+
+    std_slots = (
+        {"wake", "afternoon", "winddown", "bedtime"}
+        if student
+        else {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown", "bedtime"}
+    )
+    std_checkins = [c for c in state["checkins_today"] if c.get("slot_key") in std_slots]
     pulse_done = sum(1 for c in std_checkins if c.get("status") == "done")
     pulse_total = max(6, len(std_checkins))
     sick_badge = " · 🤒 ЧП-заморозка" if karma_service.is_sick_freeze_active(user, now_utc) else ""
@@ -197,18 +282,16 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
         f"✅ Прогресс: {done_today}/{important_total or total_today or 0} за сегодня",
         f"🌞 Рутины: {routine_done_cnt}/{routine_total_cnt}",
     ]
-    finance_line = await payday_summary(db, user, local_date)
-    home_summary = ""
+
+    reg_due = state["reg_due"]
     if reg_due:
-        # В кратком резюме не перечисляем все задачи по дому, чтобы не
-        # дублировать список ниже в блоке «Регулярка по дому».
         total_home = len(reg_due)
         max_titles = 1 if adhd else 2
-        titles = []
-        for r_raw in reg_due[:max_titles]:
-            title = row_to_dict(r_raw).get("title")
-            if title:
-                titles.append(title)
+        titles = [
+            title
+            for r_raw in reg_due[:max_titles]
+            if (title := row_to_dict(r_raw).get("title"))
+        ]
         if titles:
             listed = ", ".join(titles)
             extra = total_home - len(titles)
@@ -224,11 +307,13 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             )
     else:
         home_summary = "🧹 Дом: на эту неделю всё чисто, можешь выдохнуть."
-    if finance_line and not student:
-        summary_lines.append(finance_line)
+
+    if state["finance_line"] and not student:
+        summary_lines.append(state["finance_line"])
     if home_summary and not student:
         summary_lines.append(home_summary)
-    meal_plan_today = await repo.get_meal_plan_for_date(db, user["id"], local_date)
+
+    meal_plan_today = state["meal_plan_today"]
     if meal_plan_today and not student:
         m_icons = {"breakfast": "🥣", "lunch": "🍲", "dinner": "🍽"}
         meal_parts = [
@@ -239,8 +324,9 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
         ]
         if meal_parts:
             summary_lines.append("🍽 Меню дня: " + " · ".join(meal_parts[:3]))
-    if not student:
-        kbju_advice = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now_utc)
+
+    if not student and state["kbju_advice"]:
+        kbju_advice = state["kbju_advice"]
         eaten = kbju_advice["eaten"]
         targets = kbju_advice["targets"]
         if (
@@ -253,15 +339,18 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
                 f"{int(round(float(targets.get('kcal') or 0)))} ккал · "
                 f"Б {int(round(float(eaten.get('protein_g') or 0)))}/{int(round(float(targets.get('protein_g') or 0)))}г"
             )
+
+    plan_items = state["plan_items"]
     if plan_items:
+        important_plan = [p for p in plan_items if p.get("is_important")]
+        extra_plan = [p for p in plan_items if not p.get("is_important")]
+        plan_done = [p for p in plan_items if p.get("done")]
         summary_lines.append(
             f"🎯 План на день: выполнено {len(plan_done)}/{len(plan_items)} дел "
             f"(важных {len(important_plan)}, доп. {len(extra_plan)})."
         )
-    try:
-        agent_blocks_today = await repo.list_agent_blocks(db, user["id"], local_date)
-    except Exception:
-        agent_blocks_today = []
+
+    agent_blocks_today = state["agent_blocks_today"]
     if agent_blocks_today:
         cur_blk, _, _ = day_agent_service.get_current_and_next_block(
             agent_blocks_today, format_time_local(now_utc, user["timezone"])
@@ -270,42 +359,37 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             summary_lines.append(
                 f"🎬 Сейчас ({cur_blk['start_time']}–{cur_blk['end_time']}): {cur_blk['title']}"
             )
+
+    soon_pantry_d = state["soon_pantry_d"]
+    expired_pantry_d = state["expired_pantry_d"]
     if (soon_pantry_d or expired_pantry_d) and not student:
         names = [p.get("name") for p in soon_pantry_d[:2] + expired_pantry_d[:2] if p.get("name")]
         listed = ", ".join(names)
         total_pantry = len(soon_pantry_d) + len(expired_pantry_d)
-        extra_note = ""
-        if total_pantry > len(names):
-            extra_note = f" и ещё {total_pantry - len(names)}"
+        extra_note = f" и ещё {total_pantry - len(names)}" if total_pantry > len(names) else ""
         summary_lines.append(
             f"🧊 Продукты: у {len(soon_pantry_d)} вещей скоро срок, "
             f"у {len(expired_pantry_d)} уже истёк — {listed}{extra_note}."
         )
+
+    meds_total = state["meds_total"]
     if meds_total and not student:
-        # показываем только краткий итог и 1–2 ближайших приёма;
-        # детальный список можно открыть по кнопке «Таблетки».
         meds_line = (
-            f"💊 Таблетки: сегодня {meds_total} напоминаний, уже отмечено {meds_taken}/{meds_total}."
+            f"💊 Таблетки: сегодня {meds_total} напоминаний, уже отмечено {state['meds_taken']}/{meds_total}."
         )
-        try:
-            logs = await repo.list_med_logs_for_date(db, user["id"], local_date)
-        except Exception:
-            logs = []
-        upcoming = [dict(l) for l in logs if not l.get("taken_at")]
+        logs = state["meds_logs"]
+        upcoming = [l for l in logs if not l.get("taken_at")]
         if not upcoming:
-            upcoming = [dict(l) for l in logs]
+            upcoming = logs
         if upcoming:
-            nearest = upcoming[:2]
-            details_parts = []
-            for log in nearest:
-                t = (log.get("planned_time") or "")[:5]
-                name = log.get("name") or "курс"
-                details_parts.append(f"{t} — {name}")
+            details_parts = [
+                f"{(log.get('planned_time') or '')[:5]} — {log.get('name') or 'курс'}"
+                for log in upcoming[:2]
+            ]
             meds_line += " Ближайшие: " + "; ".join(details_parts) + ". Остальное — в кнопке «Таблетки» ниже."
         summary_lines.append(meds_line)
-    # мягкая мысль дня по настройкам аффирмаций
-    affirm_line = ""
-    affirm_mode = (wellness or {}).get("affirm_mode", "off")
+
+    affirm_mode = (state["wellness"] or {}).get("affirm_mode", "off")
     if affirm_mode and affirm_mode != "off":
         local_time = format_time_local(now_utc, user["timezone"])
         try:
@@ -320,19 +404,38 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
         if show:
             thought = random_affirmation_text()
             if thought:
-                affirm_line = f"💬 Мысль дня: «{thought}»"
-                summary_lines.append(affirm_line)
+                summary_lines.append(f"💬 Мысль дня: «{thought}»")
+
+    return summary_lines
+
+
+def _format_today_detail_blocks(state: Dict[str, Any], summary_lines: List[str]) -> List[str]:
+    user = state["user"]
+    student = state["student"]
+    local_date = state["local_date"]
+
+    pause_note = ""
+    if user.get("pause_until") and user["pause_until"] >= local_date:
+        pause_note = "🧘 Сейчас включён щадящий режим: уведомлений меньше, можно вернуть /resume.\n\n"
+    quiet_note = ""
+    if user.get("quiet_mode"):
+        quiet_note = "🔕 Тихий режим: шлёт только твои напоминания. Отключить в ⚙ Настройки.\n\n"
+
     today_heading = "План дня" if student else f"План на {format_date_display(local_date)}"
     blocks = [f"{pause_note}{quiet_note}<b>{today_heading}</b>\n" + "\n".join(summary_lines)]
+
     pulse_on = bool(user.get("pulse_enabled", 1))
-    if routine_lines and (first_pending_routine_row is not None or not pulse_on):
+    routine_lines = state["routine_lines"]
+    if routine_lines and (state["first_pending_routine_row"] is not None or not pulse_on):
         blocks.append("<b>🌞 Рутины:</b>\n" + "\n".join(routine_lines))
-    if custom_lines and not student:
-        blocks.append("<b>🔔 Свои напоминания:</b>\n" + "\n".join(custom_lines))
-    if regular_lines and not student:
-        blocks.append("<b>🔁 Регулярка по дому:</b>\n" + "\n".join(regular_lines))
-    if bills_lines and not student:
-        blocks.append("<b>📅 Счета в ближайшие дни:</b>\n" + "\n".join(bills_lines))
+    if state["custom_lines"] and not student:
+        blocks.append("<b>🔔 Свои напоминания:</b>\n" + "\n".join(state["custom_lines"]))
+    if state["regular_lines"] and not student:
+        blocks.append("<b>🔁 Регулярка по дому:</b>\n" + "\n".join(state["regular_lines"]))
+    if state["bills_lines"] and not student:
+        blocks.append("<b>📅 Счета в ближайшие дни:</b>\n" + "\n".join(state["bills_lines"]))
+
+    cal_events_today = state["cal_events_today"]
     if cal_events_today:
         cal_lines = []
         for ev in cal_events_today[:5]:
@@ -346,8 +449,7 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
     elif student:
         blocks.append("<b>📚 Занятия и ДЗ:</b>\nНа сегодня занятий нет.")
 
-    stale_tasks = await antiparalysis_service.find_stale_tasks(db, user["id"], min_age_days=5, now_utc=now_utc)
-
+    plan_items = state["plan_items"]
     desk_homework = [
         item for item in plan_items
         if str(item.get("external_key") or "").startswith("desk:hw:")
@@ -361,16 +463,13 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             link = f' · <a href="{html.escape(url, quote=True)}">🔗 Desk</a>' if url.startswith(("https://", "http://")) else ""
             homework_lines.append(f"{icon} {title}{link}")
         blocks.append("<b>📝 Домашние задания Desk:</b>\n" + "\n".join(homework_lines))
+
     if plan_items:
-        # Если слишком много пунктов, прячем детали (особенно в ADHD-режиме)
         visible_plan_items = [
             item for item in plan_items
             if not (student and str(item.get("external_key") or "").startswith("desk:hw:"))
         ]
-        show_details = True
-        if (len(visible_plan_items) if student else len(plan_items)) > 5:
-            show_details = False
-        
+        show_details = (len(visible_plan_items) if student else len(plan_items)) <= 5
         if show_details:
             plan_lines = ["<b>🎯 План на день — детали:</b>"]
             for item in visible_plan_items:
@@ -380,29 +479,33 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
                 title = html.escape(str(item.get("title") or ""))
                 plan_lines.append(f"{icon} {title}{kind}{badge}")
             blocks.append("\n".join(plan_lines))
-        # Если скрыли, верхняя строка саммари (строки 174-178) уже покажет статус
 
-    if student:
-        if custom_lines:
-            blocks.append("<b>🔔 Свои напоминания:</b>\n" + "\n".join(custom_lines))
+    if student and state["custom_lines"]:
+        blocks.append("<b>🔔 Свои напоминания:</b>\n" + "\n".join(state["custom_lines"]))
 
-    # Footer: очки, стрик и щадящий фокус
+    stale_tasks = state["stale_tasks"]
     if stale_tasks:
         top_stale = stale_tasks[0]
         blocks.append(
             f"⏸ <b>Висяк {top_stale['age_days']} дн.:</b> «{html.escape(top_stale['title'][:45])}» — можно разбить на 3 минуты."
         )
-    footer_line = f"🎯 Очки: {points_today} сегодня / {points_week} за неделю"
-    if streak > 0:
-        footer_line += f" • {gentle_streak(streak)}"
+
+    footer_line = f"🎯 Очки: {state['points_today']} сегодня / {state['points_week']} за неделю"
+    if state["streak"] > 0:
+        footer_line += f" • {gentle_streak(state['streak'])}"
     blocks.append(footer_line)
 
-    if adhd:
+    if state["adhd"]:
         blocks.append("<i>В щадящем фокусе показываю не больше 3 пунктов, остальное — по кнопкам.</i>")
 
+    return blocks
+
+
+def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardMarkup:
+    student = state["student"]
     kb_buttons = []
-    if first_pending_routine_row:
-        kb_buttons.append(first_pending_routine_row)
+    if state["first_pending_routine_row"]:
+        kb_buttons.append(state["first_pending_routine_row"])
     if not student:
         kb_buttons.append(
             [
@@ -410,7 +513,7 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
                 types.InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
             ]
         )
-    has_any_reminders = bool(custom)
+    has_any_reminders = bool(state["custom"])
     rem_btn = (
         types.InlineKeyboardButton(text="Напоминания", callback_data="rem:list")
         if has_any_reminders
@@ -444,9 +547,9 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             types.InlineKeyboardButton(text="Мои очки", callback_data="stats:view"),
         ])
         extra_row = []
-        if meds_total:
+        if state["meds_total"]:
             extra_row.append(types.InlineKeyboardButton(text="Таблетки", callback_data="meds:today"))
-        if soon_pantry_d or expired_pantry_d:
+        if state["soon_pantry_d"] or state["expired_pantry_d"]:
             extra_row.append(types.InlineKeyboardButton(text="Продукты", callback_data="pantry:expiring"))
         if extra_row:
             kb_buttons.append(extra_row)
@@ -454,15 +557,26 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
             types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
             types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
         ])
-    if stale_tasks:
-        top_s = stale_tasks[0]
+    if state["stale_tasks"]:
+        top_s = state["stale_tasks"][0]
         kb_buttons.append([
             types.InlineKeyboardButton(
                 text=f"🧩 Разобрать висяк: {top_s['title'][:20]}",
                 callback_data=f"dplan:unstick:{int(top_s['id'])}",
             )
         ])
+    return types.InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
-    inline_kb = types.InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
+async def render_today(db, user, *, now_utc: datetime.datetime | None = None) -> Tuple[str, types.InlineKeyboardMarkup]:
+    """Build /today text and inline keyboard as dashboard."""
+    user = dict(user)
+    student = is_student_mode(user)
+    now_utc = now_utc or utc_now()
+    local_date = local_date_str(now_utc, user["timezone"])
+
+    state = await _collect_today_state(db, user, now_utc, local_date, student)
+    summary_lines = _format_today_summary_lines(state)
+    blocks = _format_today_detail_blocks(state, summary_lines)
+    inline_kb = _build_today_inline_keyboard(state)
     return "\n\n".join(blocks), inline_kb

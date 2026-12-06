@@ -8,7 +8,7 @@ import json
 import re
 import secrets
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import aiosqlite
 
@@ -16,6 +16,7 @@ from db.database import independent_connection
 from db.repos.common import (
     DEFAULT_HOUSEHOLD_SETTINGS,
     _RU_ENDINGS,
+    _USER_COLS,
     _decode_household_settings,
     _haystack_matches_query,
     _household_sharing_state,
@@ -28,6 +29,38 @@ from db.repos.common import (
     utc_now_str,
 )
 from utils.rows import row_to_dict, rows_to_dicts
+
+
+_WELLNESS_COLS: Tuple[str, ...] = (
+    "id",
+    "user_id",
+    "water_enabled",
+    "meal_enabled",
+    "focus_mode",
+    "water_last_key",
+    "meal_last_key",
+    "focus_work",
+    "focus_rest",
+    "water_times",
+    "meal_times",
+    "tone",
+    "meal_profile",
+    "expiring_window_days",
+    "affirm_mode",
+    "affirm_enabled",
+    "affirm_categories",
+    "affirm_frequency",
+    "affirm_hours",
+    "meal_notify_enabled",
+    "affirm_last_key",
+    "created_at",
+    "updated_at",
+)
+
+_WELLNESS_WITH_USERS_SELECT = ", ".join(
+    [f"w.{c} AS w_{c}" for c in _WELLNESS_COLS]
+    + [f"u.{c} AS u_{c}" for c in _USER_COLS]
+)
 
 # Wellness settings
 async def get_wellness(conn: aiosqlite.Connection, user_id: int) -> Optional[aiosqlite.Row]:
@@ -263,3 +296,79 @@ async def category_expense_sum(
     )
     row = await cursor.fetchone()
     return row["total"] if row else 0.0
+
+
+async def list_wellness_users(
+    conn: aiosqlite.Connection,
+    *,
+    require_water_or_meal: bool = False,
+    require_affirm: bool = False,
+) -> List[Dict[str, Any]]:
+    """Вернуть настройки самочувствия вместе с данными пользователей (без N+1)."""
+    conditions: List[str] = []
+    if require_water_or_meal:
+        conditions.append("(COALESCE(w.water_enabled, 0) = 1 OR COALESCE(w.meal_enabled, 0) = 1)")
+    if require_affirm:
+        conditions.append("COALESCE(w.affirm_enabled, 0) = 1")
+    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    rows = await conn.execute_fetchall(
+        f"""
+        SELECT {_WELLNESS_WITH_USERS_SELECT}
+        FROM wellness_settings w
+        JOIN users u ON u.id = w.user_id
+        {where_sql}
+        ORDER BY u.id ASC
+        """
+    )
+    result: List[Dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        w_dict = {c: d.get(f"w_{c}") for c in _WELLNESS_COLS}
+        u_dict = {c: d.get(f"u_{c}") for c in _USER_COLS}
+        result.append({"wellness": w_dict, "user": u_dict})
+    return result
+
+
+async def list_wellness_map(
+    conn: aiosqlite.Connection,
+    user_ids: Optional[Sequence[int]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Вернуть карту user_id -> dict(wellness_settings)."""
+    if user_ids is None:
+        rows = await conn.execute_fetchall("SELECT * FROM wellness_settings")
+        return {int(r["user_id"]): dict(r) for r in rows}
+    ids = list(dict.fromkeys(int(uid) for uid in user_ids if uid is not None))
+    if not ids:
+        return {}
+    result: Dict[int, Dict[str, Any]] = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = await conn.execute_fetchall(
+            f"SELECT * FROM wellness_settings WHERE user_id IN ({placeholders})",
+            chunk,
+        )
+        for r in rows:
+            result[int(r["user_id"])] = dict(r)
+    return result
+
+
+async def list_category_expense_sums_map(
+    conn: aiosqlite.Connection, user_id: int, *, days: int = 30
+) -> Dict[str, float]:
+    """Вернуть карту личных трат пользователя по категориям (lower-case) за N дней."""
+    rows = await conn.execute_fetchall(
+        """
+        SELECT category, COALESCE(SUM(amount), 0) AS total
+        FROM expenses
+        WHERE user_id = ? AND datetime(created_at) >= datetime('now', ?)
+        GROUP BY category
+        """,
+        (int(user_id), f"-{int(days)} days"),
+    )
+    totals: Dict[str, float] = {}
+    for r in rows:
+        key = str(r["category"] or "").strip().lower()
+        if key:
+            totals[key] = totals.get(key, 0.0) + float(r["total"] or 0.0)
+    return totals

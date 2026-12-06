@@ -99,7 +99,7 @@
 
 ## БД и репозитории
 - Файл схемы и PRAGMA: `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, индексы в `init_db`).
-- Доменные репозитории: `db/repos/*` (`common.py`, `day_plan_repo.py`, `day_agent_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с единым фасадом реэкспортов `db/repositories.py` (`< 4 000` строк).
+- Доменные репозитории: `db/repos/*` (`common.py`, `users_repo.py`, `routines_repo.py`, `planning_repo.py`, `karma_pulse_repo.py`, `day_plan_repo.py`, `day_agent_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с чистым фасадом реэкспортов `db/repositories.py` (`< 600` строк).
 - Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `agent_profiles`/`agent_day_blocks`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
 
 ## Планировщик
@@ -214,5 +214,10 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Точки входа:** `/agent` (`/producer`), кнопки «🎬 Агент дня» в `/today`, `⚙ Ещё` и `🗓 Расписание`, а также свободные запросы чата («что мне сейчас делать», «чем сейчас заняться», «составь расписание», «куда сходить вечером / на выходных», «культурные мероприятия»).
 - **Модули:** `db/repos/day_agent_repo.py` (`agent_profiles`, `agent_day_blocks`), `services/day_agent_service.py`, `handlers/day_agent.py`, `ReminderScheduler._tick_day_agent`.
 - **Возможности:** непересекающийся тайм-блокированный график дня (`HH:MM–HH:MM`) поверх календаря, `meal_plans`, `day_plan_items`, спорта, быта и обязательных окон досуга/отдыха; пошаговые плейбуки («С чего начать за 2 мин», «Как сделать на 100%», «На что обратить внимание», «Критерий готово») с прямыми переходами к рецептам, тренировкам и Кафе фокуса; культурный консьерж с сохранением в расписание или «Досуг пары» (`/vault`) и опциональными авто-пинками.
+
+## Завершение модуляризации БД и батчинг (M1)
+- **`db/database.py`:** все `CREATE TABLE IF NOT EXISTS` сведены в `init_db(conn)` (удалены дублирующие DDL-блоки из `ensure_columns()` и `seed_knowledge()`), все `CREATE INDEX IF NOT EXISTS` (включая 4 новых горячих индекса `idx_user_routines_user`, `idx_routine_steps_user_type_active`, `idx_custom_reminders_active_sent`, `idx_household_requests_status_snooze`) выполняются строго после `ensure_columns(conn)`. `ensure_columns()` проверяет `PRAGMA table_info(users)` за 1 проход через `_ensure_table_columns`, `seed_routines()` и `seed_knowledge()` используют pre-check и `executemany`.
+- **`db/repos/*` и `db/repositories.py`:** оставшиеся 177 функций вынесены в `users_repo.py`, `routines_repo.py`, `planning_repo.py`, `karma_pulse_repo.py` (общие токен-хелперы `_TASK_FILLER_WORDS` / `_normalize_task_tokens` в `common.py`); `db/repositories.py` — чистый фасад реэкспортов (`< 600` строк) со 100% паритетом символов.
+- **SQL-батчинг:** оптимизированы `ensure_user_tasks_for_date`, `list_regular_tasks`, `sync_overdue_day_plan_items`, `upsert_pulse_checkin`, `complete_shopping_trip`; добавлены batch-методы `list_active_custom_reminders_with_users`, `list_wellness_users`, `list_wellness_map`, `list_pulse_checkins_range`, `list_users_by_ids`, `points_summary`, `list_category_expense_sums_map`.
 
 
