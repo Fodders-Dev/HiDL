@@ -135,6 +135,7 @@ class ReminderScheduler:
         self.scheduler.add_job(self._tick_household_snoozes, "interval", seconds=60, id="household_snooze_tick", next_run_time=stagger(48))
         self.scheduler.add_job(self._tick_life_vault_alerts, "interval", minutes=60, id="life_vault_alerts_tick", next_run_time=stagger(65))
         self.scheduler.add_job(self._tick_day_agent, "interval", seconds=60, id="day_agent_tick", next_run_time=stagger(32))
+        self.scheduler.add_job(self._tick_weekly_review, "interval", minutes=30, id="weekly_review_tick", next_run_time=stagger(68))
         self.scheduler.start()
 
     @staticmethod
@@ -1921,7 +1922,7 @@ class ReminderScheduler:
                 continue
 
             profile = await repo.get_or_create_agent_profile(self.conn, uid)
-            wake_str, _, _ = pulse_service.get_effective_schedule(user, local_today)
+            wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, local_today)
 
             # 1. Утренний брифинг дня (1 раз за день после подъёма)
             if (
@@ -1934,6 +1935,27 @@ class ReminderScheduler:
                 sent = await self._safe_send_message(user, local_today, txt, reply_markup=kb, parse_mode="HTML")
                 if sent:
                     await repo.update_agent_profile(self.conn, uid, last_morning_brief_date=local_today)
+                    sent_count += 1
+                    continue
+
+            # 1b. Вечернее закрытие дня (за 45–15 мин до отбоя, 1 раз за день)
+            sleep_m = day_agent_service.hhmm_to_minutes(sleep_str, 23 * 60)
+            ev_start = (sleep_m - 45) % 1440
+            ev_end = (sleep_m - 15) % 1440
+            in_evening_win = (
+                (ev_start <= now_m <= ev_end)
+                if ev_start <= ev_end
+                else (now_m >= ev_start or now_m <= ev_end)
+            )
+            if in_evening_win and str(profile.get("last_evening_review_date") or "") != local_today:
+                from handlers.day_agent import render_evening_review_view
+
+                ev_txt, ev_kb = await render_evening_review_view(self.conn, user, now_utc=now)
+                sent_ev = await self._safe_send_message(
+                    user, local_today, ev_txt, reply_markup=ev_kb, parse_mode="HTML"
+                )
+                if sent_ev:
+                    await repo.update_agent_profile(self.conn, uid, last_evening_review_date=local_today)
                     sent_count += 1
                     continue
 
@@ -1968,4 +1990,56 @@ class ReminderScheduler:
                     await repo.mark_agent_block_notified(self.conn, uid, bid)
                     sent_count += 1
                 break
+        return sent_count
+
+    async def _tick_weekly_review(self, now_utc: Optional[datetime.datetime] = None) -> int:
+        """Воскресный дайджест итогов недели (19:00–21:00 локально) для пользователей с проактивным агентом."""
+        pre = await self.conn.execute(
+            "SELECT 1 FROM agent_profiles WHERE enabled = 1 AND proactive_enabled = 1 LIMIT 1"
+        )
+        if not await pre.fetchone():
+            return 0
+        now = now_utc or utc_now()
+        user_ids = await repo.list_proactive_agent_user_ids(self.conn)
+        if not user_ids:
+            return 0
+        from services import weekly_review_service
+        from handlers.stats import _weekly_review_keyboard
+
+        users_map = await repo.list_users_by_ids(self.conn, user_ids)
+        sent_count = 0
+        for uid in user_ids:
+            user_row = users_map.get(int(uid))
+            if not user_row:
+                continue
+            user = dict(user_row)
+            tz = str(user.get("timezone") or "UTC")
+            local_today = local_date_str(now, tz)
+            if user.get("quiet_mode") or (user.get("pause_until") and local_today <= str(user["pause_until"])):
+                continue
+            if _sleep_window_active(user, now):
+                continue
+            d_local = datetime.date.fromisoformat(local_today)
+            if d_local.weekday() != 6:
+                continue
+            now_hhmm = format_time_local(now, tz)
+            now_m = day_agent_service.hhmm_to_minutes(now_hhmm, 12 * 60)
+            if not (19 * 60 <= now_m < 21 * 60):
+                continue
+            iso_y, iso_w, _ = d_local.isocalendar()
+            week_key = f"{iso_y}-W{iso_w:02d}"
+            profile = await repo.get_or_create_agent_profile(self.conn, uid)
+            if str(profile.get("last_weekly_review_week") or "") == week_key:
+                continue
+            res = await weekly_review_service.build_weekly_review(self.conn, user, now_utc=now)
+            sent = await self._safe_send_message(
+                user,
+                local_today,
+                str(res["text_html"]),
+                reply_markup=_weekly_review_keyboard(),
+                parse_mode="HTML",
+            )
+            if sent:
+                await repo.update_agent_profile(self.conn, uid, last_weekly_review_week=week_key)
+                sent_count += 1
         return sent_count

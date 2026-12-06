@@ -24,6 +24,15 @@ from config import MCPSettings, get_mcp_settings, DeskIntegrationSettings, get_d
 from db.database import connect
 from services import desk_service
 from services import calendar_service
+from mcp_server.app_keys import (
+    DB_CONN_KEY,
+    DESK_DB_PATH_KEY,
+    DESK_SETTINGS_KEY,
+    MCP_CSRF_KEY,
+    MCP_SETTINGS_KEY,
+    MCP_SHUTTING_DOWN_KEY,
+    MCP_TELEGRAM_BOT_KEY,
+)
 from mcp_server.oauth import (
     authenticate_bearer_request,
     handle_authorization_server_metadata,
@@ -48,7 +57,7 @@ _DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 
 async def _desk_auth(request: web.Request) -> tuple[bool, bytes, web.Response | None]:
-    cfg: DeskIntegrationSettings = request.app["desk_settings"]
+    cfg: DeskIntegrationSettings = request.app[DESK_SETTINGS_KEY]
     if not cfg.webhook_secret:
         return False, b"", web.json_response({"ok": False, "error": "integration_not_configured"}, status=503)
     raw = await request.read()
@@ -66,13 +75,13 @@ async def _desk_auth(request: web.Request) -> tuple[bool, bytes, web.Response | 
 
 
 async def _desk_connection(request: web.Request):
-    path = request.app.get("desk_database_path")
+    path = request.app.get(DESK_DB_PATH_KEY)
     if path is None:
-        rows = await request.app["db_conn"].execute_fetchall("PRAGMA database_list")
+        rows = await request.app[DB_CONN_KEY].execute_fetchall("PRAGMA database_list")
         path = (rows[0]["file"] if rows else "") or ":memory:"
-        request.app["desk_database_path"] = path
+        request.app[DESK_DB_PATH_KEY] = path
     if path == ":memory:":
-        return request.app["db_conn"], False
+        return request.app[DB_CONN_KEY], False
     return await connect(path), True
 
 
@@ -80,7 +89,7 @@ async def handle_desk_link_tokens(request: web.Request) -> web.Response:
     ok, raw, failure = await _desk_auth(request)
     if not ok:
         return failure
-    if not request.app["desk_settings"].bot_username:
+    if not request.app[DESK_SETTINGS_KEY].bot_username:
         return web.json_response({"ok": False, "error": "integration_not_configured"}, status=503)
     try:
         body = json.loads(raw.decode("utf-8"))
@@ -91,7 +100,7 @@ async def handle_desk_link_tokens(request: web.Request) -> web.Response:
             result = await desk_service.create_link_token(
                 conn, desk_user_id=body.get("deskUserId"), role=body.get("role"),
                 display_name=body.get("displayName"), timezone=body.get("timezone"),
-                settings=request.app["desk_settings"],
+                settings=request.app[DESK_SETTINGS_KEY],
             )
         finally:
             if owned:
@@ -141,7 +150,7 @@ async def handle_desk_webhook(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc) or "invalid_envelope"}, status=400)
     conn, owned = await _desk_connection(request)
     try:
-        result = await desk_service.ingest_event(conn, payload, settings=request.app["desk_settings"])
+        result = await desk_service.ingest_event(conn, payload, settings=request.app[DESK_SETTINGS_KEY])
     finally:
         if owned:
             await conn.close()
@@ -325,7 +334,7 @@ async def handle_privacy(request: web.Request) -> web.Response:
 
 
 async def handle_health(request: web.Request) -> web.Response:
-    settings: MCPSettings = request.app["mcp_settings"]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     return web.json_response(
         {
             "ok": True,
@@ -337,16 +346,16 @@ async def handle_health(request: web.Request) -> web.Response:
 
 
 async def _resolve_app_db_path(app: web.Application) -> str:
-    path = app.get("desk_database_path")
+    path = app.get(DESK_DB_PATH_KEY)
     if path is None:
-        rows = await app["db_conn"].execute_fetchall("PRAGMA database_list")
+        rows = await app[DB_CONN_KEY].execute_fetchall("PRAGMA database_list")
         path = (rows[0]["file"] if rows else "") or ":memory:"
-        app["desk_database_path"] = path
+        app[DESK_DB_PATH_KEY] = path
     return str(path)
 
 
 def _verify_static_ops_bearer(request: web.Request) -> Optional[web.Response]:
-    cfg: MCPSettings = request.app["mcp_settings"]
+    cfg: MCPSettings = request.app[MCP_SETTINGS_KEY]
     expected = (cfg.bearer_token or "").strip()
     if not expected:
         return web.json_response({"ok": False, "error": "ops_token_not_configured"}, status=503)
@@ -399,7 +408,7 @@ async def handle_internal_status(request: web.Request) -> web.Response:
     err = _verify_static_ops_bearer(request)
     if err is not None:
         return err
-    db: aiosqlite.Connection = request.app["db_conn"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
     cur = await db.execute("SELECT COUNT(*) FROM users")
     row = await cur.fetchone()
     users_count = int(row[0] if row else 0)
@@ -433,7 +442,7 @@ async def handle_internal_backup(request: web.Request) -> web.Response:
 
 
 async def handle_gcal_callback(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
     err = (request.query.get("error") or "").strip()
     if err:
         body = (
@@ -456,8 +465,8 @@ async def handle_gcal_callback(request: web.Request) -> web.Response:
 
 
 async def handle_mcp_post(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     auth = await authenticate_bearer_request(request, db, settings)
     if not auth.authenticated:
         return unauthorized_response(settings)
@@ -475,7 +484,7 @@ async def handle_mcp_post(request: web.Request) -> web.Response:
     headers: dict[str, str] = {"Cache-Control": "no-store"}
     if existing_sid:
         headers["Mcp-Session-Id"] = existing_sid
-    tg_bot = request.app.get("mcp_telegram_bot")
+    tg_bot = request.app.get(MCP_TELEGRAM_BOT_KEY)
 
     if isinstance(payload, list):
         if not payload:
@@ -512,8 +521,8 @@ async def handle_mcp_post(request: web.Request) -> web.Response:
 
 
 async def handle_mcp_get(request: web.Request) -> web.StreamResponse:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     if not await verify_bearer_request(request, db, settings):
         return unauthorized_response(settings)
 
@@ -536,7 +545,7 @@ async def handle_mcp_get(request: web.Request) -> web.StreamResponse:
     stream = web.StreamResponse(status=200, headers=headers)
     await stream.prepare(request)
     try:
-        while not request.app.get("mcp_shutting_down", False):
+        while not request.app.get(MCP_SHUTTING_DOWN_KEY, False):
             await stream.write(b": keepalive\n\n")
             await asyncio.sleep(20)
     except (asyncio.CancelledError, ConnectionResetError, Exception):
@@ -545,8 +554,8 @@ async def handle_mcp_get(request: web.Request) -> web.StreamResponse:
 
 
 async def handle_mcp_delete(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     if not await verify_bearer_request(request, db, settings):
         return unauthorized_response(settings)
     return web.Response(status=204)
@@ -562,20 +571,20 @@ def create_mcp_app(
     """Create configured aiohttp Application serving HiDL Streamable HTTP MCP + OAuth 2.1."""
     cfg = settings or get_mcp_settings()
     app = web.Application(middlewares=[cors_middleware])
-    app["db_conn"] = db_conn
-    app["desk_database_path"] = None
-    app["desk_settings"] = get_desk_settings()
-    app["mcp_settings"] = cfg
-    app["mcp_csrf_key"] = secrets.token_bytes(32)
-    app["mcp_shutting_down"] = False
-    app["mcp_telegram_bot"] = (
+    app[DB_CONN_KEY] = db_conn
+    app[DESK_DB_PATH_KEY] = None
+    app[DESK_SETTINGS_KEY] = get_desk_settings()
+    app[MCP_SETTINGS_KEY] = cfg
+    app[MCP_CSRF_KEY] = secrets.token_bytes(32)
+    app[MCP_SHUTTING_DOWN_KEY] = False
+    app[MCP_TELEGRAM_BOT_KEY] = (
         telegram_bot
         if telegram_bot is not None
         else (_TelegramPushBot(bot_token) if str(bot_token or "").strip() else None)
     )
 
     async def _on_shutdown(application: web.Application) -> None:
-        application["mcp_shutting_down"] = True
+        application[MCP_SHUTTING_DOWN_KEY] = True
 
     app.on_shutdown.append(_on_shutdown)
 

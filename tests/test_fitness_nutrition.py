@@ -308,7 +308,7 @@ class FitnessNutritionTests(unittest.IsolatedAsyncioTestCase):
         today_str = datetime.date.today().isoformat()
         # Check at least 1 meal logged for u1 in user's local date
         from utils.time import local_date_str
-        ld = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        ld = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         u1_meals = await repo.list_meal_logs(self.db, self.u1_id, ld)
         self.assertEqual(len(u1_meals), 1)
         self.assertGreater(u1_meals[0]["kcal"], 100)

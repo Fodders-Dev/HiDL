@@ -6,6 +6,8 @@ from aiogram.filters import Command
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
+from services import weekly_review_service
+from utils.sender import clamp_telegram_text, safe_edit
 from utils.time import local_date_str, utc_now
 from utils.tone import tone_message
 from utils.time import format_date_display
@@ -213,3 +215,39 @@ async def weekly_report(message: types.Message, db) -> None:
         ]
     )
     await message.answer(tone_message(tone, text), reply_markup=kb)
+
+
+def _weekly_review_keyboard() -> types.InlineKeyboardMarkup:
+    return types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                types.InlineKeyboardButton(text="📈 Подробная статистика", callback_data="stats:view"),
+                types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            ],
+            [types.InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+        ]
+    )
+
+
+@router.message(Command("week"))
+async def cmd_week(message: types.Message, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    res = await weekly_review_service.build_weekly_review(db, user)
+    await message.answer(
+        clamp_telegram_text(str(res["text_html"])),
+        reply_markup=_weekly_review_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(lambda c: c.data == "stats:week")
+async def stats_week_cb(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    res = await weekly_review_service.build_weekly_review(db, user)
+    await safe_edit(
+        callback.message,
+        clamp_telegram_text(str(res["text_html"])),
+        reply_markup=_weekly_review_keyboard(),
+        parse_mode="HTML",
+    )
+    await callback.answer()

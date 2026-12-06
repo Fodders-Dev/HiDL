@@ -66,8 +66,8 @@ async def get_or_create_agent_profile(
     await conn.execute(
         """
         INSERT INTO agent_profiles
-        (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, focus_block_min, rest_block_min, last_morning_brief_date, created_at, updated_at)
-        VALUES (?, 1, 0, 'Москва', ?, ?, 'balanced', 50, 20, '', ?, ?)
+        (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
+        VALUES (?, 1, 0, 'Москва', ?, ?, 'balanced', 50, 20, '', '', '', ?, ?)
         """,
         (
             uid,
@@ -95,6 +95,8 @@ async def update_agent_profile(
     focus_block_min: Optional[int] = None,
     rest_block_min: Optional[int] = None,
     last_morning_brief_date: Optional[str] = None,
+    last_evening_review_date: Optional[str] = None,
+    last_weekly_review_week: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Обновить настройки Личного Агента дня (строго для владельца)."""
     uid = int(user_id)
@@ -132,6 +134,12 @@ async def update_agent_profile(
     if last_morning_brief_date is not None:
         fields.append("last_morning_brief_date = ?")
         params.append(str(last_morning_brief_date or "").strip())
+    if last_evening_review_date is not None:
+        fields.append("last_evening_review_date = ?")
+        params.append(str(last_evening_review_date or "").strip())
+    if last_weekly_review_week is not None:
+        fields.append("last_weekly_review_week = ?")
+        params.append(str(last_weekly_review_week or "").strip())
     if fields:
         fields.append("updated_at = ?")
         params.append(utc_now_str())

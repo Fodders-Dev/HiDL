@@ -170,7 +170,7 @@ class CookingV2AndCartTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.household_service.is_partner_quiet_or_paused", return_value=False):
             await kitchen.cook_and_log_commit(cb_cook, self.db)
 
-        today_str = kitchen_ai.local_date_str(dt.datetime.utcnow(), "Europe/Moscow")
+        today_str = kitchen_ai.local_date_str(dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         # Склад списан на 2 порц. (остаток фасоли: 400 - 250 = 150 г, кукурузы: 200 - 120 = 80 г)
         pantry_after = {p["name"]: (int(p["id"]), float(p["amount"])) for p in rows_to_dicts(await repo.list_pantry_items(self.db, self.uid))}
         self.assertAlmostEqual(pantry_after["Фасоль красная консервированная"][1], 150.0, places=2)

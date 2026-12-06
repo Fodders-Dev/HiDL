@@ -551,6 +551,13 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
             extra_row.append(types.InlineKeyboardButton(text="Таблетки", callback_data="meds:today"))
         if state["soon_pantry_d"] or state["expired_pantry_d"]:
             extra_row.append(types.InlineKeyboardButton(text="Продукты", callback_data="pantry:expiring"))
+        if state["expired_pantry_d"]:
+            extra_row.append(
+                types.InlineKeyboardButton(
+                    text=f"🧹 Просрочка ({len(state['expired_pantry_d'])})",
+                    callback_data="kitchen:fridge_expired_triage",
+                )
+            )
         if extra_row:
             kb_buttons.append(extra_row)
         kb_buttons.append([

@@ -13,7 +13,19 @@ import aiosqlite
 
 from config import MCPSettings
 from db import repositories as repo
-from services import calendar_service, context_builder, fitness_nutrition, household_service, karma_service, kitchen_ai, pulse_service
+from services import (
+    calendar_service,
+    context_builder,
+    day_agent_service,
+    fitness_nutrition,
+    household_service,
+    karma_service,
+    kitchen_ai,
+    life_vault_service,
+    pulse_service,
+    wardrobe_service,
+)
+from utils.profile import is_student_mode
 from services.inbox_parser import compute_one_time_last_sent
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.time import format_time_local, local_date_str, parse_hhmm
@@ -1603,6 +1615,195 @@ async def _tool_nudge_partner(
     raise ToolError("action должен быть 'request' или 'care'.")
 
 
+async def _tool_get_day_agent(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    now_utc = _now_utc_naive()
+    tz = str(user.get("timezone") or "UTC")
+    local_d = _validate_iso_date(args.get("date")) or local_date_str(now_utc, tz)
+    include_pb = bool(args.get("include_playbook", True))
+    plan = await day_agent_service.build_day_schedule(db, user, local_date=local_d, now_utc=now_utc)
+    blocks = list(plan.get("blocks") or [])
+    now_hhmm = format_time_local(now_utc, tz)
+    active_blk, next_blk, mins_left = day_agent_service.get_current_and_next_block(blocks, now_hhmm)
+    active_playbook = None
+    if include_pb and active_blk:
+        active_playbook = await day_agent_service.get_or_build_playbook(db, user, active_blk)
+    return {
+        "ok": True,
+        "plan_date": local_d,
+        "now_local": now_hhmm,
+        "profile": plan.get("profile") or {},
+        "active_block": active_blk,
+        "next_block": next_blk,
+        "mins_left": mins_left,
+        "active_playbook": active_playbook,
+        "blocks": blocks,
+    }
+
+
+async def _tool_manage_day_agent(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    now_utc = _now_utc_naive()
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    local_d = _validate_iso_date(args.get("date")) or local_date_str(now_utc, tz)
+    action = str(args.get("action") or "").strip().lower()
+    if action == "rebuild":
+        plan = await day_agent_service.build_day_schedule(
+            db, user, local_date=local_d, now_utc=now_utc, force_rebuild=True
+        )
+        return {"ok": True, "action": "rebuild", "plan_date": local_d, "blocks": plan.get("blocks") or []}
+
+    if action == "add_block":
+        title = str(args.get("title") or "").strip()
+        start_time = str(args.get("start_time") or "").strip()
+        end_time = str(args.get("end_time") or "").strip()
+        if not title or not parse_hhmm(start_time) or not parse_hhmm(end_time):
+            raise ToolError("Для add_block нужны title, start_time и end_time в формате HH:MM.")
+        s_m = day_agent_service.hhmm_to_minutes(start_time)
+        e_m = day_agent_service.hhmm_to_minutes(end_time)
+        if e_m <= s_m:
+            raise ToolError("end_time должен быть позже start_time.")
+        bkind = str(args.get("block_kind") or "task").strip().lower()
+        blk = await repo.create_agent_block(
+            db,
+            uid,
+            local_d,
+            start_time=f"{s_m // 60:02d}:{s_m % 60:02d}",
+            end_time=f"{e_m // 60:02d}:{e_m % 60:02d}",
+            duration_min=e_m - s_m,
+            block_kind=bkind,
+            title=title[:120],
+            source_type="mcp",
+        )
+        return {"ok": True, "action": "add_block", "block": blk}
+
+    block_id = args.get("block_id")
+    try:
+        bid = int(block_id) if block_id is not None else 0
+    except (TypeError, ValueError):
+        bid = 0
+    if bid <= 0:
+        raise ToolError("Укажи корректный block_id.")
+
+    if action == "complete":
+        res = await day_agent_service.complete_agent_block(db, user, bid, now_utc=now_utc)
+        if not res:
+            raise ToolError("Блок не найден.")
+        return {"ok": True, "action": "complete", **res}
+    if action == "shift":
+        delta = int(args.get("delta_minutes") or 15)
+        blk = await day_agent_service.shift_agent_block(db, uid, bid, delta_min=delta)
+        if not blk:
+            raise ToolError("Блок не найден.")
+        return {"ok": True, "action": "shift", "block": blk}
+    if action == "skip":
+        blk = await repo.set_agent_block_status(db, uid, bid, "skipped")
+        if not blk:
+            raise ToolError("Блок не найден.")
+        return {"ok": True, "action": "skip", "block": blk}
+    raise ToolError("Неизвестный action: используй rebuild, complete, shift, add_block или skip.")
+
+
+async def _tool_suggest_culture(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    now_utc = _now_utc_naive()
+    req = str(args.get("user_request") or "").strip()
+    use_web = bool(args.get("use_web", True))
+    res = await day_agent_service.suggest_cultural_events(
+        db, user, now_utc=now_utc, user_request=req, use_web=use_web
+    )
+    return {"ok": True, **res}
+
+
+async def _tool_get_wardrobe(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    uid = int(user["id"])
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "outfit":
+        occasion = str(args.get("occasion") or "").strip()
+        temp_raw = args.get("temp_c")
+        temp_c = int(temp_raw) if isinstance(temp_raw, (int, float)) else None
+        out = await wardrobe_service.suggest_daily_outfit(db, user, occasion=occasion, temp_c=temp_c)
+        return {"ok": True, "action": "outfit", **out}
+    if action == "pack":
+        trip = str(args.get("query") or f"поездка {int(args.get('days') or 3)} дней").strip()
+        pack = await wardrobe_service.build_packing_list(db, user, trip)
+        return {"ok": True, "action": "pack", **pack}
+    cat = str(args.get("category") or "").strip() or None
+    items = await repo.list_wardrobe_items(db, uid, category=cat, limit=100)
+    return {"ok": True, "action": "list", "count": len(items), "items": items}
+
+
+async def _tool_get_life_vault(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    uid = int(user["id"])
+    kind = str(args.get("kind") or "").strip() or None
+    query = str(args.get("query") or "").strip()
+    if query:
+        items = await repo.search_life_vault_items(db, uid, query, kind=kind, limit=30)
+    else:
+        items = await repo.list_life_vault_items(
+            db, uid, kind=kind, status="active", include_household=True, limit=50
+        )
+    return {"ok": True, "count": len(items), "items": items}
+
+
+async def _tool_add_life_vault_item(
+    db: aiosqlite.Connection,
+    user: dict[str, Any],
+    settings: MCPSettings,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    uid = int(user["id"])
+    title = str(args.get("title") or "").strip()
+    if not title:
+        raise ToolError("Укажи title для записи Памяти жизни.")
+    kind = str(args.get("kind") or "").strip().lower()
+    if not kind:
+        kind = life_vault_service.infer_vault_kind_offline(title, default="place")
+    student = is_student_mode(user)
+    if student and kind in {"couple_wish", "warranty_sub"}:
+        kind = "place"
+    note = str(args.get("note") or args.get("details") or "").strip()
+    loc = str(args.get("location_hint") or args.get("subject") or "").strip()
+    ev_date = _validate_iso_date(args.get("event_date")) or ""
+    scope = str(args.get("scope") or "").strip() or None
+    if kind == "health_doc":
+        scope = "personal"
+    created = await repo.create_life_vault_item(
+        db,
+        uid,
+        kind=kind,
+        title=title,
+        scope=scope,
+        subject=loc,
+        details=note,
+        event_date=ev_date,
+    )
+    return {"ok": True, "item": created}
+
+
 ToolHandler = Callable[[aiosqlite.Connection, dict[str, Any], MCPSettings, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 _TOOL_REGISTRY: list[dict[str, Any]] = [
@@ -2088,6 +2289,112 @@ _TOOL_REGISTRY: list[dict[str, Any]] = [
         "requires_write": True,
         "requires_diary": False,
         "accepts_bot": True,
+    },
+    {
+        "name": "hidl_get_day_agent",
+        "description": "Получить расписание Личного Агента дня (тайм-блоки HH:MM–HH:MM), текущий/следующий блок и пошаговый плейбук вкатывания.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "YYYY-MM-DD (по умолчанию сегодня)."},
+                "include_playbook": {"type": "boolean", "description": "Включать плейбук активного блока (по умолчанию true)."},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "handler": _tool_get_day_agent,
+        "requires_write": False,
+        "requires_diary": False,
+    },
+    {
+        "name": "hidl_manage_day_agent",
+        "description": "Управлять графиком Личного Агента дня: пересобрать (rebuild), завершить (complete), сдвинуть (shift), пропустить (skip) или добавить блок (add_block).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["rebuild", "complete", "shift", "add_block", "skip"]},
+                "date": {"type": "string", "description": "YYYY-MM-DD для rebuild/add_block."},
+                "block_id": {"type": "integer", "description": "ID блока для complete/shift/skip."},
+                "title": {"type": "string", "description": "Название блока для add_block."},
+                "start_time": {"type": "string", "description": "HH:MM начала для add_block."},
+                "end_time": {"type": "string", "description": "HH:MM окончания для add_block."},
+                "block_kind": {"type": "string", "enum": ["meal", "workout", "task", "chore", "event", "leisure", "rest", "culture", "routine"]},
+                "delta_minutes": {"type": "integer", "minimum": -180, "maximum": 240},
+            },
+            "required": ["action"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "handler": _tool_manage_day_agent,
+        "requires_write": True,
+        "requires_diary": False,
+    },
+    {
+        "name": "hidl_suggest_culture",
+        "description": "Подобрать 3 культурных и досуговых события под город, интересы и свободные окна календаря пользователя (с живым поиском афиши при наличии ключа).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "user_request": {"type": "string", "description": "Пожелания (например: 'необычное на выходные')."},
+                "use_web": {"type": "boolean", "description": "Искать живую афишу в сети (по умолчанию true)."},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "handler": _tool_suggest_culture,
+        "requires_write": False,
+        "requires_diary": False,
+    },
+    {
+        "name": "hidl_get_wardrobe",
+        "description": "Получить вещи личного Умного гардероба (list), подобрать образ на день под погоду и повод (outfit) или собрать чемодан (pack).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "outfit", "pack"]},
+                "category": {"type": "string", "description": "Фильтр категории для action='list'."},
+                "occasion": {"type": "string", "description": "Повод для action='outfit'."},
+                "temp_c": {"type": "integer", "description": "Ожидаемая температура в °C для outfit."},
+                "days": {"type": "integer", "minimum": 1, "maximum": 30},
+                "query": {"type": "string", "description": "Описание поездки для action='pack'."},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "handler": _tool_get_wardrobe,
+        "requires_write": False,
+        "requires_diary": False,
+    },
+    {
+        "name": "hidl_get_life_vault",
+        "description": "Найти или перечислить записи Памяти жизни (где что лежит, аптечка, подарки, гарантии, досуг пары, личная медкарта).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["place", "medkit", "health_doc", "person_gift", "warranty_sub", "couple_wish"]},
+                "query": {"type": "string", "description": "Поисковая фраза."},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "handler": _tool_get_life_vault,
+        "requires_write": False,
+        "requires_diary": False,
+    },
+    {
+        "name": "hidl_add_life_vault_item",
+        "description": "Добавить запись в Память жизни (место вещи, аптечку, медкарта строго personal, подарок, гарантия/подписка или идея досуга пары).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Название записи."},
+                "kind": {"type": "string", "enum": ["place", "medkit", "health_doc", "person_gift", "warranty_sub", "couple_wish"]},
+                "note": {"type": "string", "description": "Детали / дозировка / заметка."},
+                "location_hint": {"type": "string", "description": "Где лежит или кому."},
+                "event_date": {"type": "string", "description": "Дата YYYY-MM-DD (для гарантий/событий)."},
+                "scope": {"type": "string", "enum": ["personal", "household"]},
+            },
+            "required": ["title"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "handler": _tool_add_life_vault_item,
+        "requires_write": True,
+        "requires_diary": False,
     },
 ]
 

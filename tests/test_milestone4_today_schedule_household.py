@@ -202,10 +202,10 @@ class Milestone4TodayScheduleHouseholdTests(unittest.IsolatedAsyncioTestCase):
         fake_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=99, chat=SimpleNamespace(id=p2_tg))))
         sched = ReminderScheduler(fake_bot, self.db)
         # Before 30 mins: nothing due
-        sent_early = await sched._tick_household_snoozes(now_utc=datetime.datetime.utcnow() + datetime.timedelta(minutes=10))
+        sent_early = await sched._tick_household_snoozes(now_utc=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=10))
         self.assertEqual(sent_early, 0)
         # After 35 mins (mid-day UTC 10:00 so outside sleep): re-pings and resets to open
-        future_day = datetime.datetime.utcnow() + datetime.timedelta(minutes=35)
+        future_day = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=35)
         future_day = future_day.replace(hour=10, minute=0)
         if future_day <= datetime.datetime.fromisoformat(req_after["snooze_until_utc"]):
             future_day = datetime.datetime.fromisoformat(req_after["snooze_until_utc"]) + datetime.timedelta(minutes=5)

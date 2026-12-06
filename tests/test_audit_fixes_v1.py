@@ -427,7 +427,7 @@ class AuditFixesV1TestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.sent_messages), 0)
 
     async def test_9_pulse_done_1tap_plan_log_and_pantry_clean_expired(self) -> None:
-        now_utc = datetime.datetime.utcnow()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         today_local = (now_utc + datetime.timedelta(hours=3)).date().isoformat()
         rec = await repo.upsert_user_recipe(
             self.db,

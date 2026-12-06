@@ -82,7 +82,7 @@ async def meds_menu(message: types.Message, db) -> None:
 
 
 @router.callback_query(
-    lambda c: c.data and c.data.startswith("med:") and c.data.split(":")[1] in {"add", "toggle", "menu", "back"}
+    lambda c: c.data and c.data.startswith("med:") and c.data.split(":")[1] in {"list", "add", "toggle", "menu", "back"}
 )
 async def meds_callbacks(callback: types.CallbackQuery, state: FSMContext, db) -> None:
     parts = callback.data.split(":")
@@ -136,7 +136,7 @@ async def meds_callbacks(callback: types.CallbackQuery, state: FSMContext, db) -
         )
         await callback.answer()
         return
-    if action == "back":
+    if action in {"list", "back"}:
         await _render_meds_menu(callback.message, db, user)
         await callback.answer()
         return

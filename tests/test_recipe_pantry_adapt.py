@@ -198,7 +198,7 @@ class RecipePantryAdaptTests(unittest.IsolatedAsyncioTestCase):
     async def test_3_ui_callback_flow_adapt_apply_and_cook_deducts_substitutes(self) -> None:
         await self._seed_toast_recipe()
         await self._seed_toast_pantry()
-        today_str = kitchen_ai.local_date_str(dt.datetime.utcnow(), self.user.get("timezone") or "UTC")
+        today_str = kitchen_ai.local_date_str(dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), self.user.get("timezone") or "UTC")
         await repo.upsert_meal_plan_slot(
             self.db,
             self.uid,

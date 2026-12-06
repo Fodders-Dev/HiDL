@@ -184,7 +184,7 @@ class SmartScaleUXTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merged["visceral_fat"], 15.0)
 
         # Too old entry (>120 min) must NOT be merged
-        old_now = datetime.datetime.utcnow() + datetime.timedelta(minutes=180)
+        old_now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=180)
         too_late = await repo.merge_recent_weight_metrics(
             self.db, self.u_id, muscle_mass_kg=60.0, now_utc=old_now
         )

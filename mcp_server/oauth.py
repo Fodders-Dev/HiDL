@@ -18,6 +18,7 @@ import aiosqlite
 
 from config import MCPSettings
 from db import repositories as repo
+from mcp_server.app_keys import DB_CONN_KEY, MCP_CSRF_KEY, MCP_SETTINGS_KEY
 
 
 def _utc_now() -> datetime.datetime:
@@ -207,7 +208,7 @@ async def verify_bearer_request(
 
 
 async def handle_protected_resource_metadata(request: web.Request) -> web.Response:
-    settings: MCPSettings = request.app["mcp_settings"]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     base = settings.public_base_url.rstrip("/")
     return web.json_response(
         {
@@ -220,7 +221,7 @@ async def handle_protected_resource_metadata(request: web.Request) -> web.Respon
 
 
 async def handle_authorization_server_metadata(request: web.Request) -> web.Response:
-    settings: MCPSettings = request.app["mcp_settings"]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
     base = settings.public_base_url.rstrip("/")
     return web.json_response(
         {
@@ -243,7 +244,7 @@ async def handle_authorization_server_metadata(request: web.Request) -> web.Resp
 
 
 async def handle_oauth_register(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
     try:
         payload = await request.json()
     except Exception:
@@ -420,9 +421,9 @@ def _render_consent_html(
 
 
 async def handle_oauth_authorize_get(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
-    csrf_key: bytes = request.app["mcp_csrf_key"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
+    csrf_key: bytes = request.app[MCP_CSRF_KEY]
 
     params = {k: str(v) for k, v in request.query.items()}
     auth_req, err = await _load_and_validate_authorize_params(params, db, settings)
@@ -441,9 +442,9 @@ async def handle_oauth_authorize_get(request: web.Request) -> web.Response:
 
 
 async def handle_oauth_authorize_post(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
-    csrf_key: bytes = request.app["mcp_csrf_key"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
+    csrf_key: bytes = request.app[MCP_CSRF_KEY]
 
     post_data = await request.post()
     params = {k: str(v) for k, v in post_data.items()}
@@ -602,8 +603,8 @@ async def _issue_token_pair(
 
 
 async def handle_oauth_token(request: web.Request) -> web.Response:
-    db: aiosqlite.Connection = request.app["db_conn"]
-    settings: MCPSettings = request.app["mcp_settings"]
+    db: aiosqlite.Connection = request.app[DB_CONN_KEY]
+    settings: MCPSettings = request.app[MCP_SETTINGS_KEY]
 
     try:
         params = await _parse_token_request(request)

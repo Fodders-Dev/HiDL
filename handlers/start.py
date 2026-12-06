@@ -456,6 +456,7 @@ async def cmd_help(message: types.Message, db) -> None:
     if is_student_mode(user):
         await message.answer(
             "📅 Сегодня — план дня и напоминания.\n🎬 /agent — личный агент дня и шаги по задачам.\n"
+            "🌙 /evening · 📊 /week — вечернее закрытие дня и итоги недели.\n"
             "📚 Учёба / Desk — занятия и задания.\n"
             "☕ Кафе фокуса — короткий старт работы.\n😴 Сон и пауза — бережный режим.\n"
             "Любой текст или голос можно отправить сюда — я помогу разложить его по плану.",
@@ -478,7 +479,7 @@ async def cmd_help(message: types.Message, db) -> None:
         "• скинуть фото еды, вещи (подпись «гардероб») или полочки/аптечки/бардака\n"
         "• задать вопрос по питанию, сну или плану\n\n"
         "Полезные команды:\n"
-        "/agent • /today • /wardrobe • /vault • /diary • /pantry • /house • /reminders • /sleep • /settings • /feedback\n"
+        "/agent • /evening • /week • /today • /wardrobe • /vault • /diary • /pantry • /house • /reminders • /sleep • /settings • /feedback\n"
         "/help_now — срочная поддержка, когда мало сил",
         reply_markup=main_menu_keyboard(user),
         parse_mode="HTML",

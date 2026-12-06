@@ -2943,6 +2943,60 @@ async def _render_query_agent(
 ) -> tuple[str, Optional[InlineKeyboardMarkup], dict[str, Any]]:
     from handlers import day_agent as day_agent_handler
 
+    adj = day_agent_service.parse_agent_adjustment(raw_text)
+    if adj:
+        op = adj.get("op")
+        adj_note = ""
+        if op == "shift":
+            res = await day_agent_service.shift_blocks_from(
+                db,
+                user,
+                delta_minutes=int(adj.get("delta_minutes") or 30),
+                from_hhmm=adj.get("from_hhmm"),
+                now_utc=now_utc,
+            )
+            cnt = int(res.get("shifted_count") or 0)
+            delta = int(res.get("delta_minutes") or 0)
+            sign = "+" if delta >= 0 else ""
+            adj_note = (
+                f"⏰ <i>Сдвинула блоков: {cnt} ({sign}{delta} мин) — обновлённый график ниже:</i>\n\n"
+                if cnt
+                else "ℹ️ <i>Подходящих открытых блоков для сдвига не нашлось — показываю текущий график:</i>\n\n"
+            )
+        elif op == "replace":
+            res = await day_agent_service.skip_or_replace_block_by_query(
+                db,
+                user,
+                target_kind=adj.get("target_kind"),
+                query=str(adj.get("query") or ""),
+                replace_with_rest=bool(adj.get("replace_with_rest")),
+                now_utc=now_utc,
+            )
+            if res.get("ok"):
+                old_t = _esc(res.get("old_title") or "блок")
+                adj_note = (
+                    f"🛋 <i>Заменила «{old_t}» на отдых и восстановление:</i>\n\n"
+                    if res.get("mode") == "replaced_rest"
+                    else f"⏭ <i>Пропустила блок «{old_t}»:</i>\n\n"
+                )
+            else:
+                adj_note = "ℹ️ <i>Такой открытый блок не найден в расписании на сегодня — график ниже:</i>\n\n"
+        elif op == "add":
+            res = await day_agent_service.add_quick_block_from_text(
+                db,
+                user,
+                title=str(adj.get("title") or "Дело"),
+                start_hhmm=str(adj.get("start_hhmm") or "18:00"),
+                duration_min=int(adj.get("duration_min") or 60),
+                block_kind=str(adj.get("block_kind") or "task"),
+                now_utc=now_utc,
+            )
+            blk = res.get("block") or {}
+            adj_note = f"✅ <i>Добавила в график {blk.get('start_time')}–{blk.get('end_time')}: {_esc(blk.get('title'))}</i>\n\n"
+
+        txt, kb = await day_agent_handler.render_agent_hub(db, user, now_utc=now_utc, force_rebuild=False)
+        return clamp_telegram_text(adj_note + txt), kb, {"query_type": "agent", "adjustment": op}
+
     low_q = (raw_text or "").casefold()
     want_rebuild = any(k in low_q for k in ("остаток дня", "до сна", "на остаток", "на вечер", "пересобер"))
     want_full_hub = want_rebuild or any(k in low_q for k in ("расписан", "весь день", "график", "агент дня"))

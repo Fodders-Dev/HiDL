@@ -84,7 +84,7 @@ class HouseholdStage2Tests(unittest.IsolatedAsyncioTestCase):
         return hid1
 
     async def test_1_shared_home_tasks_dedup_attribution_notify_and_toggle(self) -> None:
-        today = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         await repo.ensure_regular_tasks(self.db, self.u1_id, today)
         await repo.ensure_regular_tasks(self.db, self.u2_id, today)
         hid1 = await self._join_couple()
@@ -188,7 +188,7 @@ class HouseholdStage2Tests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
         )
         await household.hh_vote_start_cb(cb_start, self.db)
-        today = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         poll = await repo.get_latest_open_dinner_poll(self.db, hid1, today)
         self.assertIsNotNone(poll)
         self.assertEqual(len(poll["options"]), 3)
@@ -279,7 +279,7 @@ class HouseholdStage2Tests(unittest.IsolatedAsyncioTestCase):
         await household.hh_req_action_cb(cb_acc, self.db)
         self.assertEqual((await repo.get_household_request(self.db, trash_req["id"]))["status"], "accepted")
 
-        today = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         pts_before = await repo.points_today(self.db, self.u2_id, today)
         cb_done = SimpleNamespace(
             data=f"hh:req:act:{trash_req['id']}:done",

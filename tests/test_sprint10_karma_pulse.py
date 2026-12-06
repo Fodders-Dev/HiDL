@@ -461,7 +461,7 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Доброе утро", self.bot._last_output["text"])
 
         # Hygiene tick button in wake checklist
-        today_str = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today_str = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         wake_chk = await repo.get_pulse_checkin(self.db, self.uid, today_str, "wake")
         self.assertIsNotNone(wake_chk)
         await self._click(f"pulse:hygiene:{wake_chk['id']}:water")

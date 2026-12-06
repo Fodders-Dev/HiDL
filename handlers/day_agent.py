@@ -33,6 +33,7 @@ class DayAgentState(StatesGroup):
     edit_city = State()
     edit_hobbies = State()
     edit_culture = State()
+    evening_note = State()
 
 
 def _safe_int(raw: Any, default: int = 0) -> int:
@@ -70,12 +71,13 @@ async def render_agent_hub(
     *,
     now_utc: Optional[datetime.datetime] = None,
     force_rebuild: bool = False,
+    local_date_override: Optional[str] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Собрать главный экран Личного Агента дня."""
     now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
-    local_d = local_date_str(now, tz)
-    now_hhmm = format_time_local(now, tz)
+    local_d = str(local_date_override or local_date_str(now, tz))
+    now_hhmm = "08:00" if local_date_override and local_d != local_date_str(now, tz) else format_time_local(now, tz)
 
     plan = await svc.build_day_schedule(db, user, local_date=local_d, now_utc=now, force_rebuild=force_rebuild)
     blocks = list(plan.get("blocks") or [])
@@ -146,6 +148,10 @@ async def render_agent_hub(
     ])
     rows.append([
         InlineKeyboardButton(text="⚙ Настройки агента", callback_data="agent:prefs"),
+        InlineKeyboardButton(text="🌙 Итог дня", callback_data="agent:evening"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="🗓 На завтра", callback_data="agent:tomorrow"),
         InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -800,3 +806,110 @@ async def agent_edit_culture_msg(message: types.Message, state: FSMContext, db) 
     await state.clear()
     txt, kb = await _render_prefs(db, user)
     await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+
+async def render_evening_review_view(
+    db,
+    user: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    res = await svc.build_evening_review(db, user, now_utc=now_utc)
+    rows: List[List[InlineKeyboardButton]] = []
+    if int(res.get("open_tasks_count") or 0) > 0:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"➡️ Хвосты на завтра ({res['open_tasks_count']})",
+                callback_data="agent:evening_rollover",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🗓 График на завтра", callback_data="agent:tomorrow"),
+        InlineKeyboardButton(text="✍️ Заметка дня", callback_data="agent:evening_note"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+        InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
+    ])
+    return str(res["text_html"]), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("evening"))
+async def cmd_evening(message: types.Message, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    txt, kb = await render_evening_review_view(db, user)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:evening")
+async def agent_evening_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    txt, kb = await render_evening_review_view(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:evening_rollover")
+async def agent_evening_rollover_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    tz = str(user.get("timezone") or "UTC")
+    local_today = local_date_str(utc_now(), tz)
+    tomorrow_d = (datetime.date.fromisoformat(local_today) + datetime.timedelta(days=1)).isoformat()
+    moved = await repo.rollover_unfinished_day_plan_items(db, int(user["id"]), local_today, tomorrow_d)
+    txt, kb = await render_evening_review_view(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    await callback.answer(
+        f"➡️ Перенесла задач на завтра: {moved}" if moved else "Открытых задач на перенос нет."
+    )
+
+
+@router.callback_query(lambda c: c.data == "agent:tomorrow")
+async def agent_tomorrow_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    tz = str(user.get("timezone") or "UTC")
+    tomorrow_d = (datetime.date.fromisoformat(local_date_str(utc_now(), tz)) + datetime.timedelta(days=1)).isoformat()
+    txt, kb = await render_agent_hub(
+        db,
+        user,
+        now_utc=datetime.datetime.fromisoformat(f"{tomorrow_d}T06:00:00"),
+        local_date_override=tomorrow_d,
+    )
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:evening_note")
+async def agent_evening_note_start_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    await state.set_state(DayAgentState.evening_note)
+    await callback.message.answer(
+        "Напиши короткую заметку или главную мысль сегодняшнего дня (сохраню в Дневник):",
+        reply_markup=main_menu_keyboard(user),
+    )
+    await callback.answer()
+
+
+@router.message(DayAgentState.evening_note, lambda m: bool(m.text and not m.text.startswith("/")))
+async def agent_evening_note_msg(message: types.Message, state: FSMContext, db) -> None:
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    raw = (message.text or "").strip()
+    await state.clear()
+    if not raw or raw.lower() in {"отмена", "назад"}:
+        await message.answer("Заметку отменила.")
+        return
+    local_today = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
+    await repo.create_journal_entry(
+        db,
+        user_id=int(user["id"]),
+        entry_type="diary",
+        entry_date=local_today,
+        source="agent_evening",
+        user_text=raw,
+        title=raw[:80],
+    )
+    txt, kb = await render_evening_review_view(db, user)
+    await message.answer(f"✍️ Заметку сохранила в Дневник.\n\n{txt}", reply_markup=kb, parse_mode="HTML")

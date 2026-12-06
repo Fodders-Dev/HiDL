@@ -149,7 +149,7 @@ class RecipesAndLabelsCrudTests(unittest.IsolatedAsyncioTestCase):
             nutrition={"kcal": 999, "protein_g": 1, "fat_g": 1, "carbs_g": 10},
         )
         rid = saved["id"]
-        now_iso = dt.datetime.utcnow().isoformat()
+        now_iso = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat()
         await self.db.execute(
             """
             INSERT INTO meal_plans (
@@ -222,7 +222,7 @@ class RecipesAndLabelsCrudTests(unittest.IsolatedAsyncioTestCase):
             steps=["Шаг 1"],
         )
         rid = saved["id"]
-        now_iso = dt.datetime.utcnow().isoformat()
+        now_iso = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat()
         await self.db.execute(
             """
             INSERT INTO meal_plans (
@@ -324,7 +324,7 @@ class RecipesAndLabelsCrudTests(unittest.IsolatedAsyncioTestCase):
         # 1-тап запись порции с карточки этикетки (50 г * 300 ккал/100г = 150 ккал)
         cb_log = _fake_cb(f"kbju:label_log:{pid}:0", tg_id=self.tg_id)
         await nutrition.kbju_label_log_cb(cb_log, self.db)
-        today_str = dt.datetime.utcnow().strftime("%Y-%m-%d")
+        today_str = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d")
         logs = rows_to_dicts(await repo.list_meal_logs(self.db, self.uid, today_str))
         if not logs:
             # На границе полуночи UTC vs Europe/Moscow берём все записи за любую из дат

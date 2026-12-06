@@ -1692,6 +1692,12 @@ _QUERY_AGENT_RE = re.compile(
     r"\b(?:составь|покажи|собери|распиши|пересобер[иь]|пересобрать|обнов[иь]|перепланируй)\s+(?:мне\s+)?(?:расписан\w*|план\b(?:\s+на\s+(?:остаток\s+дня|день|сегодня))?)\b|"
     r"\bпомоги\s+вкатиться\b)"
 )
+_AGENT_ADJUST_TRIGGER_RE = re.compile(
+    r"(?iu)(?:(?:сдвин\w*|перенес\w*)\s+(?:всё|все|график|блоки|расписан\w*|остаток\w*).*\bна\s+(?:полчаса|час|\d+)\b|"
+    r"\bсегодня\s+без\s+(?:трениров\w*|спорт\w*|уборк\w*|готовк\w*)\b|"
+    r"(?:замен\w*|убер\w*|выкин\w*)\s+(?:трениров\w*|спорт\w*|уборк\w*|хобби|досуг\w*).*?\bна\s+отдых\w*|"
+    r"(?:постав[иь]|добав[иь]|встав[иь])\s+в\s+(?:график|расписан\w*|агент\w*)\b.*\b(?:в|на)\s+\d{1,2}[:.]\d{2})"
+)
 
 _QUERY_CULTURE_RE = re.compile(
     r"(?iu)(?:культурн\w*\s+мероприяти\w*|афиш[ауе]|куда\s+(?:бы\s+)?сходить(?:\s+сегодня|\s+вечером|\s+на\s+выходных|\s+погулять)?(?!\s+вдво[её]м)|"
@@ -1822,6 +1828,9 @@ def _try_deterministic_intent(
         )
     ):
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="advice", query_term=raw)
+
+    if _AGENT_ADJUST_TRIGGER_RE.search(raw):
+        return InboxParseResult(items=[], used_llm=False, intent="query", query_type="agent", query_term=raw)
 
     if len(_split_clauses(raw)) > 1:
         return None

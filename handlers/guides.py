@@ -412,17 +412,6 @@ async def recipe_cooked(callback: types.CallbackQuery, db) -> None:
     )
 
 
-@router.message(Command("shoplist"))
-async def shoplist(message: types.Message) -> None:
-    econ = SHOPLISTS["эконом"]
-    mid = SHOPLISTS["средний"]
-    text = (
-        f"Эконом (~{econ['цена']}):\n- " + "\n- ".join(econ["позиции"]) +
-        "\n\nСредний (~{mid}):\n- ".format(mid=mid["цена"]) + "\n- ".join(mid["позиции"])
-    )
-    await message.answer("Списки покупок на неделю:\n\n" + text, reply_markup=main_menu_keyboard())
-
-
 @router.message(Command("clean_schedule"))
 async def clean_schedule(message: types.Message) -> None:
     parts = []

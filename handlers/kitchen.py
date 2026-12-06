@@ -571,9 +571,16 @@ async def show_shoplist(callback: types.CallbackQuery, db):
     await callback.answer()
 
 
+@router.message(Command("shoplist"))
 async def send_shoplist(message: types.Message, db) -> None:
-    """Открыть список покупок из обычного сообщения (reply-кнопки)."""
-    user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
+    """Открыть список покупок из обычного сообщения (/shoplist или reply-кнопки)."""
+    user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
+    if is_student_mode(user):
+        await message.answer(
+            "В режиме «Ученик» список покупок скрыт — фокус на учёбе и задачах.",
+            reply_markup=main_menu_keyboard(user),
+        )
+        return
     rows = await repo.list_shopping_items(db, user["id"], scope="household")
     items = rows_to_dicts(rows)
     text = "<b>🛒 Список покупок</b>\n"
@@ -2177,13 +2184,9 @@ async def cook_commit(callback: types.CallbackQuery, state: FSMContext, db):
         return
 
     recipe = res.get("recipe") or {}
-    actor_name = _h(user.get("name") or "Партнёр")
-    await household_service.notify_household_partners(
-        getattr(callback, "bot", None),
-        db,
-        user,
-        f"🍳 <b>{actor_name}</b> приготовил(а): <b>{_h(recipe.get('title') or 'Блюдо')}</b>.",
-    )
+    nutr = res.get("nutrition_per_serving") or fitness_nutrition.estimate_recipe_nutrition(recipe)
+    deducted = res.get("deducted") or []
+    await _notify_partners_after_cook(callback, db, user, recipe, nutr, servings)
     delta = int(res.get("karma_delta") or 0)
     await callback.answer(
         f"Приятного аппетита! Продукты списаны (+{delta} кармы)." if delta else "Приятного аппетита! Продукты списаны.",
@@ -2199,6 +2202,7 @@ async def cook_commit(callback: types.CallbackQuery, state: FSMContext, db):
 
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Да, добавить", callback_data="kitchen:shop_auto_add")],
+            *_build_tail_cleanup_rows(deducted),
             [
                 InlineKeyboardButton(text="🍽 ½ порц.", callback_data=f"kbju:log_recipe:{rid}:0.5"),
                 InlineKeyboardButton(text="🍽 1 порц.", callback_data=f"kbju:log_recipe:{rid}:1"),
@@ -2208,7 +2212,6 @@ async def cook_commit(callback: types.CallbackQuery, state: FSMContext, db):
         ])
         await safe_edit(callback.message, text, reply_markup=kb)
     else:
-        nutr = res.get("nutrition_per_serving") or {}
         nutr_note = (
             f"\n🔥 1 порция: ~<b>{nutr['kcal']} ккал</b> (Б {float(nutr['protein_g']):g}г / Ж {float(nutr['fat_g']):g}г / У {float(nutr['carbs_g']):g}г)"
             if nutr.get("kcal")
@@ -2216,10 +2219,11 @@ async def cook_commit(callback: types.CallbackQuery, state: FSMContext, db):
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
-            InlineKeyboardButton(text="🍽 ½ порц.", callback_data=f"kbju:log_recipe:{rid}:0.5"),
-            InlineKeyboardButton(text="🍽 1 порц.", callback_data=f"kbju:log_recipe:{rid}:1"),
-            InlineKeyboardButton(text="🍽 2 порц.", callback_data=f"kbju:log_recipe:{rid}:2"),
-        ],
+                InlineKeyboardButton(text="🍽 ½ порц.", callback_data=f"kbju:log_recipe:{rid}:0.5"),
+                InlineKeyboardButton(text="🍽 1 порц.", callback_data=f"kbju:log_recipe:{rid}:1"),
+                InlineKeyboardButton(text="🍽 2 порц.", callback_data=f"kbju:log_recipe:{rid}:2"),
+            ],
+            *_build_tail_cleanup_rows(deducted),
             [
                 InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
                 InlineKeyboardButton(text="⬅️ Меню кухни", callback_data="kitchen:main"),
@@ -2617,6 +2621,10 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
     user = await ensure_user(db, tg_user_id, tg_full_name)
     rows_all = await repo.list_pantry_items(db, user["id"])
     items = rows_to_dicts(rows_all)
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    expired_cnt = sum(
+        1 for i in items if i.get("expires_at") and str(i["expires_at"]) < local_today
+    )
 
     text = "<b>❄️ Мой холодильник</b>\n"
     if not items:
@@ -2637,7 +2645,7 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
                 low = " ⚠️" if is_low(i) else ""
                 text += f"• {_h(i.get('name',''))} — {format_quantity(i['amount'], i['unit'])}{low}\n"
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    kb_rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(text="➕ Добавить продукт", callback_data="kitchen:fridge_add"),
             InlineKeyboardButton(text="⚡ Добавить списком", callback_data="kitchen:fridge_bulk"),
@@ -2646,12 +2654,22 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
             InlineKeyboardButton(text="⏰ Скоро истекает", callback_data="kitchen:fridge_expiring"),
             InlineKeyboardButton(text="📅 Править срок", callback_data="kitchen:fridge_expiry_view"),
         ],
+    ]
+    if expired_cnt:
+        kb_rows.append([
+            InlineKeyboardButton(
+                text=f"🧹 Разобрать просрочку ({expired_cnt})",
+                callback_data="kitchen:fridge_expired_triage:0",
+            )
+        ])
+    kb_rows.extend([
         [
             InlineKeyboardButton(text="🗑 Удалить что-то", callback_data="kitchen:fridge_del_view"),
             InlineKeyboardButton(text="🧺 Базовый минимум", callback_data="kitchen:shop_min:add"),
         ],
         [InlineKeyboardButton(text="⬅️ Меню кухни", callback_data="kitchen:main")],
     ])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     return text, kb
 
 
@@ -2743,6 +2761,145 @@ async def fridge_clean_expired(callback: types.CallbackQuery, db):
     )
     text, kb = await _build_fridge_payload(db, callback.from_user.id, callback.from_user.full_name)
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def _build_expired_triage_payload(db, user: Dict[str, Any], *, page: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    _, expired_rows = await repo.pantry_expiring(db, int(user["id"]), local_today, window_days=3)
+    exp_items = rows_to_dicts(expired_rows)
+    if not exp_items:
+        return (
+            "🧹 <b>Разбор просрочки</b>\n\nПросроченных продуктов больше нет! Всё чисто 👌",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge")]]
+            ),
+        )
+    per_page = 5
+    max_page = max(0, (len(exp_items) - 1) // per_page)
+    eff_page = max(0, min(int(page or 0), max_page))
+    chunk = exp_items[eff_page * per_page : (eff_page + 1) * per_page]
+
+    lines = [f"🧹 <b>Разбор просрочки ({len(exp_items)} шт.)</b>\nВыбери действие по каждой позиции:"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for idx, it in enumerate(chunk, 1):
+        pid = int(it["id"])
+        name = str(it.get("name") or "Продукт")
+        qty = format_quantity(it.get("amount"), it.get("unit"))
+        exp_disp = format_date_display(str(it.get("expires_at") or ""))
+        lines.append(f"{idx}. <b>{_h(name)}</b> ({qty}, до {exp_disp})")
+        short = _short_pantry_label(name, 14)
+        kb_rows.append([
+            InlineKeyboardButton(text=f"🗑 {short}", callback_data=f"kitchen:exp_drop:{pid}:{eff_page}"),
+            InlineKeyboardButton(text="🍽 Съел", callback_data=f"kitchen:exp_used:{pid}:{eff_page}"),
+            InlineKeyboardButton(text="📅 +7 дн.", callback_data=f"kitchen:exp_ext:{pid}:7:{eff_page}"),
+        ])
+    if max_page > 0:
+        nav: list[InlineKeyboardButton] = []
+        if eff_page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"kitchen:fridge_expired_triage:{eff_page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{eff_page + 1}/{max_page + 1}", callback_data="kitchen:noop"))
+        if eff_page < max_page:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"kitchen:fridge_expired_triage:{eff_page + 1}"))
+        kb_rows.append(nav)
+    kb_rows.append([
+        InlineKeyboardButton(text="🗑 Списать всю просрочку", callback_data="kitchen:exp_clear_ask"),
+        InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:fridge_expired_triage"))
+async def fridge_expired_triage_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    page = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    text, kb = await _build_expired_triage_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await _safe_answer_callback(callback)
+
+
+async def _find_user_pantry_item(db, user_id: int, pid: int) -> Optional[Dict[str, Any]]:
+    if pid <= 0:
+        return None
+    items = rows_to_dicts(await repo.list_pantry_items(db, int(user_id)))
+    return next((it for it in items if int(it.get("id") or 0) == int(pid)), None)
+
+
+@router.callback_query(lambda c: c.data and (c.data.startswith("kitchen:exp_drop:") or c.data.startswith("kitchen:exp_used:")))
+async def fridge_expired_remove_one_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    action = parts[1]
+    pid = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    page = _safe_int(parts[3], 0) if len(parts) > 3 else 0
+    item = await _find_user_pantry_item(db, int(user["id"]), pid)
+    if not item:
+        await callback.answer("Позиция уже списана.")
+    else:
+        await repo.delete_pantry_item(db, int(user["id"]), pid)
+        note = "🍽 Отметила использованным" if action == "exp_used" else "🗑 Списала"
+        await _safe_answer_callback(callback, f"{note}: {item['name']}")
+    text, kb = await _build_expired_triage_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:exp_ext:"))
+async def fridge_expired_extend_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    pid = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    days = max(1, min(365, _safe_int(parts[3], 7) if len(parts) > 3 else 7))
+    page = _safe_int(parts[4], 0) if len(parts) > 4 else 0
+    item = await _find_user_pantry_item(db, int(user["id"]), pid)
+    if not item:
+        await callback.answer("Позиция не найдена.")
+    else:
+        local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+        new_exp = (datetime.date.fromisoformat(local_today) + datetime.timedelta(days=days)).isoformat()
+        await repo.update_pantry_item(db, int(user["id"]), pid, expires_at=new_exp)
+        await _safe_answer_callback(callback, f"📅 Продлила «{item['name']}» до {format_date_display(new_exp)}")
+    text, kb = await _build_expired_triage_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "kitchen:exp_clear_ask")
+async def fridge_expired_clear_ask_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    _, expired_rows = await repo.pantry_expiring(db, int(user["id"]), local_today, window_days=3)
+    cnt = len(expired_rows)
+    if not cnt:
+        text, kb = await _build_expired_triage_payload(db, user, page=0)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await _safe_answer_callback(callback)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✅ Да, списать ({cnt})", callback_data="kitchen:exp_clear_do")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="kitchen:fridge_expired_triage:0")],
+    ])
+    await safe_edit(
+        callback.message,
+        f"Списать все просроченные продукты ({cnt} шт.) из общего холодильника?",
+        reply_markup=kb,
+    )
+    await _safe_answer_callback(callback)
+
+
+@router.callback_query(lambda c: c.data == "kitchen:exp_clear_do")
+async def fridge_expired_clear_do_cb(callback: types.CallbackQuery, db):
+    await fridge_clean_expired(callback, db)
 
 
 @router.callback_query(lambda c: c.data == "kitchen:fridge_del_view")

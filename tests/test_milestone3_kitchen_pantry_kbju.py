@@ -194,7 +194,7 @@ class Milestone3KitchenPantryKBJUTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(plan["items"]), 6)
 
         # Open breakfast pulse slot -> kbju:log_recipe closes pulse + dedupes double-tap
-        now_utc = datetime.datetime.utcnow()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         today = pulse_service.local_date_str(now_utc, self.user["timezone"])
         await repo.upsert_pulse_checkin(
             self.db,
@@ -235,7 +235,7 @@ class Milestone3KitchenPantryKBJUTests(unittest.IsolatedAsyncioTestCase):
         await repo.create_pantry_item(self.db, self.user_id, "рис", 300, "g", None, "крупы")
         cb = _FakeCallback("kitchen:cook_and_log:rice_veg:1:1", user_id=555003)
         await kitchen_handler.cook_and_log_commit(cb, self.db)
-        today = pulse_service.local_date_str(datetime.datetime.utcnow(), self.user["timezone"])
+        today = pulse_service.local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), self.user["timezone"])
         logs = await repo.list_meal_logs(self.db, self.user_id, today)
         self.assertGreaterEqual(len(logs), 1)
         self.assertGreater(len(cb.message.edits), 0)

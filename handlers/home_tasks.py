@@ -974,13 +974,29 @@ ZONES = [
 ]
 
 
-@router.message(Command("zones"))
-async def zones(message: types.Message) -> None:
-    week_num = datetime.date.today().isocalendar()[1]
+def _format_weekly_zone_text() -> str:
+    week_num = utc_now().date().isocalendar()[1]
     idx = (week_num - 1) % len(ZONES)
     zone_name, tasks = ZONES[idx]
     tasks_text = "\n".join(f"• {t}" for t in tasks)
+    return f"Зона недели: {zone_name}\nСделай хотя бы 1–2 пункта:\n{tasks_text}"
+
+
+@router.message(Command("zones"))
+async def zones(message: types.Message) -> None:
     await message.answer(
-        f"Зона недели: {zone_name}\nСделай хотя бы 1–2 пункта:\n{tasks_text}",
+        _format_weekly_zone_text(),
         reply_markup=main_menu_keyboard(),
     )
+
+
+@router.callback_query(lambda c: c.data == "home:zones")
+async def home_zones_cb(callback: types.CallbackQuery) -> None:
+    kb = types.InlineKeyboardMarkup(
+        inline_keyboard=[
+            [types.InlineKeyboardButton(text="🧽 Начать уборку сейчас", callback_data="home:now")],
+            [types.InlineKeyboardButton(text="⬅️ Назад", callback_data="more:home")],
+        ]
+    )
+    await safe_edit(callback.message, _format_weekly_zone_text(), reply_markup=kb)
+    await callback.answer()

@@ -18,7 +18,7 @@ import asyncio
 import logging
 import string
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, List, Optional, Sequence
 
 from aiogram import Dispatcher
@@ -115,7 +115,7 @@ class TerminalRenderer:
         self._message_id += 1
         message = Message(
             message_id=self._message_id,
-            date=datetime.utcnow(),
+            date=datetime.now(timezone.utc).replace(tzinfo=None),
             chat=Chat(id=SIM_CHAT_ID, type="private"),
             from_user=User(id=SIM_USER_ID, is_bot=True, first_name="HiDL"),
             text=text,
@@ -235,7 +235,7 @@ class TerminalBotProxy:
         # В терминальном режиме достаточно обновить текст последнего сообщения.
         dummy = Message(
             message_id=message_id or 0,
-            date=datetime.utcnow(),
+            date=datetime.now(timezone.utc).replace(tzinfo=None),
             chat=Chat(id=SIM_CHAT_ID, type="private"),
             from_user=User(id=SIM_USER_ID, is_bot=True, first_name="HiDL"),
             text=text,
@@ -246,7 +246,7 @@ class TerminalBotProxy:
     async def edit_message_reply_markup(self, chat_id: int | None = None, message_id: int | None = None, **kwargs) -> Message:  # type: ignore[override]
         dummy = Message(
             message_id=message_id or 0,
-            date=datetime.utcnow(),
+            date=datetime.now(timezone.utc).replace(tzinfo=None),
             chat=Chat(id=SIM_CHAT_ID, type="private"),
             from_user=User(id=SIM_USER_ID, is_bot=True, first_name="HiDL"),
             text="(... content unchanged ...)",
@@ -279,7 +279,7 @@ class TerminalBotProxy:
         if isinstance(method, EditMessageText):
             dummy = Message(
                 message_id=method.message_id or 0,
-                date=datetime.utcnow(),
+                date=datetime.now(timezone.utc).replace(tzinfo=None),
                 chat=build_chat(),
                 from_user=User(id=SIM_USER_ID, is_bot=True, first_name="HiDL"),
                 text=method.text or "",
@@ -293,7 +293,7 @@ class TerminalBotProxy:
         if isinstance(method, EditMessageReplyMarkup):
             dummy = Message(
                 message_id=method.message_id or 0,
-                date=datetime.utcnow(),
+                date=datetime.now(timezone.utc).replace(tzinfo=None),
                 chat=build_chat(),
                 from_user=User(id=SIM_USER_ID, is_bot=True, first_name="HiDL"),
                 text="(... content unchanged ...)",
@@ -324,7 +324,7 @@ def build_chat() -> Chat:
 async def _feed_message(dp: Dispatcher, bot: TerminalBotProxy, text: str) -> None:
     message = Message(
         message_id=1,
-        date=datetime.utcnow(),
+        date=datetime.now(timezone.utc).replace(tzinfo=None),
         chat=build_chat(),
         from_user=build_user(),
         text=text,
@@ -336,7 +336,7 @@ async def _feed_message(dp: Dispatcher, bot: TerminalBotProxy, text: str) -> Non
 async def _feed_callback(dp: Dispatcher, bot: TerminalBotProxy, callback_data: str) -> None:
     message = Message(
         message_id=1,
-        date=datetime.utcnow(),
+        date=datetime.now(timezone.utc).replace(tzinfo=None),
         chat=build_chat(),
         from_user=build_user(),
         text="",

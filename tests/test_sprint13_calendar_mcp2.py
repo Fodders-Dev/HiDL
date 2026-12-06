@@ -346,7 +346,7 @@ class Sprint13CalendarMCP2Tests(unittest.IsolatedAsyncioTestCase):
             return {"access_token": "goog_acc_1", "refresh_token": "goog_ref_1", "expires_in": 3600}
 
         async def _fake_gcal_get(_url: str, _tok: str, _params: dict) -> dict:
-            today_str = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+            today_str = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
             return {
                 "items": [
                     {
@@ -381,7 +381,7 @@ class Sprint13CalendarMCP2Tests(unittest.IsolatedAsyncioTestCase):
             return {"id": "created_g_99", "iCalUID": "created_g_99@google.com"}
 
         user = await self._user()
-        today_str = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today_str = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         created_res = await calendar_service.create_unified_event(
             self.db,
             user,
@@ -533,7 +533,7 @@ class Sprint13CalendarMCP2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Раннее событие завтра: 07:00 Поезд в Питер", llm_ctx)
 
         # User clicks 1-tap shift button in Telegram
-        today_local = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today_local = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         await repo.upsert_single_calendar_event(
             self.db,
             self.uid,
@@ -563,7 +563,7 @@ class Sprint13CalendarMCP2Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_5_mcp_2_0_tools_resources_and_secret_safety(self):
         user = await self._user()
-        today_local = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today_local = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         await repo.upsert_calendar_connection(
             self.db,
             self.uid,

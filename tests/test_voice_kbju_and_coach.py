@@ -274,7 +274,7 @@ class VoiceKbjuAndCoachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await repo.workout_stats_week(self.db, self.u_id, ld))["count"], 0)
 
     async def test_4_lazy_human_clarification_flows_and_autocommit(self) -> None:
-        now = datetime.datetime.utcnow()
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ld = local_date_str(now, "Europe/Moscow")
 
         # Flow A: Vague meal -> natural_handler passes lazy "похуй" to inbox -> approximate commit
@@ -319,17 +319,17 @@ class VoiceKbjuAndCoachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await repo.list_meal_logs(self.db, self.u_id, ld)), 3)
 
         # Flow D: Scheduler silent auto-commit after auto_commit_after passes
-        old_t = datetime.datetime.utcnow() - datetime.timedelta(minutes=25)
+        old_t = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(minutes=25)
         await inbox_service.capture_and_process_text(
             self.db, self.user, chat_id=940001, message_id=26, text="выпил кофе с булочкой", now_utc=old_t
         )
         sched = ReminderScheduler(SimpleNamespace(send_message=AsyncMock()), self.db)
-        auto_n = await sched._tick_pending_meals(now_utc=datetime.datetime.utcnow())
+        auto_n = await sched._tick_pending_meals(now_utc=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
         self.assertEqual(auto_n, 1)
         self.assertIsNone(await repo.get_active_pending_meal(self.db, self.u_id))
 
     async def test_5_meal_check_unsolicited_label_photo_and_coach_handlers(self) -> None:
-        now = datetime.datetime.utcnow()
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ld = local_date_str(now, "Europe/Moscow")
 
         # 1. Meal check must NOT log immediately
@@ -632,7 +632,7 @@ class VoiceKbjuAndCoachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(u_after.get("points_total") or 0), pts_before)
 
     async def test_9_spoken_label_dictation_and_dessert_isolation(self) -> None:
-        now = datetime.datetime.utcnow()
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ld = local_date_str(now, "Europe/Moscow")
 
         # 1. Exact real voice transcript with truncated LLM source_quote & portion suffix in title_hint

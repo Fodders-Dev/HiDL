@@ -198,7 +198,7 @@ class Milestone5StabilityAndSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_valid_timezone("UTC+99"))
 
         fsm = _FakeFSM({"name": "Тест", "gender": "male"})
-        msg_tz = _FakeMessage(self.user_tg, "Тест", text=datetime.datetime.utcnow().strftime("%H:%M"))
+        msg_tz = _FakeMessage(self.user_tg, "Тест", text=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).strftime("%H:%M"))
         await start.reg_timezone(msg_tz, fsm)
         self.assertEqual(fsm.state, start.Registration.wake_up)
         self.assertTrue(is_valid_timezone(fsm.data["timezone"]))
@@ -208,12 +208,12 @@ class Milestone5StabilityAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.db,
             self.user_id,
             water_enabled=1,
-            water_times=datetime.datetime.utcnow().strftime("%H:%M"),
+            water_times=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).strftime("%H:%M"),
             focus_mode=1,
             focus_work=25,
             focus_rest=5,
             affirm_enabled=1,
-            affirm_hours=json.dumps([datetime.datetime.utcnow().hour]),
+            affirm_hours=json.dumps([datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).hour]),
         )
         msg = _FakeMessage(self.user_tg, "Юзер")
         msg.bot = SimpleNamespace(send_message=AsyncMock())
@@ -232,7 +232,7 @@ class Milestone5StabilityAndSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(bot_mock.send_message.await_count, 2)
 
     async def test_routine_no_double_points_focus_cooldown_custom_dedupe_day_plan_del(self):
-        today = local_date_str(datetime.datetime.utcnow(), "UTC")
+        today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "UTC")
         await repo.ensure_user_routines(self.db, self.user_id)
         await repo.ensure_routine_steps(self.db, self.user_id)
         rlist = await repo.list_user_routines(self.db, self.user_id)
@@ -247,7 +247,7 @@ class Milestone5StabilityAndSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pts, 2)
 
         # Focus cafe blocks start during cooldown
-        until = (datetime.datetime.utcnow() + datetime.timedelta(minutes=20)).isoformat()
+        until = (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=20)).isoformat()
         await self.db.execute("UPDATE users SET focus_cooldown_until = ? WHERE id = ?", (until, self.user_id))
         await self.db.commit()
         cb_cafe = _FakeCallback("cafe:duration:25", self.user_tg)

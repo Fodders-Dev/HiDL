@@ -109,7 +109,7 @@ class DailyAuditFixesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_2_consecutive_album_photos_preserve_both_previews(self) -> None:
         fsm = self._fsm()
-        now_utc = datetime.datetime.utcnow()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         ld = local_date_str(now_utc, "Europe/Moscow")
 
         async def fake_dl(file_obj, destination=None):

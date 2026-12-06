@@ -372,7 +372,7 @@ class Sprint11BrainAdviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st["score"], 73)
 
     async def test_5_one_tap_confirmations_for_rollover_and_shift_bedtime(self) -> None:
-        today = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
         tomorrow = (datetime.date.fromisoformat(today) + datetime.timedelta(days=1)).isoformat()
         await repo.add_day_plan_item(self.db, self.uid, today, "Несделанный хвост 1", is_important=True)
 

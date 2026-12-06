@@ -25,6 +25,7 @@ class DayPlanState(StatesGroup):
     important = State()
     extra = State()
     morning_add = State()
+    rename_item = State()
 
 
 def _split_items(text: str) -> List[str]:
@@ -174,13 +175,16 @@ def _render_day_plan_list_view(items: List[Dict], page: int = 0) -> tuple[str, t
 
     kb_rows.append([
         types.InlineKeyboardButton(text="➕ Добавить", callback_data="dplan:add"),
+        types.InlineKeyboardButton(text="✏️ Переименовать", callback_data="dplan:renmenu"),
+    ])
+    kb_rows.append([
         types.InlineKeyboardButton(text="⏳ На потом", callback_data="dplan:defermenu"),
+        types.InlineKeyboardButton(text="🗑 Удалить", callback_data="dplan:delmenu"),
     ])
     kb_rows.append([
         types.InlineKeyboardButton(text="💡 Идеи и на потом", callback_data="diary:tab:idea"),
-        types.InlineKeyboardButton(text="🗑 Удалить", callback_data="dplan:delmenu"),
+        types.InlineKeyboardButton(text="⬅️ Назад", callback_data="today:menu"),
     ])
-    kb_rows.append([types.InlineKeyboardButton(text="⬅️ Назад", callback_data="today:menu")])
     return "\n".join(lines), types.InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
@@ -279,6 +283,41 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         text, kb = _render_day_plan_list_view(items, page=0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Перенесла в 💡 Идеи и на потом ⏳")
+        return
+    if action == "renmenu":
+        if not items:
+            await callback.answer("План на сегодня пуст.", show_alert=True)
+            return
+        kb_rows = [
+            [types.InlineKeyboardButton(text=f"✏️ {it['title'][:30]}", callback_data=f"dplan:ren:{it['id']}")]
+            for it in items
+        ]
+        kb_rows.append([types.InlineKeyboardButton(text="⬅️ Отмена", callback_data="dplan:list")])
+        await safe_edit(
+            callback.message,
+            "Выбери задачу, которую хочешь переименовать:",
+            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        )
+        await callback.answer()
+        return
+    if action == "ren" and len(parts) > 2:
+        try:
+            item_id = int(parts[2])
+        except ValueError:
+            await callback.answer()
+            return
+        item = next((it for it in items if int(it.get("id") or 0) == item_id), None)
+        if not item:
+            await callback.answer("Задача не найдена.", show_alert=True)
+            return
+        await state.set_state(DayPlanState.rename_item)
+        await state.update_data(rename_item_id=item_id)
+        await callback.message.answer(
+            f"Напиши новое название для задачи:\n<i>{html.escape(str(item.get('title') or ''))}</i>",
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(user),
+        )
+        await callback.answer()
         return
     if action == "delmenu":
         if not items:
@@ -447,3 +486,21 @@ async def day_plan_morning_add(message: types.Message, state: FSMContext, db) ->
         f"Добавила в план на сегодня: {text}.",
         reply_markup=main_menu_keyboard(user),
     )
+
+
+@router.message(DayPlanState.rename_item)
+async def day_plan_rename_item_msg(message: types.Message, state: FSMContext, db) -> None:
+    """Переименовать выбранную задачу в плане дня."""
+    new_title = (message.text or "").strip()
+    data = await state.get_data()
+    item_id = int(data.get("rename_item_id") or 0)
+    await state.clear()
+    if not new_title or not item_id or new_title.lower() in {"отмена", "/cancel"}:
+        await message.answer("Переименование отменено.")
+        return
+    user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
+    await repo.update_day_plan_item_title(db, int(user["id"]), item_id, new_title)
+    local_date = local_date_str(utc_now(), user["timezone"])
+    items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+    text, kb = _render_day_plan_list_view(items, page=0)
+    await message.answer(f"✏️ Переименовала задачу.\n\n{text}", reply_markup=kb, parse_mode="HTML")

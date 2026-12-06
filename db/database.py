@@ -888,6 +888,8 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     focus_block_min INTEGER NOT NULL DEFAULT 50,
     rest_block_min INTEGER NOT NULL DEFAULT 20,
     last_morning_brief_date TEXT NOT NULL DEFAULT '',
+    last_evening_review_date TEXT NOT NULL DEFAULT '',
+    last_weekly_review_week TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -1308,6 +1310,14 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
         ),
         ("day_plans", (("morning_sent", "TEXT"),), False),
         ("household_requests", (("snooze_until_utc", "TEXT DEFAULT ''"),), False),
+        (
+            "agent_profiles",
+            (
+                ("last_evening_review_date", "TEXT NOT NULL DEFAULT ''"),
+                ("last_weekly_review_week", "TEXT NOT NULL DEFAULT ''"),
+            ),
+            False,
+        ),
     )
 
     seen_tables: Dict[str, Optional[Set[str]]] = {}

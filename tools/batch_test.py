@@ -17,7 +17,7 @@ sys.path.append(os.getcwd())
 
 import asyncio
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Any
 
 from tools.sim_scenarios import list_scenarios, ScenarioStep
@@ -90,7 +90,7 @@ class BatchTestRenderer:
 
         return Message(
             message_id=self._message_id,
-            date=datetime.utcnow(),
+            date=datetime.now(timezone.utc).replace(tzinfo=None),
             chat=Chat(id=1, type="private"),
             from_user=User(id=1, is_bot=True, first_name="HiDL"),
             text=text,
@@ -191,7 +191,7 @@ async def run_scenario(scenario_name: str, ctx) -> TestResult:
                 message_id_counter += 1
                 message = Message(
                     message_id=message_id_counter,
-                    date=datetime.utcnow(),
+                    date=datetime.now(timezone.utc).replace(tzinfo=None),
                     chat=Chat(id=1, type="private"),
                     from_user=User(id=424242, is_bot=False, first_name="Tester"),
                     text=step.text,
@@ -207,7 +207,7 @@ async def run_scenario(scenario_name: str, ctx) -> TestResult:
                 message_id_counter += 1
                 message = Message(
                     message_id=message_id_counter,
-                    date=datetime.utcnow(),
+                    date=datetime.now(timezone.utc).replace(tzinfo=None),
                     chat=Chat(id=1, type="private"),
                     from_user=User(id=424242, is_bot=False, first_name="Tester"),
                     text=step.label,
@@ -235,7 +235,7 @@ async def run_scenario(scenario_name: str, ctx) -> TestResult:
                     message_id_counter += 1
                     callback_message = Message(
                         message_id=message_id_counter - 1,  # Refers to the message with buttons
-                        date=datetime.utcnow(),
+                        date=datetime.now(timezone.utc).replace(tzinfo=None),
                         chat=Chat(id=1, type="private"),
                         from_user=User(id=1, is_bot=True, first_name="HiDL"),
                         text=renderer.last_response,

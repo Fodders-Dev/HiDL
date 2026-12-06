@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import threading
 
 from aiogram.types import BotCommand
@@ -45,6 +46,8 @@ async def _register_bot_commands(bot) -> None:
     commands = [
         BotCommand(command="today", description="План дня и прогресс"),
         BotCommand(command="agent", description="Личный агент и расписание дня"),
+        BotCommand(command="evening", description="Итоги дня и план на завтра"),
+        BotCommand(command="week", description="Итоги недели"),
         BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="wardrobe", description="Умный гардероб и образы"),
         BotCommand(command="vault", description="Память дома и жизни"),
@@ -63,7 +66,25 @@ async def _register_bot_commands(bot) -> None:
         logger.warning("Failed to set bot commands: %s", exc)
 
 
-async def main() -> None:
+def _shutdown_default_executor(loop: asyncio.AbstractEventLoop) -> bool:
+    """Shut down asyncio default thread-pool executor without blocking event-loop teardown."""
+    executor = getattr(loop, "_default_executor", None)
+    if executor is None:
+        return False
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        executor.shutdown(wait=False)
+    except Exception as exc:
+        logger.warning("Default executor shutdown failed: %s", exc)
+    try:
+        loop._default_executor = None  # noqa: SLF001
+    except Exception:
+        pass
+    return True
+
+
+async def main(*, exit_on_lingering: bool = True) -> None:
     """
     Точка входа «боевого» бота HiDL.
 
@@ -111,6 +132,7 @@ async def main() -> None:
                 ctx.db_conn.stop()
             except Exception as exc:
                 logger.warning("aiosqlite stop failed: %s", exc)
+        _shutdown_default_executor(asyncio.get_running_loop())
         lingering = [
             t.name
             for t in threading.enumerate()
@@ -119,6 +141,9 @@ async def main() -> None:
         if lingering:
             logger.warning("Non-daemon threads still alive on shutdown: %s", lingering)
         logger.info("HiDL shutdown complete.")
+        logging.shutdown()
+        if exit_on_lingering and lingering:
+            os._exit(0)
 
 
 if __name__ == "__main__":

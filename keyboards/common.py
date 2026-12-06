@@ -44,7 +44,11 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"),
+                InlineKeyboardButton(text="💊 Витамины", callback_data="med:list"),
+            ],
+            [
                 InlineKeyboardButton(text="💰 Деньги", callback_data="more:money"),
+                InlineKeyboardButton(text="📊 Итоги недели", callback_data="stats:week"),
             ],
             [
                 InlineKeyboardButton(text="🏋️ Спорт", callback_data="more:sport"),
@@ -109,6 +113,7 @@ def home_menu_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="🏠 Наш дом", callback_data="hh:hub")],
             [InlineKeyboardButton(text="🧽 Уборка сейчас", callback_data="home:now")],
+            [InlineKeyboardButton(text="🧽 Зона недели", callback_data="home:zones")],
             [InlineKeyboardButton(text="⚡ Быстрые сценарии", callback_data="home:quickmenu")],
             [InlineKeyboardButton(text="📅 План на неделю", callback_data="home:week")],
             [InlineKeyboardButton(text="📋 Все дела по дому", callback_data="home:all")],

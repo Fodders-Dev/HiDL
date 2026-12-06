@@ -34,6 +34,10 @@ class InboxEditState(StatesGroup):
     clarify_when = State()
 
 
+class DiaryEditState(StatesGroup):
+    edit_text = State()
+
+
 def _esc(val: Any) -> str:
     return html.escape(str(val or ""))
 
@@ -1204,6 +1208,7 @@ async def _render_diary_view(
         if not entries:
             lines.append("Пока пусто. Напиши или надиктуй мысль в чат — я сохраню.")
         else:
+            edit_row: list[InlineKeyboardButton] = []
             del_row: list[InlineKeyboardButton] = []
             task_row: list[InlineKeyboardButton] = []
             for idx, e in enumerate(entries, 1):
@@ -1214,6 +1219,12 @@ async def _render_diary_view(
                     line += f"\n  <i>Заметка модели: {_esc(note)}</i>"
                 lines.append(line)
                 if len(del_row) < 4:
+                    edit_row.append(
+                        InlineKeyboardButton(
+                            text=f"✏️ {idx}",
+                            callback_data=f"diary:edit:{e['id']}:{tab}",
+                        )
+                    )
                     del_row.append(
                         InlineKeyboardButton(
                             text=f"🗑 {idx}",
@@ -1229,6 +1240,8 @@ async def _render_diary_view(
                         )
             if task_row:
                 rows.append(task_row)
+            if edit_row:
+                rows.append(edit_row)
             if del_row:
                 rows.append(del_row)
 
@@ -1265,6 +1278,23 @@ async def diary_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
         tab = parts[2] if len(parts) > 2 else "diary"
         text, kb = await _render_diary_view(db, user, tab=tab)
         await safe_edit(callback.message, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "edit" and len(parts) > 2:
+        eid = int(parts[2])
+        tab = parts[3] if len(parts) > 3 else "diary"
+        entry = await repo.get_journal_entry(db, user["id"], eid)
+        if not entry:
+            await callback.answer("Запись не найдена", show_alert=True)
+            return
+        await state.set_state(DiaryEditState.edit_text)
+        await state.update_data(edit_entry_id=eid, edit_tab=tab)
+        await callback.message.answer(
+            f"Напиши новый текст записи:\n<i>{_esc(entry.get('user_text') or '')}</i>",
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(user),
+        )
         await callback.answer()
         return
 
@@ -1342,6 +1372,33 @@ async def diary_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
         return
 
     await callback.answer()
+
+
+@router.message(DiaryEditState.edit_text)
+async def diary_edit_text_msg(message: types.Message, state: FSMContext, db) -> None:
+    """Сохранить обновлённый текст записи дневника или идеи."""
+    new_text = (message.text or "").strip()
+    data = await state.get_data()
+    eid = int(data.get("edit_entry_id") or 0)
+    tab = str(data.get("edit_tab") or "diary")
+    await state.clear()
+    if not new_text or not eid or new_text.lower() in {"отмена", "/cancel"}:
+        await message.answer("Редактирование отменено.")
+        return
+    user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
+    entry = await repo.get_journal_entry(db, user["id"], eid)
+    if not entry:
+        await message.answer("Запись не найдена.")
+        return
+    await repo.update_journal_entry(
+        db,
+        user["id"],
+        eid,
+        user_text=new_text,
+        title=new_text[:80],
+    )
+    text, kb = await _render_diary_view(db, user, tab=tab)
+    await message.answer(f"✏️ Запись обновлена.\n\n{text}", reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("antipar:shop:"))

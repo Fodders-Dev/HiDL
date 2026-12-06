@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import datetime
+import html
 import json
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import re
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import antiparalysis_service, calendar_service, fitness_nutrition, kitchen_ai, pulse_service
+from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
-from utils.time import local_date_str, parse_hhmm, utc_now
+from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 
 KIND_ICONS: Dict[str, str] = {
     "event": "📌",
@@ -837,6 +840,27 @@ async def get_or_build_playbook(
     return pb
 
 
+def _clean_culture_picks(raw_items: Any, slot_hint: str) -> List[Dict[str, Any]]:
+    picks: List[Dict[str, Any]] = []
+    if not isinstance(raw_items, list):
+        return picks
+    for raw_it in raw_items[:3]:
+        if not isinstance(raw_it, dict) or not str(raw_it.get("title") or "").strip():
+            continue
+        picks.append(
+            {
+                "title": str(raw_it.get("title") or "").strip()[:120],
+                "category": str(raw_it.get("category") or "культура").strip()[:40],
+                "duration_min": max(30, min(240, int(raw_it.get("duration_min") or 90))),
+                "suggested_slot": str(raw_it.get("suggested_slot") or slot_hint).strip()[:60],
+                "why": str(raw_it.get("why") or "").strip()[:180],
+                "how_to_go": str(raw_it.get("how_to_go") or "").strip()[:180],
+                "check_note": str(raw_it.get("check_note") or "Сверь точное время на сайте площадки.").strip()[:140],
+            }
+        )
+    return picks
+
+
 async def suggest_cultural_events(
     db,
     user: Dict[str, Any],
@@ -845,6 +869,8 @@ async def suggest_cultural_events(
     exclude_titles: Optional[Sequence[str]] = None,
     user_request: str = "",
     llm_client_instance: Optional[LLMClient] = None,
+    web_search_fn: Optional[Callable[[str, str], Awaitable[Any]]] = None,
+    use_web: bool = True,
 ) -> Dict[str, Any]:
     """Подобрать 3 культурные и досуговые идеи под город, интересы и свободные окна пользователя."""
     uid = int(user["id"])
@@ -942,7 +968,48 @@ async def suggest_cultural_events(
     picks = filtered[:3] if filtered else catalog[:3]
 
     client = llm_client_instance or default_llm_client
-    if client.is_configured():
+    live_afisha = False
+    if use_web and (web_search_fn is not None or client.is_configured()):
+        web_sys = (
+            "Ты культурный консьерж HiDL с доступом к свежему веб-поиску афиши города. "
+            "Найди 3 реальных актуальных культурных/досуговых события (выставки, театр, концерты, кинопоказы, лекции, экскурсии). "
+            "Верни СТРОГО JSON без Markdown: "
+            '{"items":[{"title":"Название (Площадка)","category":"...","duration_min":90,"suggested_slot":"...","why":"...","how_to_go":"...","check_note":"Сверь билеты и точное время на сайте площадки."}]}'
+        )
+        web_prompt = (
+            f"Город: {city}. Дата/ориентир: {local_date}. "
+            f"Запрос: {user_request or 'актуальная афиша и интересные события'}. "
+            f"Интересы: {', '.join(interests)}. Свободное окно: {slot_hint}. "
+            + (f"Не предлагай: {', '.join(sorted(excluded))}. " if excluded else "")
+            + ("Сделай акцент на необычных/камерных форматах. " if wants_unusual else "")
+            + ("Распредели варианты на выходные (суббота/воскресенье). " if wants_weekend else "")
+            + "НЕ вставляй URL-ссылки, пиши реальные названия выставок/спектаклей/концертов и напоминай сверить расписание."
+        )
+        try:
+            if web_search_fn is not None:
+                web_res = await web_search_fn(web_sys, web_prompt)
+                raw_list = (
+                    web_res.get("items")
+                    if isinstance(web_res, dict)
+                    else getattr(web_res, "data", {}).get("items")
+                    if isinstance(getattr(web_res, "data", None), dict)
+                    else web_res
+                )
+                web_picks = _clean_culture_picks(raw_list, slot_hint)
+            else:
+                web_res = await client.search_web_json(web_sys, web_prompt, max_tokens=650, timeout_sec=12.0)
+                web_picks = (
+                    _clean_culture_picks(web_res.data.get("items"), slot_hint)
+                    if web_res.ok and isinstance(web_res.data, dict)
+                    else []
+                )
+            if web_picks:
+                picks = web_picks
+                live_afisha = True
+        except Exception:
+            live_afisha = False
+
+    if not live_afisha and client.is_configured():
         prompt = (
             f"Город: {city}\n"
             f"Запрос пользователя: {user_request or 'подборка досуга и культуры'}\n"
@@ -961,22 +1028,8 @@ async def suggest_cultural_events(
             '{"items":[{"title":"...", "category":"...", "duration_min":90, "suggested_slot":"...", "why":"...", "how_to_go":"...", "check_note":"..."}]}'
         )
         res = await client.complete_json(sys_prompt, prompt, temperature=0.4, max_tokens=600)
-        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("items"), list):
-            llm_picks: List[Dict[str, Any]] = []
-            for raw_it in res.data["items"][:3]:
-                if not isinstance(raw_it, dict) or not str(raw_it.get("title") or "").strip():
-                    continue
-                llm_picks.append(
-                    {
-                        "title": str(raw_it.get("title") or "").strip()[:120],
-                        "category": str(raw_it.get("category") or "культура").strip()[:40],
-                        "duration_min": max(30, min(240, int(raw_it.get("duration_min") or 90))),
-                        "suggested_slot": str(raw_it.get("suggested_slot") or slot_hint).strip()[:60],
-                        "why": str(raw_it.get("why") or "").strip()[:180],
-                        "how_to_go": str(raw_it.get("how_to_go") or "").strip()[:180],
-                        "check_note": str(raw_it.get("check_note") or "Сверь точное время на сайте площадки.").strip()[:140],
-                    }
-                )
+        if res.ok and isinstance(res.data, dict):
+            llm_picks = _clean_culture_picks(res.data.get("items"), slot_hint)
             if llm_picks:
                 picks = llm_picks
 
@@ -984,6 +1037,7 @@ async def suggest_cultural_events(
         "city": city,
         "slot_hint": slot_hint,
         "interests": interests,
+        "live_afisha": live_afisha,
         "items": picks,
     }
 
@@ -1058,3 +1112,284 @@ async def shift_agent_block(
         end_time=_from_min(new_e),
         duration_min=new_e - new_s,
     )
+
+
+_SHIFT_CHAT_RE = re.compile(
+    r"(?iu)(?:сдвин\w*|перенес\w*)\s+(?:всё|все|график|блоки|расписан\w*|остаток\w*)?"
+    r"(?:\s*(?:после|начиная\s+с|от)\s+(\d{1,2}[:.]\d{2}))?.*?"
+    r"(?:\bна\s+(?:(полчаса|час|\d+)\s*(мин\w*|час\w*|ч\b)?))",
+)
+_NO_BLOCK_REST_RE = re.compile(
+    r"(?iu)(?:\bсегодня\s+без\s+(трениров\w*|спорт\w*|уборк\w*|готовк\w*)\b|"
+    r"(?:замен\w*|убер\w*|выкин\w*|отмен\w*|пропуст\w*)\s+(трениров\w*|спорт\w*|уборк\w*|хобби|досуг\w*|[\w\s]{2,40}?)(?:\s+на\s+(отдых\w*|прогулк\w*))?$)"
+)
+_ADD_BLOCK_CHAT_RE = re.compile(
+    r"(?iu)(?:постав[иь]|добав[иь]|встав[иь])\s+(?:в\s+(?:график|расписан\w*|агент\w*)\s+)?(.+?)\s+"
+    r"(?:в|на)\s+(\d{1,2}[:.]\d{2})(?:\s+на\s+(\d+)\s*(мин\w*|час\w*|ч\b))?",
+)
+
+
+def parse_agent_adjustment(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Распознать разговорную команду правки Агента дня (сдвиг, замена на отдых, быстрая вставка)."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+
+    m_shift = _SHIFT_CHAT_RE.search(txt)
+    if m_shift:
+        from_raw = (m_shift.group(1) or "").replace(".", ":")
+        val_raw = (m_shift.group(2) or "").lower()
+        unit_raw = (m_shift.group(3) or "").lower()
+        if val_raw == "полчаса":
+            delta = 30
+        elif val_raw == "час":
+            delta = 60
+        else:
+            num = int(val_raw or 15)
+            delta = num * 60 if unit_raw.startswith("ч") else num
+        if any(w in txt.casefold() for w in ("раньше", "назад", "вперёд не", "минус")):
+            delta = -abs(delta)
+        delta = max(-180, min(240, delta))
+        from_hhmm = None
+        if from_raw and parse_hhmm(from_raw):
+            t = parse_hhmm(from_raw)
+            from_hhmm = f"{t.hour:02d}:{t.minute:02d}"
+        return {"op": "shift", "delta_minutes": delta, "from_hhmm": from_hhmm}
+
+    m_rep = _NO_BLOCK_REST_RE.search(txt)
+    if m_rep:
+        raw_target = (m_rep.group(1) or m_rep.group(2) or "").strip()
+        target_low = raw_target.casefold()
+        t_kind: Optional[str] = None
+        if any(w in target_low for w in ("тренир", "спорт", "зарядк")):
+            t_kind = "workout"
+        elif any(w in target_low for w in ("убор", "быт")):
+            t_kind = "chore"
+        elif any(w in target_low for w in ("хобб", "досуг")):
+            t_kind = "leisure"
+        elif "ед" in target_low or "ужин" in target_low or "обед" in target_low:
+            t_kind = "meal"
+        rep_rest = bool(m_rep.group(1) or m_rep.group(3) or "отдых" in txt.casefold())
+        return {
+            "op": "replace",
+            "target_kind": t_kind,
+            "query": raw_target,
+            "replace_with_rest": rep_rest,
+        }
+
+    m_add = _ADD_BLOCK_CHAT_RE.search(txt)
+    if m_add:
+        title = re.sub(r"^(?:блок|слот|задачу|дело)\s+", "", m_add.group(1).strip(), flags=re.IGNORECASE).strip()
+        hhmm_raw = m_add.group(2).replace(".", ":")
+        t = parse_hhmm(hhmm_raw)
+        if title and t:
+            dur = 60
+            if m_add.group(3):
+                n = int(m_add.group(3))
+                u = (m_add.group(4) or "").lower()
+                dur = n * 60 if u.startswith("ч") else n
+            dur = max(15, min(240, dur))
+            b_kind = "event" if any(w in title.casefold() for w in ("созвон", "встреч", "митинг")) else "task"
+            return {
+                "op": "add",
+                "title": title[:100],
+                "start_hhmm": f"{t.hour:02d}:{t.minute:02d}",
+                "duration_min": dur,
+                "block_kind": b_kind,
+            }
+    return None
+
+
+async def shift_blocks_from(
+    db,
+    user: Dict[str, Any],
+    *,
+    delta_minutes: int,
+    from_hhmm: Optional[str] = None,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Сдвинуть открытые блоки Агента дня начиная с from_hhmm (или с текущего времени)."""
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    local_d = local_date_str(now, tz)
+    await build_day_schedule(db, user, local_date=local_d, now_utc=now, force_rebuild=False)
+    blocks = await repo.list_agent_blocks(db, uid, local_d)
+    now_m = _now_local_min(now, tz)
+    cutoff_m = _to_min(from_hhmm, now_m) if from_hhmm else max(0, now_m - 10)
+
+    shifted: List[Dict[str, Any]] = []
+    for b in blocks:
+        if b.get("status") not in {"planned", "in_progress"}:
+            continue
+        s_m = _to_min(b["start_time"])
+        if s_m < cutoff_m:
+            continue
+        dur = max(10, int(b.get("duration_min") or 30))
+        new_s = max(0, min(23 * 60 + 55 - dur, s_m + int(delta_minutes)))
+        new_e = min(23 * 60 + 55, new_s + dur)
+        upd = await repo.update_agent_block(
+            db,
+            uid,
+            int(b["id"]),
+            start_time=_from_min(new_s),
+            end_time=_from_min(new_e),
+            duration_min=new_e - new_s,
+        )
+        if upd:
+            shifted.append(upd)
+    return {"plan_date": local_d, "shifted_count": len(shifted), "blocks": shifted, "delta_minutes": delta_minutes}
+
+
+async def skip_or_replace_block_by_query(
+    db,
+    user: Dict[str, Any],
+    *,
+    target_kind: Optional[str] = None,
+    query: str = "",
+    replace_with_rest: bool = False,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Пропустить или заменить на отдых подходящий открытый блок расписания."""
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    local_d = local_date_str(now, tz)
+    await build_day_schedule(db, user, local_date=local_d, now_utc=now, force_rebuild=False)
+    blocks = await repo.list_agent_blocks(db, uid, local_d)
+    q_low = str(query or "").strip().casefold()
+
+    target: Optional[Dict[str, Any]] = None
+    for b in blocks:
+        if b.get("status") not in {"planned", "in_progress"}:
+            continue
+        if target_kind and str(b.get("block_kind") or "") == target_kind:
+            target = b
+            break
+    if target is None and q_low:
+        stem = q_low[:5] if len(q_low) >= 5 else q_low
+        for b in blocks:
+            if b.get("status") not in {"planned", "in_progress"}:
+                continue
+            if stem and stem in str(b.get("title") or "").casefold():
+                target = b
+                break
+    if not target:
+        return {"ok": False, "plan_date": local_d}
+
+    bid = int(target["id"])
+    old_title = str(target.get("title") or "Блок")
+    if replace_with_rest:
+        upd = await repo.update_agent_block(
+            db, uid, bid, title="Отдых и восстановление", block_kind="rest"
+        )
+        return {"ok": True, "mode": "replaced_rest", "old_title": old_title, "block": upd}
+    upd = await repo.set_agent_block_status(db, uid, bid, "skipped")
+    return {"ok": True, "mode": "skipped", "old_title": old_title, "block": upd}
+
+
+async def add_quick_block_from_text(
+    db,
+    user: Dict[str, Any],
+    *,
+    title: str,
+    start_hhmm: str,
+    duration_min: int = 60,
+    block_kind: str = "task",
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Быстро добавить блок в расписание Агента на сегодня."""
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    local_d = local_date_str(now, tz)
+    s_m = _to_min(start_hhmm, 18 * 60)
+    dur = max(15, min(240, int(duration_min or 60)))
+    e_m = min(23 * 60 + 55, s_m + dur)
+    blk = await repo.create_agent_block(
+        db,
+        uid,
+        local_d,
+        start_time=_from_min(s_m),
+        end_time=_from_min(e_m),
+        duration_min=e_m - s_m,
+        block_kind=block_kind,
+        title=title[:100],
+        source_type="chat",
+    )
+    return {"ok": True, "plan_date": local_d, "block": blk}
+
+
+async def build_evening_review(
+    db,
+    user: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Собрать 1-минутный вечерний ритуал закрытия дня + превью черновика графика на завтра."""
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    local_today = local_date_str(now, tz)
+    tomorrow_d = (datetime.date.fromisoformat(local_today) + datetime.timedelta(days=1)).isoformat()
+    student = is_student_mode(user)
+
+    blocks = await repo.list_agent_blocks(db, uid, local_today)
+    done_blocks = [b for b in blocks if b.get("status") == "done"]
+    open_blocks = [b for b in blocks if b.get("status") in {"planned", "in_progress"} and b.get("block_kind") != "rest"]
+
+    dp_rows = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_today))
+    dp_done = [it for it in dp_rows if it.get("done")]
+    dp_open = [it for it in dp_rows if not it.get("done")]
+
+    _, sleep_str, _ = pulse_service.get_effective_schedule(user, local_today)
+
+    # Черновик графика на завтра
+    tomorrow_anchor = datetime.datetime.fromisoformat(f"{tomorrow_d}T06:00:00")
+    tomorrow_plan = await build_day_schedule(
+        db, user, local_date=tomorrow_d, now_utc=tomorrow_anchor, force_rebuild=False
+    )
+    t_blocks = list(tomorrow_plan.get("blocks") or [])
+
+    lines = [
+        f"🌙 <b>Вечернее закрытие дня · {format_date_display(local_today)}</b>",
+        f"• Агент дня: закрыто <b>{len(done_blocks)}/{len(blocks)}</b> блоков · План дня: <b>{len(dp_done)}/{len(dp_rows)}</b> дел.",
+    ]
+    if not student:
+        try:
+            adv = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
+            eaten = adv.get("eaten") or {}
+            targs = adv.get("targets") or {}
+            lines.append(
+                f"• КБЖУ за сегодня: <b>{int(eaten.get('kcal') or 0)}/{int(targs.get('kcal') or 0)} ккал</b> · "
+                f"белок {float(eaten.get('protein_g') or 0):.0f}/{int(targs.get('protein_g') or 0)} г"
+            )
+        except Exception:
+            pass
+
+    if dp_open:
+        tail_preview = ", ".join(html.escape(str(x.get("title") or "")) for x in dp_open[:3])
+        extra = f" и ещё {len(dp_open) - 3}" if len(dp_open) > 3 else ""
+        lines.append(f"• Открытые хвосты ({len(dp_open)}): {tail_preview}{extra} — можно перенести в 1 тап на завтра.")
+    else:
+        lines.append("• Все задачи дня закрыты, хвостов нет 👌")
+
+    if t_blocks:
+        lines.append(f"\n🗓 <b>Черновик на завтра ({format_date_display(tomorrow_d)}):</b>")
+        for tb in t_blocks[:5]:
+            k_icon = KIND_ICONS.get(str(tb.get("block_kind")), "🎯")
+            lines.append(f"  <code>{tb['start_time']}–{tb['end_time']}</code> {k_icon} {html.escape(str(tb['title']))}")
+        if len(t_blocks) > 5:
+            lines.append(f"  … и ещё {len(t_blocks) - 5} блоков в /agent")
+
+    lines.append(f"\n🛏 Ориентир отбоя: <b>{html.escape(sleep_str)}</b>. Спокойного завершения дня!")
+    return {
+        "local_date": local_today,
+        "tomorrow_date": tomorrow_d,
+        "done_blocks": len(done_blocks),
+        "total_blocks": len(blocks),
+        "open_blocks": len(open_blocks),
+        "open_tasks_count": len(dp_open),
+        "tomorrow_blocks": t_blocks,
+        "text_html": "\n".join(lines),
+    }

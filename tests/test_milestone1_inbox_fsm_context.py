@@ -145,7 +145,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
         await nutrition.kbju_confirm_text(msg_yes, fsm_yes, self.db)
         self.assertIsNone(await fsm_yes.get_state())
         self.assertIn("Записала в КБЖУ", msg_yes.answer.await_args.args[0])
-        today_msk = local_date_str(datetime.datetime.utcnow(), "Europe/Moscow")
+        today_msk = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")
 
         fsm_no = _MemFSM(nutrition.MealAddState.confirm.state, {"meal_preview": {"ok": True}})
         msg_no = SimpleNamespace(
@@ -291,7 +291,7 @@ class Milestone1InboxFsmContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Потому что", adv_html)
 
         # context_builder renders meals, reminders, full tomorrow calendar, finance, today's diary
-        snap_now = datetime.datetime.utcnow().replace(hour=9, minute=0, second=0, microsecond=0)
+        snap_now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).replace(hour=9, minute=0, second=0, microsecond=0)
         snap_date = local_date_str(snap_now, "Europe/Moscow")
         await repo.add_meal_log(
             self.db, self.u_id, snap_date, "Тофу-скрэмбл", meal_slot="breakfast", kcal=420
