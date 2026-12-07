@@ -292,7 +292,7 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
 - "rollover_tasks": перенести незавершённые дела/хвосты дня на завтра ("перенеси хвосты на завтра").
 - "shift_bedtime": перенести время отбоя сегодня на час HH:MM (time_hint="HH:MM", например "ложусь в 00:30").
 - "shift_wake": изменить время подъёма/будильника ("завтра подъёмы будут в 6:30", "подъём в 7:00", time_hint="HH:MM") или отметить день без будильника ("завтра без будильника").
-- "task_delete": удалить/убрать конкретную задачу из плана дня ("удали задачу ...", "убери задачу ...").
+- "task_delete": удалить/убрать конкретную задачу из плана дня ("удали задачу ...", "убери задачу ...", или когда пользователь говорит что планы сменились и дело больше не актуально: "планы сменились, пиво не берём", "отмени посылку", "убери из плана ..." — в title укажи ключевые слова отменяемого дела).
 - "reminder_delete": удалить/отменить существующее напоминание ("удали напоминание про ...", "отмени напоминание ...").
 - "expense": денежная трата ("потратил 450 на кофе" -> amount=450, category="кофе", title="Кофе").
 - "diary": мысли, переживания, усталость, самочувствие, события дня без поручения.
@@ -829,8 +829,38 @@ _SHIFT_WAKE_RE = re.compile(
 )
 
 _TASK_DELETE_RE = re.compile(
-    r"(?iu)\b(?:удал[иь]|удалить|убер[иь]|убрать|вычеркн[иь]|отмен[иь])\s+задач[уи]\s+(.+)"
+    r"(?iu)\b(?:удал[иь]|удалить|убер[иь]|убрать|вычеркн[иь]|отмен[иь])\s+"
+    r"(?:(?:из\s+плана\s+)?(?:задач[уи]|дело|пункт)(?:\s+(?:про|о|об))?\s+|из\s+плана\s+)(.+)"
 )
+
+_PLAN_CHANGE_HEAD_RE = re.compile(
+    r"(?iu)(?:планы(?:\s+\S+){0,4}\s+(?:поменял\w*|сменил\w*|изменил\w*)|передумал[аи]?|отбой\s+по)\b"
+)
+
+_PLAN_CHANGE_CANCEL_RE = re.compile(
+    r"(?iu)(?:планы(?:\s+\S+){0,4}\s+(?:поменял\w*|сменил\w*|изменил\w*)|передумал[аи]?|отбой\s+по)\s*[,:—-]?\s*(.+)"
+)
+
+_CANCEL_FILLER_RE = re.compile(
+    r"(?iu)\b(?:мы|я|уже|тогда|пожалуй|кстати|теперь|больше|в\s+плане|из\s+плана|про|насч[её]т|задач[уи]|дело)\b|"
+    r"\b(?:не\s+бер[её]м|не\s+покупаем|не\s+нужно|не\s+надо|не\s+актуальн\w*|отменя(?:ем|ю)|отмен[иь]|убер[иь]|удал[иь])\b"
+)
+
+
+def _extract_task_delete_query(clause: str) -> Optional[str]:
+    text = str(clause or "").strip()
+    m_td = _TASK_DELETE_RE.search(text)
+    if m_td:
+        cleaned = _CANCEL_FILLER_RE.sub(" ", m_td.group(1).strip(" ,.?!\"'«»"))
+        cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip(" ,.?!\"'«»-")
+        return cleaned or m_td.group(1).strip(" ,.?!\"'«»")
+    m_pc = _PLAN_CHANGE_CANCEL_RE.search(text)
+    if m_pc:
+        tail = m_pc.group(1).strip(" ,.?!\"'«»")
+        cleaned = _CANCEL_FILLER_RE.sub(" ", tail)
+        cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip(" ,.?!\"'«»-")
+        return cleaned or None
+    return None
 
 _REMINDER_DELETE_RE = re.compile(
     r"(?iu)\b(?:удал[иь]|удалить|убер[иь]|убрать|отмен[иь]|выключ[иь])\s+напоминан\w*(?:\s+(?:про|о|об))?\s+(.+)"
@@ -1281,8 +1311,7 @@ def _guardrail_single_item(
                 item.category = "no_alarm"
             item.title = f"Подъём в {hhmm}" if hhmm else _capitalize_first(item.title or quote)
     elif kind == "task_delete":
-        m_td = _TASK_DELETE_RE.search(quote)
-        raw_td = (m_td.group(1) if m_td else item.title or quote).strip(" ,.?!\"'«»")
+        raw_td = _extract_task_delete_query(quote) or (item.title or quote).strip(" ,.?!\"'«»")
         item.title = _capitalize_first(raw_td) or _capitalize_first(quote)
     elif kind == "reminder_delete":
         m_rd = _REMINDER_DELETE_RE.search(quote)
@@ -1387,11 +1416,11 @@ def _classify_control_clause(
             )
         ]
 
-    m_tdel = _TASK_DELETE_RE.search(clause)
-    if m_tdel:
+    q_del = _extract_task_delete_query(clause)
+    if q_del:
         return [
             _apply_guardrails(
-                ParsedInboxItem(kind="task_delete", title=m_tdel.group(1).strip(), source_quote=clause),
+                ParsedInboxItem(kind="task_delete", title=q_del, source_quote=clause),
                 now_utc=now_utc,
                 tz_str=tz_str,
             )
@@ -1566,8 +1595,24 @@ def parse_inbox_fallback(
     if not clauses:
         return []
 
+    # Склеиваем короткий заголовок смены планов ("планы у меня сменились") со следующей клаузой ("пиво не берем")
+    merged_clauses: list[str] = []
+    idx = 0
+    while idx < len(clauses):
+        cur_c = clauses[idx]
+        if (
+            idx + 1 < len(clauses)
+            and _PLAN_CHANGE_HEAD_RE.search(cur_c)
+            and not _extract_task_delete_query(cur_c)
+        ):
+            merged_clauses.append(f"{cur_c}, {clauses[idx + 1]}")
+            idx += 2
+            continue
+        merged_clauses.append(cur_c)
+        idx += 1
+
     items: list[ParsedInboxItem] = []
-    for clause in clauses:
+    for clause in merged_clauses:
         items.extend(_classify_single_clause(clause, now_utc, tz_str))
     return _dedupe_items(items)
 

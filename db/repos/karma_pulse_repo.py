@@ -603,19 +603,24 @@ async def find_open_day_plan_item_by_title(
     query: str,
     local_date: str,
 ) -> Optional[Dict[str, Any]]:
-    """Найти незакрытый пункт плана дня за сегодня (или вчера) по названию/основе."""
+    """Найти незакрытый пункт плана дня за сегодня, завтра или последние 7 дней по названию/основам."""
     q_clean, q_stems = _normalize_task_tokens(query)
     if not q_clean and not q_stems:
         return None
 
-    dates_to_check = [local_date]
+    dates_to_check: List[str] = [local_date]
     try:
-        prev_date = (datetime.date.fromisoformat(local_date) - datetime.timedelta(days=1)).isoformat()
-        dates_to_check.append(prev_date)
+        base_d = datetime.date.fromisoformat(local_date)
+        dates_to_check.append((base_d + datetime.timedelta(days=1)).isoformat())
+        for delta in range(1, 8):
+            dates_to_check.append((base_d - datetime.timedelta(days=delta)).isoformat())
     except Exception:
         pass
 
     q_stem_set = set(q_stems)
+    strong_q_stems = {s for s in q_stems if len(s) >= 3}
+    best_partial: Optional[Tuple[int, Dict[str, Any]]] = None
+
     for d in dates_to_check:
         rows = [row_to_dict(r) for r in await list_day_plan_items(conn, user_id, d) if not r["done"]]
         if not rows:
@@ -633,7 +638,7 @@ async def find_open_day_plan_item_by_title(
                 return row
             if q_clean and _haystack_matches_query(title_raw, q_clean):
                 return row
-        # 3. Пересечение основ с учётом возвратных глаголов (Искупаться <-> искупался)
+        # 3. Пересечение основ (subset или сильное частичное совпадение)
         if q_stem_set:
             for row in rows:
                 _, t_stems = _normalize_task_tokens(str(row.get("title") or ""))
@@ -642,4 +647,7 @@ async def find_open_day_plan_item_by_title(
                     continue
                 if q_stem_set.issubset(t_stem_set) or t_stem_set.issubset(q_stem_set):
                     return row
-    return None
+                overlap = len(strong_q_stems & t_stem_set)
+                if overlap >= 1 and (best_partial is None or overlap > best_partial[0]):
+                    best_partial = (overlap, row)
+    return best_partial[1] if best_partial else None

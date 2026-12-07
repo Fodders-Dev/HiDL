@@ -113,6 +113,7 @@ def _allocate_window(
     *,
     preferred_start: Optional[int] = None,
     min_start: Optional[int] = None,
+    max_end: Optional[int] = None,
     prefer_late: bool = False,
 ) -> Optional[Tuple[int, int, List[Tuple[int, int]]]]:
     """Выбрать непересекающееся окно [s, e] заданной длительности."""
@@ -120,12 +121,13 @@ def _allocate_window(
     candidates: List[Tuple[int, Tuple[int, int]]] = []
     for a, b in slots:
         eff_a = max(a, min_start) if min_start is not None else a
-        if b - eff_a < dur:
+        eff_b = min(b, max_end) if max_end is not None else b
+        if eff_b - eff_a < dur:
             continue
         if prefer_late:
-            s = b - dur
+            s = eff_b - dur
         elif preferred_start is not None:
-            s = max(eff_a, min(preferred_start, b - dur))
+            s = max(eff_a, min(preferred_start, eff_b - dur))
         else:
             s = eff_a
         e = s + dur
@@ -239,6 +241,271 @@ def _collect_fixed_events_and_blocks(
     return fixed_drafts, busy_intervals
 
 
+MORNING_ROUTINE_MIN = 45
+
+_WAKE_PREFIX_RE = re.compile(r"(?iu)^(?:проснуться|встать|подъ[её]м)(?:\s+и\s+|\s*[,:—-]\s*)")
+_MORNING_HINT_RE = re.compile(r"(?iu)\b(?:проснуться|с\s+утра|утром|утренн\w*)\b")
+_CLEANING_TASK_RE = re.compile(
+    r"(?iu)\b(?:прибра\w*|убра\w*|бардак\w*|уборк\w*|помыт\w*|пропылесос\w*|разобра\w*\s+хлам\w*)\b"
+)
+_ERRAND_TASK_RE = re.compile(
+    r"(?iu)\b(?:почт\w*|посылк\w*|отправ\w*|сдэк\w*|озон\w*|ozon|вб|wb|wildberries|пвз|"
+    r"магазин\w*|купить|зайти\s+в|аптек\w*|банк\w*|мфц|врач\w*|поликлиник\w*|позвон\w*|созвон\w*|забра\w*\s+заказ\w*)\b"
+)
+_REPAIR_TASK_RE = re.compile(
+    r"(?iu)\b(?:починит\w*|отремонтир\w*|ремонт\w*|заменить\s+(?:кран|смеситель|сифон|прокладк|розетк|выключател|замок)|"
+    r"поменять\s+(?:кран|замок|розетк|лампочк|сифон)|установит\w*\s+(?:полк|кран|фильтр|розетк))\b"
+)
+_QUICK_TASK_RE = re.compile(
+    r"(?iu)\b(?:заказат\w*\s+продукт\w*|накалит\w*\s+орех\w*|оплатит\w*|написат\w*|записат\w*|"
+    r"проверит\w*|ответит\w*|оформит\w*|перевест\w*|забронир\w*)\b"
+)
+
+
+def _capitalize_title(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    return s[0].upper() + s[1:]
+
+
+def _task_age_days(item: Dict[str, Any], target_date: str) -> int:
+    raw = str(item.get("created_at") or "")[:10]
+    if not raw:
+        return 0
+    try:
+        tgt = datetime.date.fromisoformat(str(target_date))
+        created = datetime.date.fromisoformat(raw)
+        return max(0, (tgt - created).days)
+    except Exception:
+        return 0
+
+
+def _sort_and_dedup_open_tasks(
+    open_tasks: Sequence[Dict[str, Any]],
+    target_date: str,
+    *,
+    initial_has_cleaning: bool = False,
+) -> List[Dict[str, Any]]:
+    """Приоритизировать важные и свежие задачи, убрать дубли уборки."""
+    def _sort_key(p: Dict[str, Any]) -> Tuple[int, int, int]:
+        imp = bool(p.get("is_important"))
+        age = _task_age_days(p, target_date)
+        iid = int(p.get("id") or 0)
+        if imp:
+            return (0, -iid, iid)
+        if age <= 2:
+            return (1, -iid, iid)
+        return (2, 0, iid)
+
+    ordered = sorted(open_tasks, key=_sort_key)
+    out: List[Dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    has_cleaning = initial_has_cleaning
+    for item in ordered:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        t_cf = _WAKE_PREFIX_RE.sub("", title).strip().casefold()
+        if t_cf in seen_titles:
+            continue
+        is_clean = bool(_CLEANING_TASK_RE.search(title))
+        if is_clean and has_cleaning:
+            continue
+        if is_clean:
+            has_cleaning = True
+        seen_titles.add(t_cf)
+        out.append(item)
+    return out
+
+
+def _infer_task_plan_offline(
+    item: Dict[str, Any],
+    *,
+    wake_min: int,
+    work_floor: int,
+    sleep_min: int,
+    focus_dur: int,
+) -> Dict[str, Any]:
+    """Детерминированно оценить реалистичное окно, длительность и 1-й шаг для задачи."""
+    orig_title = str(item.get("title") or "Дело из плана").strip()
+    is_morning = bool(_MORNING_HINT_RE.search(orig_title))
+    clean_title = _capitalize_title(_WAKE_PREFIX_RE.sub("", orig_title)) or orig_title
+    is_clean = bool(_CLEANING_TASK_RE.search(orig_title))
+    is_errand = bool(_ERRAND_TASK_RE.search(orig_title))
+    is_repair = bool(_REPAIR_TASK_RE.search(orig_title))
+    is_quick = bool(_QUICK_TASK_RE.search(orig_title))
+
+    if is_repair:
+        return {
+            "title": f"{orig_title} — шаг 1: осмотр и список покупок",
+            "duration_min": 15,
+            "min_start": max(work_floor, 9 * 60),
+            "preferred_start": max(work_floor, 10 * 60),
+            "max_end": min(sleep_min - 90, 19 * 60),
+            "context_note": (
+                "За 10–15 мин осмотри поломку, сфоткай деталь и составь список, что купить/заказать. "
+                "Саму починку ставим после покупки материалов."
+            ),
+            "is_cleaning": False,
+        }
+
+    if is_errand:
+        low = orig_title.casefold()
+        is_multi = any(w in low for w in ("собрать и", "купить и", "посылк"))
+        return {
+            "title": clean_title,
+            "duration_min": 45 if is_multi else 35,
+            "min_start": max(work_floor, 10 * 60),
+            "preferred_start": max(work_floor, 11 * 60),
+            "max_end": min(sleep_min - 60, 20 * 60),
+            "context_note": (
+                "Учтены часы работы магазинов/почты (с 10:00). Сначала проверь список и упаковку дома, "
+                "затем докупи недостающее и отправь."
+            ),
+            "is_cleaning": False,
+        }
+
+    if is_morning:
+        dur = 30 if is_clean else min(40, focus_dur)
+        note = (
+            "Начни сразу после утренних сборов: таймер на 25–30 мин, разбери видимый бардак в 1–2 зонах без перфекционизма."
+            if is_clean
+            else "Утренняя задача поставлена сразу после подъёма и умывания."
+        )
+        return {
+            "title": clean_title,
+            "duration_min": dur,
+            "min_start": work_floor,
+            "preferred_start": work_floor,
+            "max_end": min(sleep_min - 60, max(work_floor + 90, 13 * 60)),
+            "context_note": note,
+            "is_cleaning": is_clean,
+        }
+
+    if is_clean:
+        return {
+            "title": clean_title,
+            "duration_min": 30,
+            "min_start": max(work_floor, 8 * 60),
+            "preferred_start": max(work_floor, 9 * 60),
+            "max_end": min(sleep_min - 60, 21 * 60),
+            "context_note": "Короткий 30-минутный заход с таймером: поверхности, посуда, видимый беспорядок.",
+            "is_cleaning": True,
+        }
+
+    if is_quick:
+        return {
+            "title": clean_title,
+            "duration_min": 15,
+            "min_start": max(work_floor, 9 * 60),
+            "preferred_start": max(work_floor, 10 * 60),
+            "max_end": min(sleep_min - 45, 21 * 60),
+            "context_note": "Короткая 15-минутная задача — удобно закрыть одним быстрым заходом.",
+            "is_cleaning": False,
+        }
+
+    return {
+        "title": clean_title,
+        "duration_min": focus_dur,
+        "min_start": max(work_floor, 9 * 60),
+        "preferred_start": max(work_floor, 10 * 60),
+        "max_end": min(sleep_min - 60, 21 * 60),
+        "context_note": "Выдели первые 10 минут на черновик или первый осязаемый шаг без перфекционизма.",
+        "is_cleaning": False,
+    }
+
+
+async def _plan_tasks_with_llm(
+    client: LLMClient,
+    *,
+    wake_str: str,
+    sleep_str: str,
+    work_floor: int,
+    sleep_min: int,
+    fixed_events_summary: Sequence[str],
+    tasks: Sequence[Dict[str, Any]],
+    offline_map: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Разобрать задачи через LLM (реалистичные шаги, часы работы, длительность) с жёсткой валидацией."""
+    merged = {k: dict(v) for k, v in offline_map.items()}
+    if not tasks or not client.is_configured():
+        return merged
+
+    tasks_payload = [
+        {
+            "id": str(t.get("id") or idx),
+            "title": str(t.get("title") or ""),
+            "age_days": t.get("_age_days", 0),
+        }
+        for idx, t in enumerate(tasks)
+    ]
+    sys_prompt = (
+        "Ты личный продюсер дня HiDL. Для каждой задачи оцени реалистичный первый шаг, длительность и окно времени.\n"
+        "Правила:\n"
+        "1. Дела НЕ ставятся на утренние сборы (до work_floor).\n"
+        "2. Походы в магазин/почту/отправка посылок/звонки/МФЦ — только в рабочие часы (earliest_hhmm >= '10:00', latest_hhmm <= '20:00').\n"
+        "3. Ремонты вроде 'починить ванну/кран', где не куплены материалы, — ставь 15 мин и переформулируй как '<Дело> — шаг 1: осмотр и список покупок'.\n"
+        "4. Фразы вроде 'проснуться и прибраться' очищай от 'проснуться и' и ставь сразу после work_floor.\n"
+        "5. Верни СТРОГО JSON без Markdown:\n"
+        '{"tasks":[{"id":"...","title":"короткое понятное название","duration_min":15,"earliest_hhmm":"09:00","latest_hhmm":"20:00","context_note":"1-2 конкретных первых шага"}]}'
+    )
+    user_prompt = json.dumps(
+        {
+            "wake": wake_str,
+            "work_floor": _from_min(work_floor),
+            "sleep": sleep_str,
+            "fixed_events": list(fixed_events_summary[:10]),
+            "tasks": tasks_payload,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        res = await client.complete_json(sys_prompt, user_prompt, temperature=0.2, max_tokens=550, timeout_sec=8.0)
+    except Exception:
+        return merged
+    if not res.ok or not isinstance(res.data, dict) or not isinstance(res.data.get("tasks"), list):
+        return merged
+
+    for raw_t in res.data["tasks"]:
+        if not isinstance(raw_t, dict):
+            continue
+        tid = str(raw_t.get("id") or "")
+        if tid not in merged:
+            continue
+        base = merged[tid]
+        try:
+            dur = max(15, min(60, int(raw_t.get("duration_min") or base["duration_min"])))
+        except Exception:
+            dur = int(base["duration_min"])
+        new_title = str(raw_t.get("title") or "").strip()[:120]
+        if new_title:
+            # Для ремонтов сохраняем шаг 1 осмотра, чтобы не вернуть слепую 50-мин починку
+            if _REPAIR_TASK_RE.search(base["title"]) and not any(
+                k in new_title.casefold() for k in ("осмотр", "покуп", "список", "шаг 1", "диагност")
+            ):
+                dur = min(dur, 20)
+            else:
+                base["title"] = _capitalize_title(new_title)
+        if _REPAIR_TASK_RE.search(base["title"]) and dur > 25:
+            dur = 20
+        base["duration_min"] = dur
+
+        e_raw = str(raw_t.get("earliest_hhmm") or "").strip()
+        l_raw = str(raw_t.get("latest_hhmm") or "").strip()
+        llm_min = hhmm_to_minutes(e_raw, base["min_start"]) if e_raw else base["min_start"]
+        llm_max = hhmm_to_minutes(l_raw, base["max_end"]) if l_raw else base["max_end"]
+        base["min_start"] = max(work_floor, int(base["min_start"]), llm_min)
+        base["max_end"] = min(sleep_min - 30, int(base["max_end"]), llm_max)
+        if base["max_end"] < base["min_start"] + dur:
+            base["max_end"] = min(sleep_min - 30, max(int(base["max_end"]), base["min_start"] + dur))
+        base["preferred_start"] = max(base["min_start"], int(base["preferred_start"]))
+        note = str(raw_t.get("context_note") or "").strip()[:220]
+        if note:
+            base["context_note"] = note
+    return merged
+
+
 async def _allocate_meal_blocks(
     db,
     uid: int,
@@ -247,6 +514,7 @@ async def _allocate_meal_blocks(
     wake_min: int,
     sleep_min: int,
     active_floor: int,
+    work_floor: int,
     kept_source_keys: set[tuple[str, str]],
     kept_titles_cf: set[str],
     slots: List[Tuple[int, int]],
@@ -254,13 +522,15 @@ async def _allocate_meal_blocks(
 ) -> List[Tuple[int, int]]:
     meal_rows = rows_to_dicts(await repo.list_meal_plans_range(db, uid, target_date, target_date))
     meals_by_slot = {str(r.get("meal_slot") or ""): r for r in meal_rows}
+    eff_floor = max(active_floor, work_floor)
+    breakfast_pref = max(eff_floor, min(8 * 60 + 30, wake_min + 90))
     meal_specs = [
-        ("breakfast", "Завтрак", max(wake_min + 20, 8 * 60 + 30), 25),
-        ("lunch", "Обед", 13 * 60 + 30, 35),
+        ("breakfast", "Завтрак", breakfast_pref, 25),
+        ("lunch", "Обед", max(eff_floor, 13 * 60 + 30), 35),
         ("dinner", "Ужин", min(sleep_min - 90, 19 * 60 + 30), 40),
     ]
     for slot_key, default_name, pref_m, dur in meal_specs:
-        if pref_m + 30 < active_floor:
+        if pref_m + 30 < eff_floor:
             continue
         m_row = meals_by_slot.get(slot_key)
         if m_row and m_row.get("status") == "cooked":
@@ -272,7 +542,7 @@ async def _allocate_meal_blocks(
         block_title = f"{default_name}: {dish_title}" if dish_title else f"{default_name} (подбор под холодильник)"
         if block_title.casefold() in kept_titles_cf:
             continue
-        alloc = _allocate_window(slots, dur, preferred_start=pref_m, min_start=active_floor)
+        alloc = _allocate_window(slots, dur, preferred_start=pref_m, min_start=eff_floor)
         if alloc:
             s_m, e_m, slots = alloc
             planned_drafts.append(
@@ -297,16 +567,24 @@ async def _allocate_wellness_and_hobby_blocks(
     profile: Dict[str, Any],
     sleep_min: int,
     active_floor: int,
+    work_floor: int,
     kept_blocks: Sequence[Dict[str, Any]],
     slots: List[Tuple[int, int]],
     planned_drafts: List[Dict[str, Any]],
 ) -> List[Tuple[int, int]]:
     kept_kinds = {str(b.get("block_kind")) for b in kept_blocks}
+    eff_floor = max(active_floor, work_floor)
 
     # Вечерний отдых / восстановление (гарантируем перед сном)
     rest_dur = min(30, int(profile.get("rest_block_min") or 20))
     if "rest" not in kept_kinds:
-        alloc_rest = _allocate_window(slots, rest_dur, preferred_start=sleep_min - rest_dur - 15, prefer_late=True)
+        alloc_rest = _allocate_window(
+            slots,
+            rest_dur,
+            preferred_start=sleep_min - rest_dur - 15,
+            min_start=eff_floor,
+            prefer_late=True,
+        )
         if alloc_rest:
             s_m, e_m, slots = alloc_rest
             planned_drafts.append(
@@ -327,9 +605,14 @@ async def _allocate_wellness_and_hobby_blocks(
         pace = str(profile.get("pace") or "balanced")
         w_dur = 20 if pace == "calm" else 30
         w_title = "Короткая разминка 15м" if pace == "calm" else "Домашняя тренировка / прогулка 30м"
-        alloc_w = _allocate_window(slots, w_dur, preferred_start=min(sleep_min - 150, max(active_floor, 17 * 60 + 30)))
+        alloc_w = _allocate_window(
+            slots,
+            w_dur,
+            preferred_start=min(sleep_min - 150, max(eff_floor, 17 * 60 + 30)),
+            min_start=eff_floor,
+        )
         if not alloc_w:
-            alloc_w = _allocate_window(slots, 15, min_start=active_floor)
+            alloc_w = _allocate_window(slots, 15, min_start=eff_floor)
         if alloc_w:
             s_m, e_m, slots = alloc_w
             planned_drafts.append(
@@ -350,9 +633,14 @@ async def _allocate_wellness_and_hobby_blocks(
     hobby_name = hobbies[hobby_idx]
     if "leisure" not in kept_kinds:
         leisure_dur = 45 if str(profile.get("pace")) != "intense" else 30
-        alloc_l = _allocate_window(slots, leisure_dur, preferred_start=min(sleep_min - 90, 20 * 60 + 15))
+        alloc_l = _allocate_window(
+            slots,
+            leisure_dur,
+            preferred_start=min(sleep_min - 90, 20 * 60 + 15),
+            min_start=eff_floor,
+        )
         if not alloc_l:
-            alloc_l = _allocate_window(slots, 25, prefer_late=True)
+            alloc_l = _allocate_window(slots, 25, min_start=eff_floor, prefer_late=True)
         if alloc_l:
             s_m, e_m, slots = alloc_l
             planned_drafts.append(
@@ -369,58 +657,203 @@ async def _allocate_wellness_and_hobby_blocks(
     return slots
 
 
+def _needs_schedule_auto_sync(
+    existing: Sequence[Dict[str, Any]],
+    open_tasks: Sequence[Dict[str, Any]],
+    *,
+    target_date: str,
+    student: bool,
+    pace: str,
+) -> bool:
+    """Проверить, устарели ли кэшированные `planned`-блоки относительно Плана дня и режима."""
+    open_ids = {str(t.get("id") or "") for t in open_tasks if t.get("id") is not None}
+    planned_task_ids: set[str] = set()
+    kept_or_planned_task_ids: set[str] = set()
+
+    for b in existing:
+        st_type = str(b.get("source_type") or "")
+        st_id = str(b.get("source_id") or "")
+        status = str(b.get("status") or "planned")
+        if st_type == "focus_prompt" and not student and status == "planned":
+            return True
+        if st_type == "day_plan_item" and st_id:
+            kept_or_planned_task_ids.add(st_id)
+            if status == "planned":
+                planned_task_ids.add(st_id)
+                if st_id not in open_ids:
+                    return True
+
+    task_limit = 2 if pace == "calm" else (4 if pace == "intense" else 3)
+    cur_task_blocks = sum(
+        1 for b in existing if b.get("source_type") == "day_plan_item" or (student and b.get("block_kind") == "task")
+    )
+    if cur_task_blocks < task_limit:
+        for t in open_tasks:
+            tid = str(t.get("id") or "")
+            if not tid or tid in kept_or_planned_task_ids:
+                continue
+            if t.get("is_important") or _task_age_days(t, target_date) <= 2:
+                return True
+    return False
+
+
+async def invalidate_planned_day_blocks(db, user_id: int, plan_date: str) -> int:
+    """Сбросить незакрытые `planned`-блоки дня при изменении задач, чтобы /agent пересобрал график."""
+    return await repo.delete_planned_agent_blocks(db, int(user_id), str(plan_date))
+
+
+async def sync_removed_day_plan_item(db, user_id: int, item_id: int, plan_date: str) -> int:
+    """Убрать удалённую/отменённую задачу из Агента дня и сбросить `planned`-блоки на дату."""
+    removed = await repo.delete_planned_agent_blocks_by_source(
+        db, int(user_id), str(plan_date), "day_plan_item", str(item_id)
+    )
+    invalidated = await repo.delete_planned_agent_blocks(db, int(user_id), str(plan_date))
+    return removed + invalidated
+
+
 async def _allocate_plan_and_chore_blocks(
     db,
     uid: int,
     target_date: str,
     *,
+    today_str: str,
+    wake_str: str,
+    sleep_str: str,
+    wake_min: int,
+    sleep_min: int,
     student: bool,
     profile: Dict[str, Any],
     active_floor: int,
+    work_floor: int,
     kept_blocks: Sequence[Dict[str, Any]],
     kept_source_keys: set[tuple[str, str]],
+    fixed_events_summary: Sequence[str],
     slots: List[Tuple[int, int]],
     planned_drafts: List[Dict[str, Any]],
+    preview_extra_tasks: Optional[Sequence[Dict[str, Any]]] = None,
+    use_llm: bool = True,
+    llm_client_instance: Optional[LLMClient] = None,
 ) -> List[Tuple[int, int]]:
-    # Главные задачи дня (day_plan_items, важные первыми)
-    await repo.sync_overdue_day_plan_items(db, uid, target_date)
+    # Подтягиваем просроченные дела ТОЛЬКО для сегодня/прошлого — никогда не крадём дела в будущий черновик!
+    if target_date <= today_str:
+        await repo.sync_overdue_day_plan_items(db, uid, target_date)
     plan_items = rows_to_dicts(await repo.list_day_plan_items(db, uid, target_date))
-    open_tasks = [p for p in plan_items if not p.get("done")]
-    open_tasks.sort(key=lambda p: (0 if p.get("is_important") else 1, int(p.get("id") or 0)))
+    if target_date > today_str and preview_extra_tasks:
+        seen_ids = {int(p.get("id") or 0) for p in plan_items if p.get("id")}
+        seen_titles = {str(p.get("title") or "").strip().casefold() for p in plan_items}
+        for extra in preview_extra_tasks:
+            ex_d = dict(extra)
+            eid = int(ex_d.get("id") or 0)
+            et = str(ex_d.get("title") or "").strip().casefold()
+            if (eid and eid in seen_ids) or (et and et in seen_titles):
+                continue
+            if eid:
+                seen_ids.add(eid)
+            if et:
+                seen_titles.add(et)
+            plan_items.append(ex_d)
+
+    open_raw = [p for p in plan_items if not p.get("done")]
+    kept_has_cleaning = any(
+        _CLEANING_TASK_RE.search(str(b.get("title") or ""))
+        for b in kept_blocks
+        if b.get("block_kind") in {"task", "chore"}
+    )
+    open_tasks = _sort_and_dedup_open_tasks(
+        open_raw, target_date, initial_has_cleaning=kept_has_cleaning
+    )
 
     pace = str(profile.get("pace") or "balanced")
     focus_dur = 40 if pace == "calm" else (60 if pace == "intense" else int(profile.get("focus_block_min") or 50))
     task_limit = 2 if pace == "calm" else (4 if pace == "intense" else 3)
 
-    placed_tasks = 0
+    candidates: List[Dict[str, Any]] = []
     for item in open_tasks:
-        if placed_tasks >= task_limit:
+        if len(candidates) >= task_limit:
             break
         iid = str(item.get("id") or "")
         if ("day_plan_item", iid) in kept_source_keys:
             continue
-        alloc_t = _allocate_window(slots, focus_dur, min_start=active_floor)
-        if not alloc_t:
-            alloc_t = _allocate_window(slots, 25, min_start=active_floor)
-        if not alloc_t:
-            break
-        s_m, e_m, slots = alloc_t
-        planned_drafts.append(
-            {
-                "start_time": _from_min(s_m),
-                "end_time": _from_min(e_m),
-                "duration_min": e_m - s_m,
-                "block_kind": "task",
-                "title": str(item.get("title") or "Дело из плана"),
-                "source_type": "day_plan_item",
-                "source_id": iid,
-            }
+        item_copy = dict(item)
+        item_copy["_age_days"] = _task_age_days(item, target_date)
+        candidates.append(item_copy)
+
+    offline_plans: Dict[str, Dict[str, Any]] = {}
+    for idx, item in enumerate(candidates):
+        key = str(item.get("id") or idx)
+        offline_plans[key] = _infer_task_plan_offline(
+            item,
+            wake_min=wake_min,
+            work_floor=work_floor,
+            sleep_min=sleep_min,
+            focus_dur=focus_dur,
         )
+
+    final_plans = offline_plans
+    client = llm_client_instance or default_llm_client
+    if use_llm and candidates and client.is_configured():
+        final_plans = await _plan_tasks_with_llm(
+            client,
+            wake_str=wake_str,
+            sleep_str=sleep_str,
+            work_floor=work_floor,
+            sleep_min=sleep_min,
+            fixed_events_summary=fixed_events_summary,
+            tasks=candidates,
+            offline_map=offline_plans,
+        )
+
+    eff_floor = max(active_floor, work_floor)
+    placed_tasks = 0
+    placed_cleaning = kept_has_cleaning
+    for idx, item in enumerate(candidates):
+        iid = str(item.get("id") or "")
+        key = iid or str(idx)
+        spec = final_plans.get(key) or _infer_task_plan_offline(
+            item, wake_min=wake_min, work_floor=eff_floor, sleep_min=sleep_min, focus_dur=focus_dur
+        )
+        dur = max(15, min(60, int(spec.get("duration_min") or focus_dur)))
+        min_s = max(eff_floor, int(spec.get("min_start") or eff_floor))
+        pref_s = max(min_s, int(spec.get("preferred_start") or min_s))
+        max_e = spec.get("max_end")
+        if max_e is not None:
+            max_e = min(sleep_min - 25, int(max_e))
+            if max_e < min_s + 15:
+                max_e = None
+
+        alloc_t = _allocate_window(slots, dur, preferred_start=pref_s, min_start=min_s, max_end=max_e)
+        if not alloc_t and max_e is not None:
+            alloc_t = _allocate_window(slots, min(dur, 25), preferred_start=pref_s, min_start=min_s, max_end=max_e)
+        if not alloc_t:
+            alloc_t = _allocate_window(slots, min(dur, 25), min_start=min_s)
+        if not alloc_t:
+            continue
+
+        s_m, e_m, slots = alloc_t
+        note = str(spec.get("context_note") or "").strip()
+        block_title = str(spec.get("title") or item.get("title") or "Дело из плана").strip()
+        if spec.get("is_cleaning") or _CLEANING_TASK_RE.search(block_title):
+            placed_cleaning = True
+        draft: Dict[str, Any] = {
+            "start_time": _from_min(s_m),
+            "end_time": _from_min(e_m),
+            "duration_min": e_m - s_m,
+            "block_kind": "task",
+            "title": block_title,
+            "source_type": "day_plan_item",
+            "source_id": iid,
+        }
+        if note:
+            draft["playbook"] = {"context_note": note}
+        planned_drafts.append(draft)
         placed_tasks += 1
 
-    # Если открытых дел нет, добавим один фокус-слот (учёба для student или главный шаг дня)
-    if placed_tasks == 0 and not any(b.get("block_kind") == "task" for b in kept_blocks):
-        alloc_f = _allocate_window(slots, min(45, focus_dur), min_start=active_floor)
+    # Пустой фокус-блок ставим ТОЛЬКО в режиме student; взрослому без задач выдуманный «Фокус-блок» не нужен
+    if student and placed_tasks == 0 and not any(b.get("block_kind") == "task" for b in kept_blocks):
+        st_min = max(eff_floor, 9 * 60)
+        alloc_f = _allocate_window(slots, min(45, focus_dur), min_start=st_min)
+        if not alloc_f:
+            alloc_f = _allocate_window(slots, min(45, focus_dur), min_start=eff_floor)
         if alloc_f:
             s_m, e_m, slots = alloc_f
             planned_drafts.append(
@@ -429,21 +862,24 @@ async def _allocate_plan_and_chore_blocks(
                     "end_time": _from_min(e_m),
                     "duration_min": e_m - s_m,
                     "block_kind": "task",
-                    "title": "Фокус-сессия: учёба и задания Desk" if student else "Фокус-блок: 1 главное дело дня",
-                    "source_type": "desk" if student else "focus_prompt",
+                    "title": "Фокус-сессия: учёба и задания Desk",
+                    "source_type": "desk",
                     "source_id": "",
                 }
             )
 
-    # Бытовое регулярное дело (1 короткий слот для взрослого профиля)
-    if not student and not any(b.get("block_kind") == "chore" for b in kept_blocks):
+    # Бытовое регулярное дело (не дублируем, если в плане уже есть уборка, и не ставим в 07:15 раньше 09:00)
+    if not student and not placed_cleaning and not any(b.get("block_kind") == "chore" for b in kept_blocks):
         await repo.ensure_regular_tasks(db, uid, target_date)
         reg_due = await repo.list_regular_tasks(db, uid, due_only=True, local_date=target_date, due_in_days=1)
+        chore_min = max(eff_floor, 9 * 60)
         for rt in reg_due[:1]:
             rid = str(rt.get("id") or "")
             if ("regular_task", rid) in kept_source_keys:
                 continue
-            alloc_c = _allocate_window(slots, 20, min_start=active_floor)
+            alloc_c = _allocate_window(slots, 20, preferred_start=chore_min, min_start=chore_min)
+            if not alloc_c:
+                alloc_c = _allocate_window(slots, 20, min_start=eff_floor)
             if alloc_c:
                 s_m, e_m, slots = alloc_c
                 planned_drafts.append(
@@ -468,6 +904,9 @@ async def build_day_schedule(
     now_utc: Optional[datetime.datetime] = None,
     force_rebuild: bool = False,
     preserve_done: bool = True,
+    preview_extra_tasks: Optional[Sequence[Dict[str, Any]]] = None,
+    use_llm: bool = True,
+    llm_client_instance: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
     """Собрать или вернуть актуальный тайм-блокированный график дня пользователя."""
     user = dict(user)
@@ -481,12 +920,31 @@ async def build_day_schedule(
     profile = await repo.get_or_create_agent_profile(db, uid)
     existing = await repo.list_agent_blocks(db, uid, target_date)
     if existing and not force_rebuild:
-        return {
-            "plan_date": target_date,
-            "profile": profile,
-            "blocks": existing,
-            "rebuilt": False,
-        }
+        if target_date <= today_str:
+            await repo.sync_overdue_day_plan_items(db, uid, target_date)
+        cur_items = rows_to_dicts(await repo.list_day_plan_items(db, uid, target_date))
+        if target_date > today_str and preview_extra_tasks:
+            seen_ids = {int(p.get("id") or 0) for p in cur_items if p.get("id")}
+            for extra in preview_extra_tasks:
+                ex_d = dict(extra)
+                if not ex_d.get("id") or int(ex_d["id"]) not in seen_ids:
+                    cur_items.append(ex_d)
+        cur_open = [p for p in cur_items if not p.get("done")]
+        if not _needs_schedule_auto_sync(
+            existing,
+            cur_open,
+            target_date=target_date,
+            student=student,
+            pace=str(profile.get("pace") or "balanced"),
+        ):
+            return {
+                "plan_date": target_date,
+                "profile": profile,
+                "blocks": existing,
+                "rebuilt": False,
+            }
+        force_rebuild = True
+        preserve_done = True
 
     wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, target_date)
     wake_min = hhmm_to_minutes(wake_str, 8 * 60)
@@ -498,6 +956,10 @@ async def build_day_schedule(
     active_floor = max(wake_min, _round_up_5(now_min)) if (force_rebuild and preserve_done and target_date == today_str) else wake_min
     if sleep_min - active_floor < 45:
         active_floor = max(wake_min, sleep_min - 90)
+
+    work_floor = max(active_floor, wake_min + MORNING_ROUTINE_MIN)
+    if sleep_min - work_floor < 45:
+        work_floor = max(active_floor, sleep_min - 45)
 
     kept_blocks: List[Dict[str, Any]] = []
     if preserve_done:
@@ -525,6 +987,38 @@ async def build_day_schedule(
     slots = _free_windows(active_floor, sleep_min, busy_intervals)
     planned_drafts: List[Dict[str, Any]] = list(fixed_drafts)
 
+    # Утренний буфер сборов (подъём, умыться, зубы) — дела не лезут поверх пробуждения
+    kept_kinds = {str(b.get("block_kind") or "") for b in kept_blocks}
+    if "routine" not in kept_kinds and active_floor <= wake_min + 20 and sleep_min - wake_min >= 90:
+        alloc_r = _allocate_window(
+            slots,
+            MORNING_ROUTINE_MIN,
+            preferred_start=wake_min,
+            min_start=wake_min,
+            max_end=wake_min + MORNING_ROUTINE_MIN + 20,
+        )
+        if not alloc_r:
+            alloc_r = _allocate_window(
+                slots, 25, preferred_start=wake_min, min_start=wake_min, max_end=wake_min + MORNING_ROUTINE_MIN
+            )
+        if alloc_r:
+            s_r, e_r, slots = alloc_r
+            work_floor = max(work_floor, e_r)
+            planned_drafts.append(
+                {
+                    "start_time": _from_min(s_r),
+                    "end_time": _from_min(e_r),
+                    "duration_min": e_r - s_r,
+                    "block_kind": "routine",
+                    "title": "Подъём, умыться и спокойно проснуться",
+                    "source_type": "morning_routine",
+                    "source_id": "",
+                    "playbook": {
+                        "context_note": f"Без спешки умойся, почисти зубы, выпей воды и соберись — дела начнутся после {_from_min(e_r)}."
+                    },
+                }
+            )
+
     if not student:
         slots = await _allocate_meal_blocks(
             db,
@@ -533,6 +1027,7 @@ async def build_day_schedule(
             wake_min=wake_min,
             sleep_min=sleep_min,
             active_floor=active_floor,
+            work_floor=work_floor,
             kept_source_keys=kept_source_keys,
             kept_titles_cf=kept_titles_cf,
             slots=slots,
@@ -546,22 +1041,34 @@ async def build_day_schedule(
         profile=profile,
         sleep_min=sleep_min,
         active_floor=active_floor,
+        work_floor=work_floor,
         kept_blocks=kept_blocks,
         slots=slots,
         planned_drafts=planned_drafts,
     )
 
+    fixed_summary = [f"{b['start_time']}–{b['end_time']} {b['title']}" for b in fixed_drafts]
     await _allocate_plan_and_chore_blocks(
         db,
         uid,
         target_date,
+        today_str=today_str,
+        wake_str=wake_str,
+        sleep_str=sleep_str,
+        wake_min=wake_min,
+        sleep_min=sleep_min,
         student=student,
         profile=profile,
         active_floor=active_floor,
+        work_floor=work_floor,
         kept_blocks=kept_blocks,
         kept_source_keys=kept_source_keys,
+        fixed_events_summary=fixed_summary,
         slots=slots,
         planned_drafts=planned_drafts,
+        preview_extra_tasks=preview_extra_tasks,
+        use_llm=use_llm,
+        llm_client_instance=llm_client_instance,
     )
 
     planned_drafts.sort(key=lambda b: (b["start_time"], b["end_time"]))
@@ -763,12 +1270,29 @@ def _build_offline_playbook(
             "cta_payload": "",
         }
 
+    if kind == "routine":
+        note = str((block.get("playbook") or {}).get("context_note") or "").strip()
+        return {
+            "start_step": note or "Умойся, почисти зубы, выпей стакан воды и дай себе спокойно проснуться без телефона.",
+            "steps": [
+                "Стакан воды и умывание без лент новостей.",
+                "Чистка зубов и базовые сборы без параллельного разбора дел.",
+                "Быстро взгляни на первый рабочий блок в /agent после подъёма.",
+            ],
+            "watch_out": "Не открывай рабочие задачи и тяжёлые переписки в первые 30–40 минут после пробуждения.",
+            "done_criteria": "Спокойно проснулся, умылся и готов к первому блоку дня.",
+            "action_hint": "После этого блока начнутся дела из твоего плана.",
+            "cta_type": "none",
+            "cta_payload": "",
+        }
+
     # Default: task (дело из плана / фокус-работа / учёба)
+    note = str((block.get("playbook") or {}).get("context_note") or "").strip()
     steps = antiparalysis_service.suggest_unstick_steps(title)
     return {
-        "start_step": steps[0],
+        "start_step": note or steps[0],
         "steps": [
-            steps[0],
+            note or steps[0],
             f"Работай одним куском {min(dur, 45)} минут без переключения на мессенджеры и почту.",
             steps[1] if len(steps) > 1 else "Закрой один проверяемый результат (черновик, отправку, фиксацию).",
             "Сделай короткую самопроверку и перенеси остаток (если он остался) на следующий слот.",
@@ -792,6 +1316,7 @@ async def get_or_build_playbook(
     """Получить (или сгенерировать и закешировать) пошаговый плейбук блока."""
     uid = int(user["id"])
     existing_pb = dict(block.get("playbook") or {})
+    context_note = str(existing_pb.get("context_note") or "").strip()
     if existing_pb.get("start_step") and existing_pb.get("steps") and not refresh:
         return existing_pb
 
@@ -807,6 +1332,8 @@ async def get_or_build_playbook(
         pantry_names = [str(p.get("name") or "") for p in pantry_rows if p.get("name")]
 
     pb = _build_offline_playbook(user, block, recipe=recipe, pantry_names=pantry_names)
+    if context_note:
+        pb["context_note"] = context_note
 
     client = llm_client_instance or default_llm_client
     should_enrich = kind in {"task", "chore", "leisure", "culture"}
@@ -815,8 +1342,9 @@ async def get_or_build_playbook(
             f"Блок расписания: {block.get('start_time')}–{block.get('end_time')} ({block.get('duration_min')} мин)\n"
             f"Тип: {KIND_LABELS.get(kind, kind)}\n"
             f"Название: {block.get('title')}\n"
-            f"Составь конкретный план как персональный продюсер: с чего вкатиться за 2 минуты, "
-            f"3–4 точных шага до 100% результата, на что обратить внимание и критерий готово."
+            + (f"Контекст продюсера: {context_note}\n" if context_note else "")
+            + "Составь конкретный план как персональный продюсер: с чего вкатиться за 2 минуты, "
+            "3–4 точных шага до 100% результата, на что обратить внимание и критерий готово."
         )
         sys_prompt = (
             "Ты персональный продюсер дня. Верни СТРОГО JSON:\n"
@@ -1377,10 +1905,14 @@ async def build_evening_review(
 
     _, sleep_str, _ = pulse_service.get_effective_schedule(user, local_today)
 
-    # Черновик графика на завтра
-    tomorrow_anchor = datetime.datetime.fromisoformat(f"{tomorrow_d}T06:00:00")
+    # Черновик графика на завтра (read-only превью: НЕ переносит сегодняшние day_plan_items на завтра в БД)
     tomorrow_plan = await build_day_schedule(
-        db, user, local_date=tomorrow_d, now_utc=tomorrow_anchor, force_rebuild=False
+        db,
+        user,
+        local_date=tomorrow_d,
+        now_utc=now,
+        force_rebuild=False,
+        preview_extra_tasks=dp_open,
     )
     t_blocks = list(tomorrow_plan.get("blocks") or [])
 

@@ -436,6 +436,8 @@ from db.repos.day_agent_repo import (  # noqa: F401
     AGENT_PACES,
     create_agent_block,
     delete_agent_block,
+    delete_planned_agent_blocks,
+    delete_planned_agent_blocks_by_source,
     get_agent_block,
     get_or_create_agent_profile,
     list_agent_blocks,

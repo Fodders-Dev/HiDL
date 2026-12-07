@@ -10,6 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
+from services import day_agent_service
 from utils.time import local_date_str, utc_now
 from utils.sender import safe_edit
 from utils.user import ensure_user
@@ -279,6 +280,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             tags=["backlog"],
         )
         await repo.delete_day_plan_item(db, user["id"], item_id)
+        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
         items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
         text, kb = _render_day_plan_list_view(items, page=0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
@@ -365,6 +367,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         
         item = next((it for it in items if it.get("id") == item_id), None)
         await repo.mark_day_plan_item_done(db, item_id, True)
+        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
         # важные дела дают больше очков
         base_points = 3 if item and item.get("is_important") else 1
         await repo.add_points(db, user["id"], base_points, local_date=local_date)
@@ -392,6 +395,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             await callback.answer()
             return
         await repo.delete_day_plan_item(db, user["id"], item_id)
+        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
         items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
         text, kb = _render_day_plan_list_view(items, page=0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
@@ -458,6 +462,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             title=title_s[:80],
         )
         await repo.delete_day_plan_item(db, int(user["id"]), item_id)
+        await day_agent_service.sync_removed_day_plan_item(db, int(user["id"]), item_id, local_date)
         await safe_edit(
             callback.message,
             f"⏳ Перенесла «{html.escape(title_s)}» в Идеи на потом — голова свободна!",
@@ -481,6 +486,7 @@ async def day_plan_morning_add(message: types.Message, state: FSMContext, db) ->
     now_utc = utc_now()
     local_date = local_date_str(now_utc, user["timezone"])
     await repo.add_day_plan_item(db, user["id"], local_date, text, category="misc", is_important=False)
+    await day_agent_service.invalidate_planned_day_blocks(db, user["id"], local_date)
     await state.clear()
     await message.answer(
         f"Добавила в план на сегодня: {text}.",
@@ -501,6 +507,7 @@ async def day_plan_rename_item_msg(message: types.Message, state: FSMContext, db
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
     await repo.update_day_plan_item_title(db, int(user["id"]), item_id, new_title)
     local_date = local_date_str(utc_now(), user["timezone"])
+    await day_agent_service.invalidate_planned_day_blocks(db, int(user["id"]), local_date)
     items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
     text, kb = _render_day_plan_list_view(items, page=0)
     await message.answer(f"✏️ Переименовала задачу.\n\n{text}", reply_markup=kb, parse_mode="HTML")

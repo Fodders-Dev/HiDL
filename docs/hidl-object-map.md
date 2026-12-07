@@ -506,3 +506,14 @@ flowchart LR
 4. **Трек D — Живой цикл дня и недели:**
    - **Чат-правка Агента дня + живая афиша:** поддержка текстовых команд («сдвинь дела после 15:00 на час», «убери уборку, поставь отдых», «добавь прогулку в 18:00 на 30 мин») и живой веб-поиск афиши (`search_web_json` / `web_search_fn`) с детерминированным офлайн-фолбэком.
    - **Вечерний чек-аут (`/evening`) и итоги недели (`/week`):** поля `last_evening_review_date` и `last_weekly_review_week` в `agent_profiles`, команда `/evening` + кнопки `🌙 Итог дня` / `🗓 На завтра` и перенос невыполненного с проактивным предсонным окном в `_tick_day_agent`; `services/weekly_review_service.py` + `/week` + `stats:week` + воскресный тик `_tick_weekly_review` (в режиме `student` скрыты траты и КБЖУ).
+
+---
+
+## 14. Спринт 21 — Умный продюсер дня v2 и защита от утаскивания задач
+
+> **Статус:** **Реализовано (Спринт 21)** — `services/day_agent_service.py`, `handlers/day_agent.py`, `handlers/day_plan.py`, `services/inbox_parser.py`, `services/inbox_service.py`, `db/repos/day_agent_repo.py`, `db/repos/karma_pulse_repo.py`, `db/repositories.py`; тесты `tests/test_sprint21_smart_day_agent.py`.
+
+1. **Изоляция предпросмотра завтра (`build_evening_review`):** `sync_overdue_day_plan_items` выполняется строго при `target_date <= today_str`; предпросмотр завтра в `/evening` передаёт `preview_extra_tasks` в памяти без переноса `day_plan_items` из сегодняшнего дня в БД.
+2. **Утренний буфер сборов (`MORNING_ROUTINE_MIN = 45`) и отказ от фейкового фокус-блока:** первые 45 мин после подъёма резервируются под `routine` (`Подъём, умыться и спокойно проснуться`), задачи/быт/еда начинаются не раньше `work_floor`, а взрослый профиль без задач не получает искусственный `focus_prompt`.
+3. **Приоритизация, дедупликация и реалистичность:** важные и свежие задачи (`<= 2 дн.`) идут первыми с дедупликацией дублей уборки; поручения вне дома/почта ставятся в рабочие часы (`10:00–20:00`), ремонты без материалов разбиваются на 15-мин шаг «осмотр и список покупок», быстрые дела занимают 15 мин; LLM-продюсер `_plan_tasks_with_llm` работает поверх жёстких временных рамок и пробрасывает `context_note` в `/agent` и плейбуки.
+4. **Естественная отмена задач в чате и авто-синхронизация:** `inbox_parser` распознаёт «планы сменились, … не берём», `find_open_day_plan_item_by_title` ищет по основам за `[today, tomorrow, -7d]`, а `sync_removed_day_plan_item` / `invalidate_planned_day_blocks` сразу обновляют `agent_day_blocks`.

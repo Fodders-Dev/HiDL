@@ -391,3 +391,37 @@ async def replace_planned_agent_blocks(
         )
     await conn.commit()
     return await list_agent_blocks(conn, uid, pdate)
+
+
+async def delete_planned_agent_blocks(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    plan_date: str,
+) -> int:
+    """Удалить незакрытые (`planned`/`skipped`) блоки на дату, сохраняя `done`/`in_progress`."""
+    cur = await conn.execute(
+        "DELETE FROM agent_day_blocks WHERE user_id = ? AND plan_date = ? AND status IN ('planned', 'skipped')",
+        (int(user_id), str(plan_date)),
+    )
+    await conn.commit()
+    return int(cur.rowcount or 0)
+
+
+async def delete_planned_agent_blocks_by_source(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    plan_date: str,
+    source_type: str,
+    source_id: str,
+) -> int:
+    """Удалить незакрытые блоки конкретного источника (напр. `day_plan_item`) на дату."""
+    cur = await conn.execute(
+        """
+        DELETE FROM agent_day_blocks
+        WHERE user_id = ? AND plan_date = ? AND source_type = ? AND source_id = ?
+          AND status IN ('planned', 'skipped')
+        """,
+        (int(user_id), str(plan_date), str(source_type or ""), str(source_id or "")),
+    )
+    await conn.commit()
+    return int(cur.rowcount or 0)

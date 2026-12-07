@@ -227,4 +227,10 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **MCP 2.0 (`mcp_server/tools.py`):** добавлены инструменты `hidl_get_day_agent`, `hidl_manage_day_agent`, `hidl_suggest_culture`, `hidl_get_wardrobe`, `hidl_get_life_vault`, `hidl_add_life_vault_item` с изоляцией `owner_id == user_id` и принудительным `scope='personal'` для `health_doc`.
 - **Живой цикл дня/недели:** чат-управление блоками Агента дня (`inbox_parser`/`inbox_service`), живой веб-поиск культурной афиши в `day_agent_service.suggest_cultural_events` с офлайн-фолбэком, вечерний ритуал `/evening` (итог дня, перенос хвостов, предпросмотр завтра) + проактивный тик перед сном в `_tick_day_agent`, а также 7-дневный обзор `/week` (`services/weekly_review_service.py`, `handlers/stats.py`) с воскресным тиком `_tick_weekly_review` (учёт режима `student`).
 
+## Умный продюсер дня v2 и синхронизация Плана дня (Спринт 21)
+
+- **Read-only черновик завтра (`build_evening_review` -> `build_day_schedule`):** `sync_overdue_day_plan_items` вызывается только при `target_date <= today_str`, поэтому предпросмотр `/evening` не переносит незакрытые задачи на завтра в SQLite.
+- **Утренний буфер `routine` (`45` мин) и умное планирование (`services/day_agent_service.py`):** первые 45 мин после подъёма защищены от задач и уборки; для взрослого без дел убран фейковый `Фокус-блок`; свежие и важные дела ставятся выше старых хвостов и дедуплицируются по уборке; выездные поручения/почта ограничиваются `10:00–20:00`, ремонты превращаются в 15-мин шаг «осмотр и список покупок», быстрые дела занимают 15 мин; LLM-разбор `_plan_tasks_with_llm` уточняет формулировки и `context_note` в границах детерминированных ограничений.
+- **Синхронизация и отмена в чате (`inbox_parser`, `inbox_service`, `day_plan`, `day_agent_repo`):** фразы вида «планы сменились, … не берём» удаляют задачу по пересечению основ (`find_open_day_plan_item_by_title` на горизонте `[today, tomorrow, -7d]`) и сбрасывают устаревшие `planned`-блоки (`delete_planned_agent_blocks`, `delete_planned_agent_blocks_by_source`, авто-синк `_needs_schedule_auto_sync`).
+
 

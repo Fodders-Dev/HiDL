@@ -17,6 +17,8 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import day_agent_service as svc
 from utils.menu_match import match_menu_label
+from utils.profile import is_student_mode
+from utils.rows import rows_to_dicts
 from utils.sender import safe_edit
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
@@ -104,6 +106,9 @@ async def render_agent_hub(
             f"\n🔥 <b>Сейчас в фокусе ({_esc(active_blk['start_time'])}–{_esc(active_blk['end_time'])}, {st_lbl}):</b>\n"
             f"{a_icon} <b>{_esc(active_blk['title'])}</b>"
         )
+        ctx_note = str((active_blk.get("playbook") or {}).get("context_note") or "").strip()
+        if ctx_note:
+            lines.append(f"<i>💡 {_esc(ctx_note)}</i>")
     elif total_cnt > 0:
         has_planned = any(b.get("status") == "planned" for b in blocks)
         if has_planned:
@@ -131,6 +136,22 @@ async def render_agent_hub(
                 f"{s_icon} <code>{_esc(b['start_time'])}–{_esc(b['end_time'])}</code> "
                 f"{k_icon} {_esc(b['title'])}{mark}"
             )
+    if not is_student_mode(user) and not any(b.get("block_kind") == "task" for b in blocks):
+        lines.append(
+            "\n📝 <i>Задач на день пока нет — надиктуй или напиши их в чат, и я впишу их в окна дня.</i>"
+        )
+    try:
+        dp_open = [
+            it for it in rows_to_dicts(await repo.list_day_plan_items(db, int(user["id"]), local_d)) if not it.get("done")
+        ]
+        stale_cnt = sum(1 for it in dp_open if svc._task_age_days(it, local_d) > 5)  # noqa: SLF001
+        if stale_cnt > 0:
+            lines.append(
+                f"\n♻️ <i>В плане есть старые хвосты (&gt;5 дн., {stale_cnt} шт.) — "
+                f"напиши в чат «убери задачу про …» или закрой в /today.</i>"
+            )
+    except Exception:
+        pass
 
     rows: List[List[InlineKeyboardButton]] = []
     if active_blk:

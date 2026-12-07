@@ -965,6 +965,7 @@ async def _persist_task_item(ctx: _PersistBatchContext, _idx: int, item: ParsedI
         category="inbox",
         is_important=False,
     )
+    await day_agent_service.invalidate_planned_day_blocks(ctx.db, ctx.user["id"], task_date)
     return await repo.create_inbox_action(
         ctx.db,
         user_id=ctx.user["id"],
@@ -1612,6 +1613,7 @@ async def _persist_task_delete_item(ctx: _PersistBatchContext, _idx: int, item: 
         matched_date = str(matched.get("plan_date") or ctx.local_date)
     if matched:
         await repo.delete_day_plan_item(ctx.db, ctx.user["id"], int(matched["id"]))
+        await day_agent_service.sync_removed_day_plan_item(ctx.db, ctx.user["id"], int(matched["id"]), matched_date)
         return await repo.create_inbox_action(
             ctx.db,
             user_id=ctx.user["id"],
@@ -3894,8 +3896,15 @@ _ROLLBACK_NO_ID_HANDLERS: dict[str, Callable[..., Any]] = {
     "calendar_event_created": _rollback_calendar_event,
 }
 
+async def _rollback_day_plan_added(db, user_id: int, tid_int: int, payload: dict[str, Any]) -> None:
+    await repo.delete_day_plan_item(db, user_id, tid_int)
+    p_date = str(payload.get("plan_date") or "").strip()
+    if p_date:
+        await day_agent_service.sync_removed_day_plan_item(db, user_id, tid_int, p_date)
+
+
 _ROLLBACK_BY_ID_HANDLERS: dict[str, Callable[..., Any]] = {
-    "day_plan_items": lambda db, uid, tid, _p: repo.delete_day_plan_item(db, uid, tid),
+    "day_plan_items": _rollback_day_plan_added,
     "shopping_list": lambda db, uid, tid, _p: repo.delete_shopping_item(db, uid, tid, scope="household"),
     "custom_reminders": lambda db, uid, tid, _p: repo.delete_custom_reminder(db, uid, tid),
     "journal_entries": _rollback_journal_entry,
@@ -4182,6 +4191,7 @@ async def resolve_clarification_action(
         item_id = await repo.add_day_plan_item(
             db, user["id"], target_date, title, category="inbox", is_important=False
         )
+        await day_agent_service.invalidate_planned_day_blocks(db, user["id"], target_date)
         await repo.update_inbox_action(
             db,
             user["id"],
