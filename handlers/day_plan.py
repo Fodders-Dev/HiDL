@@ -59,6 +59,7 @@ async def _save_plan(db, user_id: int, plan_date: str, important: List[str], ext
     for title in extra:
         items.append({"title": title, "category": "misc", "is_important": False})
     await repo.upsert_day_plan(db, user_id, plan_date, items)
+    await day_agent_service.invalidate_planned_day_blocks(db, user_id, plan_date)
     logger.info(
         "day_plan.saved",
         extra={"user_id": user_id, "plan_date": plan_date, "important_cnt": len(important), "extra_cnt": len(extra)},
@@ -471,7 +472,210 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         )
         await callback.answer("Перенесено в Идеи 💡")
         return
+    if action == "stale_triage":
+        page_idx = 0
+        if len(parts) > 2:
+            try:
+                page_idx = int(parts[2])
+            except ValueError:
+                page_idx = 0
+        text, kb = await _build_stale_triage_payload(db, user, page_idx)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+        return
+    if action in {"stale_done", "stale_idea", "stale_del"} and len(parts) > 2:
+        try:
+            item_id = int(parts[2])
+        except ValueError:
+            await callback.answer()
+            return
+        page_idx = 0
+        if len(parts) > 3:
+            try:
+                page_idx = int(parts[3])
+            except ValueError:
+                page_idx = 0
+        uid = int(user["id"])
+        item = await repo.get_day_plan_item(db, uid, item_id)
+        if not item:
+            await callback.answer("Задача не найдена или уже закрыта.", show_alert=True)
+            text, kb = await _build_stale_triage_payload(db, user, page_idx)
+            await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+            return
+        title_s = str(item.get("title") or "")
+        if action == "stale_done":
+            await repo.mark_day_plan_item_done(db, item_id, True)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+            toast = "Готово ✅"
+        elif action == "stale_idea":
+            await repo.create_journal_entry(
+                db,
+                user_id=uid,
+                entry_type="idea",
+                entry_date=local_date,
+                source="day_plan",
+                user_text=title_s,
+                title=title_s[:80],
+            )
+            await repo.delete_day_plan_item(db, uid, item_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+            toast = "Перенесено в Идеи 💡"
+        else:
+            await repo.delete_day_plan_item(db, uid, item_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+            toast = "Удалено 🗑"
+        text, kb = await _build_stale_triage_payload(db, user, page_idx)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer(toast)
+        return
+    if action == "stale_all_idea_ask":
+        from services import antiparalysis_service
+
+        uid = int(user["id"])
+        stale_items = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=5, now_utc=utc_now()
+        )
+        if not stale_items:
+            text, kb = await _build_stale_triage_payload(db, user, 0)
+            await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+            await callback.answer()
+            return
+        kb = types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    types.InlineKeyboardButton(
+                        text="✅ Да, перенести все",
+                        callback_data="dplan:stale_all_idea_do",
+                    ),
+                    types.InlineKeyboardButton(
+                        text="⬅️ Назад",
+                        callback_data="dplan:stale_triage:0",
+                    ),
+                ]
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            f"💡 Перенести все старые хвосты ({len(stale_items)} шт.) в <b>Идеи</b> и очистить активный список?\n"
+            f"<i>Они не пропадут — к ним можно вернуться в разделе Идей.</i>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+    if action == "stale_all_idea_do":
+        from services import antiparalysis_service
+
+        uid = int(user["id"])
+        stale_items = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=5, now_utc=utc_now()
+        )
+        moved = 0
+        for st in stale_items:
+            st_id = int(st["id"])
+            title_s = str(st.get("title") or "").strip()
+            await repo.create_journal_entry(
+                db,
+                user_id=uid,
+                entry_type="idea",
+                entry_date=local_date,
+                source="day_plan",
+                user_text=title_s,
+                title=title_s[:80],
+            )
+            await repo.delete_day_plan_item(db, uid, st_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, st_id, local_date)
+            moved += 1
+        text, kb = await _build_stale_triage_payload(db, user, 0)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer(f"Перенесено в Идеи: {moved} 💡")
+        return
     await callback.answer()
+
+
+_STALE_TRIAGE_PAGE_SIZE = 3
+
+
+async def _build_stale_triage_payload(db, user: Dict, page: int = 0) -> Tuple[str, types.InlineKeyboardMarkup]:
+    from services import antiparalysis_service
+
+    uid = int(user["id"])
+    stale_items = await antiparalysis_service.find_stale_tasks(
+        db, uid, min_age_days=5, now_utc=utc_now()
+    )
+    if not stale_items:
+        text = (
+            "🧹 <b>Разбор старых хвостов</b>\n\n"
+            "Открытых хвостов старше 5 дней нет — план на сегодня чистый!"
+        )
+        kb = types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [types.InlineKeyboardButton(text="☀️ К /today", callback_data="main:today")],
+                [types.InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu")],
+            ]
+        )
+        return text, kb
+
+    total = len(stale_items)
+    total_pages = max(1, (total + _STALE_TRIAGE_PAGE_SIZE - 1) // _STALE_TRIAGE_PAGE_SIZE)
+    page_idx = max(0, min(int(page), total_pages - 1))
+    start = page_idx * _STALE_TRIAGE_PAGE_SIZE
+    chunk = stale_items[start : start + _STALE_TRIAGE_PAGE_SIZE]
+
+    lines = [
+        f"🧹 <b>Разбор старых хвостов ({total})</b>",
+        f"<i>Задачи старше 5 дней — выбери действие в 1 тап (стр. {page_idx + 1}/{total_pages}):</i>",
+        "",
+    ]
+    kb_rows: List[List[types.InlineKeyboardButton]] = []
+    for idx_in_page, item in enumerate(chunk, start=start + 1):
+        item_id = int(item["id"])
+        title = str(item.get("title") or "").strip()
+        age_days = int(item.get("age_days") or 0)
+        lines.append(f"{idx_in_page}. <b>{html.escape(title)}</b> <i>({age_days} дн.)</i>")
+        kb_rows.append(
+            [
+                types.InlineKeyboardButton(
+                    text="✅ Выполнено",
+                    callback_data=f"dplan:stale_done:{item_id}:{page_idx}",
+                ),
+                types.InlineKeyboardButton(
+                    text="💡 В идеи",
+                    callback_data=f"dplan:stale_idea:{item_id}:{page_idx}",
+                ),
+            ]
+        )
+        kb_rows.append(
+            [
+                types.InlineKeyboardButton(
+                    text="🗑 Выкинуть",
+                    callback_data=f"dplan:stale_del:{item_id}:{page_idx}",
+                ),
+            ]
+        )
+
+    nav_row: List[types.InlineKeyboardButton] = []
+    if page_idx > 0:
+        nav_row.append(
+            types.InlineKeyboardButton(text="⬅️ Назад", callback_data=f"dplan:stale_triage:{page_idx - 1}")
+        )
+    if page_idx + 1 < total_pages:
+        nav_row.append(
+            types.InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"dplan:stale_triage:{page_idx + 1}")
+        )
+    if nav_row:
+        kb_rows.append(nav_row)
+
+    kb_rows.append(
+        [
+            types.InlineKeyboardButton(
+                text=f"💡 Все в Идеи ({total})",
+                callback_data="dplan:stale_all_idea_ask",
+            ),
+            types.InlineKeyboardButton(text="☀️ К /today", callback_data="main:today"),
+        ]
+    )
+    return "\n".join(lines), types.InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 @router.message(DayPlanState.morning_add)

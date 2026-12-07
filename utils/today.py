@@ -24,6 +24,16 @@ def _ru_plural(n: int, one: str, few: str, many: str) -> str:
     return many
 
 
+def _clip_label(text: str, max_len: int) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= max_len:
+        return s
+    cut = s[: max(1, max_len - 1)].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-") or cut
+    return f"{cut}…"
+
+
 _ZONE_ICONS = {
     "kitchen": "🍳",
     "bathroom": "🚿",
@@ -141,7 +151,7 @@ async def _collect_today_state(
         zone = r.get("zone") or "misc"
         icon = _ZONE_ICONS.get(zone, "🧰")
         next_due = r.get("next_due_date") or ""
-        due_label = "давно не обновлялось"
+        due_label = "пора обновить"
         if next_due:
             try:
                 due_dt = datetime.date.fromisoformat(next_due)
@@ -287,33 +297,14 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
         summary_lines.append(f"🌞 Рутины: {routine_done_cnt}/{routine_total_cnt}")
 
     reg_due = state["reg_due"]
-    home_summary = ""
-    if reg_due:
+    if reg_due and not student:
         total_home = len(reg_due)
-        max_titles = 1 if adhd else 2
-        titles = [
-            title
-            for r_raw in reg_due[:max_titles]
-            if (title := row_to_dict(r_raw).get("title"))
-        ]
-        if titles:
-            listed = ", ".join(titles)
-            extra = total_home - len(titles)
-            extra_note = f" и ещё {extra}" if extra > 0 else ""
-            home_summary = (
-                f"🧹 Дом: сегодня {total_home} "
-                f"{_ru_plural(total_home, 'дело', 'дела', 'дел')} — {listed}{extra_note}."
-            )
-        else:
-            home_summary = (
-                f"🧹 Дом: сегодня {total_home} "
-                f"{_ru_plural(total_home, 'дело', 'дела', 'дел')} по дому."
-            )
+        summary_lines.append(
+            f"🧹 Дом: сегодня {total_home} {_ru_plural(total_home, 'дело', 'дела', 'дел')} по дому."
+        )
 
     if state["finance_line"] and not student:
         summary_lines.append(state["finance_line"])
-    if home_summary and not student:
-        summary_lines.append(home_summary)
 
     meal_plan_today = state["meal_plan_today"]
     if meal_plan_today and not student:
@@ -574,12 +565,24 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
             kb_buttons.append(tail_btns[i : i + 2])
     if state["stale_tasks"]:
         top_s = state["stale_tasks"][0]
-        kb_buttons.append([
-            types.InlineKeyboardButton(
-                text=f"🧩 Разобрать: {top_s['title'][:22]}",
-                callback_data=f"dplan:unstick:{int(top_s['id'])}",
-            )
-        ])
+        if len(state["stale_tasks"]) >= 2:
+            kb_buttons.append([
+                types.InlineKeyboardButton(
+                    text=f"🧩 Разобрать: {_clip_label(str(top_s['title']), 16)}",
+                    callback_data=f"dplan:unstick:{int(top_s['id'])}",
+                ),
+                types.InlineKeyboardButton(
+                    text=f"🧹 Хвосты ({len(state['stale_tasks'])})",
+                    callback_data="dplan:stale_triage:0",
+                ),
+            ])
+        else:
+            kb_buttons.append([
+                types.InlineKeyboardButton(
+                    text=f"🧩 Разобрать: {_clip_label(str(top_s['title']), 22)}",
+                    callback_data=f"dplan:unstick:{int(top_s['id'])}",
+                )
+            ])
     return types.InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
 

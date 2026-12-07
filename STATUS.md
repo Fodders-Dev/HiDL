@@ -1,12 +1,11 @@
 # HIDL_bot — Статус
 
-- **Ветка:** `main` (`ceafa6a` — `/impeccable onboard` поверх `3d7f88f`)
-- **UI `onboard` (`handlers/start.py`, `handlers/{inbox,wardrobe,life_vault,kitchen}.py`):**
-  - `/start`: 1-тап кнопка `⚡ Быстрый старт (Москва, 08:00–23:30)` (`regfast:start`), прогресс `Шаг 1/5..5/5` с опцией пропуска `⚡ Завершить по умолчанию`, обновлённая Aha-карточка (`🎬 Собрать мой день`, `🏠 Наш дом (пара)` + 3 живых примера).
-  - Пустые состояния с ценностью и примером в `/diary` (`raw`, `diary`, `idea`, `done`), `/wardrobe`, `/vault` (вкл. `🔒` заметку для `health_doc`) и `/pantry` (мультискрин корзины).
-- **UI `distill + clarify` (`6da3a85`):** вычищенный `/today`, `/agent`, плейбуки, `/pantry` и компактные 2-колоночные меню.
-- **Предыдущие вехи (`Спринты 18–21`, `M1–M4`):** Умный продюсер дня v2, `/week`, пакетный разбор просрочки, MCP 2.0 (`app_keys.py`, 6 инструментов), чистый `SIGTERM`.
-- **Проверки и прод (`rodnya`):**
-  - Локально (`ceafa6a`): `tests/test_onboard_impeccable.py` (`3/3 OK`), `python -m unittest discover -s tests -p "test_*.py"` -> **307/307 OK** (`191.280s`), `python -m tests.smoke` -> `[SMOKE] OK`.
-  - На `rodnya`: `BACKUP_QUICK_CHECK: ok`, `PROD_DB_QUICK_CHECK: ok`, `NEW_SIGTERM_RESTART_MS=1278`, `hidl.service` и `hidl-mcp.service` -> `active / active`, `15/15` прод-тестов `OK` (`4.436s`), `[SMOKE] OK`.
+- **Ветка:** `main` (`Спринт 22` поверх `ceafa6a`)
+- **Сделано в Спринте 22 («Полировка живого дня и публичность»):**
+  - **Карма и `/today` (`services/karma_service.py`, `utils/today.py`):** режим `alarm` отображается как `Режим спасения`; `давно не обновлялось` -> `пора обновить`; убрано дублирование названий регулярных дел в верхней сводке; добавлен `_clip_label` по границе слова и кнопка `[🧹 Хвосты (N)]` (`<= 2` кнопки/ряд).
+  - **Пакетный разбор хвостов (`handlers/day_plan.py`, `handlers/day_agent.py`):** экран `dplan:stale_triage:{page}` (по 3 задачи) с действиями `✅ Выполнено`, `💡 В идеи`, `🗑 Выкинуть`, `💡 Все в Идеи` (`stale_all_idea_ask/do`), изоляцией `get_day_plan_item(db, uid, item_id)` и синхронизацией `sync_removed_day_plan_item`; `_save_plan` сбрасывает `planned`-блоки; в `/agent` единый счётчик `find_stale_tasks` + кнопка `[🧹 Разобрать хвосты (N)]`.
+  - **Буферы расписания (`services/day_agent_service.py`):** 20-мин буфер дороги до очных событий (`_IN_PERSON_EVENT_RE`) и 15-мин буфер восстановления после тренировки перед фиксированными событиями (с фолбэком).
+- **Предыдущие вехи:** `/impeccable onboard` (`ceafa6a`), `distill + clarify` (`6da3a85`), Спринты 18–21, `M1–M4`.
+- **Проверки:**
+  - Локально: `python -m unittest discover -s tests -p "test_*.py"` -> **313/313 OK** (`198.541s`), `python -m tests.smoke` -> `[SMOKE] OK`.
 - **Блокеры:** нет.

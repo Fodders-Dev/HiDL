@@ -167,6 +167,12 @@ def _round_up_5(minutes: int) -> int:
     return int(minutes) if rem == 0 else int(minutes) + (5 - rem)
 
 
+_IN_PERSON_EVENT_RE = re.compile(
+    r"\b(?:очн\w*|офф?лайн\w*|выезд\w*|в\s+офис\w*|клиник\w*|поликлиник\w*|врач\w*|стоматолог\w*|универ\w*|школ\w*)\b",
+    re.IGNORECASE,
+)
+
+
 def _collect_fixed_events_and_blocks(
     sched_blocks: Sequence[Dict[str, Any]],
     unified_events: Sequence[Dict[str, Any]],
@@ -193,6 +199,8 @@ def _collect_fixed_events_and_blocks(
             continue
         title = str(blk.get("title") or "Фиксированный блок").strip()
         busy_intervals.append((s_m, e_m))
+        if _IN_PERSON_EVENT_RE.search(title) and s_m > 0:
+            busy_intervals.append((max(0, s_m - 20), s_m))
         if title.casefold() in kept_titles_cf:
             continue
         key = (s_t, e_t, title.casefold())
@@ -221,6 +229,8 @@ def _collect_fixed_events_and_blocks(
         title = str(ev.get("title") or "Событие").strip()
         if ev.get("is_busy", 1):
             busy_intervals.append((s_m, e_m))
+            if _IN_PERSON_EVENT_RE.search(title) and s_m > 0:
+                busy_intervals.append((max(0, s_m - 20), s_m))
         if title.casefold() in kept_titles_cf:
             continue
         key = (s_t, e_t, title.casefold())
@@ -571,6 +581,7 @@ async def _allocate_wellness_and_hobby_blocks(
     kept_blocks: Sequence[Dict[str, Any]],
     slots: List[Tuple[int, int]],
     planned_drafts: List[Dict[str, Any]],
+    fixed_event_starts: Sequence[int] = (),
 ) -> List[Tuple[int, int]]:
     kept_kinds = {str(b.get("block_kind")) for b in kept_blocks}
     eff_floor = max(active_floor, work_floor)
@@ -605,16 +616,39 @@ async def _allocate_wellness_and_hobby_blocks(
         pace = str(profile.get("pace") or "balanced")
         w_dur = 20 if pace == "calm" else 30
         w_title = "Короткая разминка 15м" if pace == "calm" else "Домашняя тренировка / прогулка 30м"
+        pref_w = min(sleep_min - 150, max(eff_floor, 17 * 60 + 30))
+
+        workout_slots = list(slots)
+        for ev_s in fixed_event_starts:
+            buf_s = max(eff_floor, int(ev_s) - 15)
+            if buf_s < int(ev_s):
+                workout_slots = _subtract_interval(workout_slots, buf_s, int(ev_s))
+
         alloc_w = _allocate_window(
-            slots,
+            workout_slots,
             w_dur,
-            preferred_start=min(sleep_min - 150, max(eff_floor, 17 * 60 + 30)),
+            preferred_start=pref_w,
             min_start=eff_floor,
         )
         if not alloc_w:
-            alloc_w = _allocate_window(slots, 15, min_start=eff_floor)
+            alloc_w = _allocate_window(workout_slots, 15, preferred_start=pref_w, min_start=eff_floor)
         if alloc_w:
-            s_m, e_m, slots = alloc_w
+            s_m, e_m = alloc_w[0], alloc_w[1]
+            slots = _subtract_interval(slots, s_m, e_m)
+        else:
+            alloc_w = _allocate_window(
+                slots,
+                w_dur,
+                preferred_start=pref_w,
+                min_start=eff_floor,
+            )
+            if not alloc_w:
+                alloc_w = _allocate_window(slots, 15, min_start=eff_floor)
+            if alloc_w:
+                s_m, e_m, slots = alloc_w
+
+        if alloc_w:
+            s_m, e_m = alloc_w[0], alloc_w[1]
             planned_drafts.append(
                 {
                     "start_time": _from_min(s_m),
@@ -1034,6 +1068,11 @@ async def build_day_schedule(
             planned_drafts=planned_drafts,
         )
 
+    fixed_event_starts = [
+        hhmm_to_minutes(d.get("start_time"))
+        for d in [*fixed_drafts, *[b for b in kept_blocks if b.get("block_kind") == "event"]]
+        if d.get("start_time")
+    ]
     slots = await _allocate_wellness_and_hobby_blocks(
         db,
         uid,
@@ -1045,6 +1084,7 @@ async def build_day_schedule(
         kept_blocks=kept_blocks,
         slots=slots,
         planned_drafts=planned_drafts,
+        fixed_event_starts=fixed_event_starts,
     )
 
     fixed_summary = [f"{b['start_time']}–{b['end_time']} {b['title']}" for b in fixed_drafts]

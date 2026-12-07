@@ -233,4 +233,10 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Утренний буфер `routine` (`45` мин) и умное планирование (`services/day_agent_service.py`):** первые 45 мин после подъёма защищены от задач и уборки; для взрослого без дел убран фейковый `Фокус-блок`; свежие и важные дела ставятся выше старых хвостов и дедуплицируются по уборке; выездные поручения/почта ограничиваются `10:00–20:00`, ремонты превращаются в 15-мин шаг «осмотр и список покупок», быстрые дела занимают 15 мин; LLM-разбор `_plan_tasks_with_llm` уточняет формулировки и `context_note` в границах детерминированных ограничений.
 - **Синхронизация и отмена в чате (`inbox_parser`, `inbox_service`, `day_plan`, `day_agent_repo`):** фразы вида «планы сменились, … не берём» удаляют задачу по пересечению основ (`find_open_day_plan_item_by_title` на горизонте `[today, tomorrow, -7d]`) и сбрасывают устаревшие `planned`-блоки (`delete_planned_agent_blocks`, `delete_planned_agent_blocks_by_source`, авто-синк `_needs_schedule_auto_sync`).
 
+## Полировка живого дня и пакетный разбор хвостов (Спринт 22)
+
+- **Человечный тон и компактный `/today` (`services/karma_service.py`, `utils/today.py`):** режим `alarm` отображается как `Режим спасения`, регулярка без «давно не обновлялось» -> «пора обновить», убран повтор названий домашних дел в верхней сводке, обрезка кнопок по словам (`_clip_label`) и быстрый переход `[🧹 Хвосты (N)]`.
+- **Пакетный триаж старых задач (`handlers/day_plan.py`, `handlers/day_agent.py`):** `dplan:stale_triage:{page}` с действиями `stale_done`, `stale_idea`, `stale_del`, `stale_all_idea_ask/do`, изоляцией `get_day_plan_item(db, uid, item_id)` и синхронизацией через `sync_removed_day_plan_item`; `/agent` синхронизирован через `antiparalysis_service.find_stale_tasks`.
+- **Буферы расписания (`services/day_agent_service.py`):** `_IN_PERSON_EVENT_RE` добавляет 20-мин буфер дороги до очных событий, а `_allocate_wellness_and_hobby_blocks` оставляет 15-мин буфер после тренировки перед началом фиксированных встреч/занятий.
+
 

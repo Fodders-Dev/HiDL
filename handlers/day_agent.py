@@ -140,18 +140,20 @@ async def render_agent_hub(
         lines.append(
             "\n📝 <i>Задач на день пока нет — надиктуй или напиши их в чат, и я впишу их в окна дня.</i>"
         )
+    stale_items: List[Dict[str, Any]] = []
     try:
-        dp_open = [
-            it for it in rows_to_dicts(await repo.list_day_plan_items(db, int(user["id"]), local_d)) if not it.get("done")
-        ]
-        stale_cnt = sum(1 for it in dp_open if svc._task_age_days(it, local_d) > 5)  # noqa: SLF001
-        if stale_cnt > 0:
+        from services import antiparalysis_service
+
+        stale_items = await antiparalysis_service.find_stale_tasks(
+            db, int(user["id"]), min_age_days=5
+        )
+        if stale_items:
             lines.append(
-                f"\n♻️ <i>В плане есть старые хвосты (&gt;5 дн., {stale_cnt} шт.) — "
-                f"напиши в чат «убери задачу про …» или закрой в /today.</i>"
+                f"\n♻️ <i>В плане есть старые хвосты (&gt;5 дн., {len(stale_items)} шт.) — "
+                f"разбери их кнопкой ниже или напиши в чат «убери задачу про …».</i>"
             )
     except Exception:
-        pass
+        stale_items = []
 
     rows: List[List[InlineKeyboardButton]] = []
     if active_blk:
@@ -171,6 +173,13 @@ async def render_agent_hub(
         InlineKeyboardButton(text="🎭 Досуг и афиша", callback_data="agent:culture"),
         InlineKeyboardButton(text="🔄 Пересобрать", callback_data="agent:rebuild"),
     ])
+    if stale_items:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🧹 Разобрать хвосты ({len(stale_items)})",
+                callback_data="dplan:stale_triage:0",
+            )
+        ])
     rows.append([
         InlineKeyboardButton(text="⚙ Настройки", callback_data="agent:prefs"),
         InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
