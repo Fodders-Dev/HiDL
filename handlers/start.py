@@ -11,7 +11,8 @@ from keyboards.common import main_menu_keyboard
 from services import desk_service, household_service
 from utils import texts
 from utils.time import is_valid_timezone, parse_hhmm, tzinfo_from_string, utc_now
-from utils.profile import is_student_mode
+from utils.profile import ALL_MODULES, MODULE_META, format_modules_list, is_student_mode
+from utils.sender import safe_edit
 
 router = Router()
 
@@ -166,7 +167,8 @@ async def cmd_start(message: types.Message, state: FSMContext, db) -> None:
     first_name = message.from_user.first_name or "друг"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="⚡ Быстрый старт (Москва, 08:00–23:30)", callback_data="regfast:start")],
+            [InlineKeyboardButton(text="⚡ Быстрый старт (Дела + Еда, Москва)", callback_data="regfast:start")],
+            [InlineKeyboardButton(text="🧩 Выбрать свои модули", callback_data="regmod:open")],
             [
                 InlineKeyboardButton(text=f"Да, {first_name}", callback_data=f"regname:{first_name}"),
                 InlineKeyboardButton(text="Другое имя", callback_data="regname:other"),
@@ -176,13 +178,103 @@ async def cmd_start(message: types.Message, state: FSMContext, db) -> None:
     await message.answer(
         "Привет 👋\n"
         "Я <b>HiDL</b> — личный и домашний помощник прямо в Telegram: голосовые/фото в дела и покупки, "
-        "реалистичный график дня, холодильник и КБЖУ, общий дом для пары.\n\n"
-        "Настройка займёт <b>~30 секунд</b> — или жми <b>«⚡ Быстрый старт»</b> и погнали сразу "
-        "(всё потом легко поменять в ⚙ Настройки).\n\n"
+        "якоря дня, холодильник и общий дом для пары — без лишнего шума и чувства вины.\n\n"
+        "Настройка займёт <b>~30 секунд</b> — или жми <b>«⚡ Быстрый старт»</b> (Дела + Еда в спокойном режиме), "
+        "либо выбери нужные разделы кнопкой ниже.\n\n"
         f"<i>Шаг 1/5</i> · Можно буду звать тебя <b>{html.escape(first_name)}</b>?",
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
+def _render_regmod_payload(selected: list[str], has_invite: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    active = format_modules_list(selected)
+    lines = [
+        "🧩 <b>Выбери, с чего начнём</b>",
+        "<i>Остальное не будет мешаться в меню, а подключить любой раздел можно в любой момент в Настройках.</i>\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for mod_key in ALL_MODULES:
+        icon, title, desc = MODULE_META[mod_key]
+        is_on = mod_key in active
+        if mod_key == "day":
+            lines.append(f"✅ {icon} <b>{title}</b> — {desc} <i>(основа)</i>")
+            continue
+        lines.append(f"{'✅' if is_on else '⭕️'} {icon} <b>{title}</b> — {desc}")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{'✅' if is_on else '➕'} {icon} {title}",
+                callback_data=f"regmod:toggle:{mod_key}",
+            )
+        ])
+    if has_invite and "family" not in active:
+        lines.append("\n<i>💡 У тебя есть приглашение в «Наш дом» — при желании включи модуль Семья выше.</i>")
+    rows.append([
+        InlineKeyboardButton(text="🚀 Готово, погнали", callback_data="regmod:apply"),
+        InlineKeyboardButton(text="⚡ Быстрый старт", callback_data="regfast:start"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("regmod:"))
+async def regmod_callbacks(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    parts = callback.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    data = await state.get_data()
+    pending_code = str(data.get("pending_house_code") or "").strip()
+    default_mods = ["day", "kitchen"] + (["family"] if pending_code else [])
+    selected = list(data.get("selected_modules") or default_mods)
+
+    if action == "open":
+        await state.update_data(selected_modules=format_modules_list(selected))
+        txt, kb = _render_regmod_payload(selected, bool(pending_code))
+        await callback.message.answer(txt, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+        return
+
+    if action == "toggle" and len(parts) > 2:
+        mod_key = parts[2]
+        if mod_key in ALL_MODULES and mod_key != "day":
+            norm = format_modules_list(selected)
+            if mod_key in norm:
+                norm.remove(mod_key)
+            else:
+                norm.append(mod_key)
+            norm = format_modules_list(norm)
+            await state.update_data(selected_modules=norm)
+            txt, kb = _render_regmod_payload(norm, bool(pending_code))
+            await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+        await callback.answer()
+        return
+
+    if action == "apply":
+        existing = await repo.get_user_by_telegram_id(db, callback.from_user.id)
+        if existing:
+            await state.clear()
+            await callback.message.answer("Ты уже с нами — открываю меню.", reply_markup=main_menu_keyboard(dict(existing)))
+            await callback.answer()
+            return
+        first_name = getattr(callback.from_user, "first_name", None) or getattr(callback.from_user, "full_name", None) or "друг"
+        await state.update_data(
+            name=str(data.get("name") or first_name),
+            gender=str(data.get("gender") or "neutral"),
+            start_mode="calm",
+            timezone=str(data.get("timezone") or "Europe/Moscow"),
+            wake_up=str(data.get("wake_up") or "08:00"),
+            selected_modules=format_modules_list(selected),
+        )
+        await _finish_registration(
+            callback.message,
+            state,
+            db,
+            callback.from_user,
+            "23:30",
+            bot=getattr(callback, "bot", None),
+        )
+        await callback.answer("Готово!")
+        return
+
+    await callback.answer()
 
 
 @router.callback_query(lambda c: c.data == "regfast:start")
@@ -386,6 +478,14 @@ async def _finish_registration(
     wake_up = str(data.get("wake_up") or "08:00")
     gender = str(data.get("gender") or "neutral")
     start_mode = str(data.get("start_mode") or "full")
+    pending_code = str(data.get("pending_house_code") or "").strip()
+    raw_mods = data.get("selected_modules")
+    if raw_mods:
+        chosen_modules = format_modules_list(list(raw_mods))
+    elif start_mode == "calm":
+        chosen_modules = format_modules_list(["day", "kitchen"] + (["family"] if pending_code else []))
+    else:
+        chosen_modules = list(ALL_MODULES)
 
     user_id = await repo.create_user(
         conn=db,
@@ -397,16 +497,23 @@ async def _finish_registration(
         gender=gender,
     )
     await repo.ensure_user_routines(db, user_id)
+    await repo.update_user_modules(db, user_id, chosen_modules)
     if start_mode == "calm":
         await repo.update_user_pulse_flags(db, user_id, pulse_enabled=False)
+        await repo.update_user_karma_enabled(db, user_id, False)
+        await repo.update_agent_profile(db, user_id, schedule_style="anchors")
+    else:
+        await repo.update_user_karma_enabled(db, user_id, True)
+        await repo.update_agent_profile(db, user_id, schedule_style="timeline")
 
     new_user = dict(await repo.get_user(db, user_id))
-    pending_code = str(data.get("pending_house_code") or "").strip()
     joined_house_note = ""
     if pending_code:
         house = await repo.get_household_by_code(db, pending_code)
         if house:
             await repo.set_user_household(db, user_id, int(house["id"]))
+            if "family" not in chosen_modules:
+                chosen_modules = await repo.update_user_modules(db, user_id, [*chosen_modules, "family"])
             new_user = dict(await repo.get_user(db, user_id))
             await household_service.notify_household_partners(
                 bot or getattr(target_message, "bot", None),
@@ -417,31 +524,35 @@ async def _finish_registration(
             joined_house_note = "\n\n🏠 Кстати, подключила тебя к общему дому по приглашению!"
     await state.clear()
 
+    active_names = ", ".join(MODULE_META[m][1] for m in chosen_modules if m in MODULE_META)
     mode_note = (
-        "🌿 Включён спокойный режим (без пингов сна и кармы)."
+        "🌿 Включён спокойный режим (без пингов сна/кармы, Агент дня в режиме «Якоря дня»)."
         if start_mode == "calm"
         else "🔥 Включён полный режим (режим дня, сон и карма)."
     )
     await target_message.answer(
-        f"Принято, {html.escape(name)}! {mode_note}"
+        f"Принято, {html.escape(name)}! {mode_note}\n"
+        f"🧩 Активные модули: <b>{html.escape(active_names)}</b>."
         f"{joined_house_note}\n\n"
-        "Кнопки меню внизу. Поменять режим, время или удалить данные можно в любой момент: <b>⚙ Ещё → ⚙ Настройки</b>.",
+        "Кнопки меню внизу подстроены под выбранное. Поменять режим, время или модули можно в любой момент: <b>⚙ Ещё → ⚙ Настройки</b> (и <b>🧩 Модули</b>).",
         reply_markup=main_menu_keyboard(new_user),
         parse_mode="HTML",
     )
 
-    wow_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🎬 Собрать мой день", callback_data="agent:hub"),
-                InlineKeyboardButton(text="📅 План на сегодня", callback_data="today:menu"),
-            ],
-            [
-                InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
-                InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"),
-            ],
-        ]
-    )
+    row_top = [
+        InlineKeyboardButton(text="🎬 Собрать мой день", callback_data="agent:hub"),
+        InlineKeyboardButton(text="📅 План на сегодня", callback_data="today:menu"),
+    ]
+    row_extra: list[InlineKeyboardButton] = []
+    if "kitchen" in chosen_modules:
+        row_extra.append(InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"))
+    if "family" in chosen_modules or pending_code:
+        row_extra.append(InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"))
+    wow_rows = [row_top]
+    if row_extra:
+        wow_rows.append(row_extra)
+    wow_rows.append([InlineKeyboardButton(text="🧩 Настроить модули", callback_data="settings:modules")])
+    wow_kb = InlineKeyboardMarkup(inline_keyboard=wow_rows)
     await target_message.answer(
         "✨ <b>Что можно попробовать прямо сейчас:</b>\n"
         "1) Надиктуй голосом или напиши одной фразой:\n"

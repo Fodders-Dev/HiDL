@@ -74,6 +74,7 @@ async def render_agent_hub(
     now_utc: Optional[datetime.datetime] = None,
     force_rebuild: bool = False,
     local_date_override: Optional[str] = None,
+    replan_from_now: bool = False,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Собрать главный экран Личного Агента дня."""
     now = now_utc or utc_now()
@@ -81,18 +82,23 @@ async def render_agent_hub(
     local_d = str(local_date_override or local_date_str(now, tz))
     now_hhmm = "08:00" if local_date_override and local_d != local_date_str(now, tz) else format_time_local(now, tz)
 
-    plan = await svc.build_day_schedule(db, user, local_date=local_d, now_utc=now, force_rebuild=force_rebuild)
+    plan = await svc.build_day_schedule(
+        db, user, local_date=local_d, now_utc=now, force_rebuild=force_rebuild, replan_from_now=replan_from_now
+    )
     blocks = list(plan.get("blocks") or [])
     profile = dict(plan.get("profile") or {})
     active_blk, next_blk, mins_left = svc.get_current_and_next_block(blocks, now_hhmm)
 
     done_cnt = sum(1 for b in blocks if b.get("status") == "done")
     total_cnt = len(blocks)
+    style = str(profile.get("schedule_style") or "timeline")
+    style_lbl = svc.SCHEDULE_STYLE_LABELS.get(style, "🗓 Поминутный график")
     pace_lbl = svc.PACE_LABELS.get(str(profile.get("pace") or "balanced"), "⚖️ Сбалансированный")
+    mode_badge = style_lbl if style == "anchors" else f"{style_lbl} · {pace_lbl}"
 
     lines = [
         f"🎬 <b>Личный Агент дня · {format_date_display(local_d)}</b>",
-        f"<i>Сейчас {now_hhmm} · {pace_lbl} · {done_cnt}/{total_cnt} блоков</i>",
+        f"<i>Сейчас {now_hhmm} · {mode_badge} · {done_cnt}/{total_cnt} блоков</i>",
     ]
     if active_blk:
         a_icon = svc.KIND_ICONS.get(str(active_blk.get("block_kind")), "🎯")
@@ -171,16 +177,18 @@ async def render_agent_hub(
         InlineKeyboardButton(text="✏️ Править график", callback_data="agent:list"),
     ])
     rows.append([
-        InlineKeyboardButton(text="🎭 Досуг и афиша", callback_data="agent:culture"),
+        InlineKeyboardButton(text="🌊 День поехал", callback_data="agent:replan_now"),
         InlineKeyboardButton(text="🔄 Пересобрать", callback_data="agent:rebuild"),
     ])
+    culture_row = [InlineKeyboardButton(text="🎭 Досуг и афиша", callback_data="agent:culture")]
     if stale_items:
-        rows.append([
+        culture_row.append(
             InlineKeyboardButton(
                 text=f"🧹 Разобрать хвосты ({len(stale_items)})",
                 callback_data="dplan:stale_triage:0",
             )
-        ])
+        )
+    rows.append(culture_row)
     rows.append([
         InlineKeyboardButton(text="⚙ Настройки", callback_data="agent:prefs"),
         InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
@@ -303,9 +311,12 @@ async def render_culture_picks(
 async def _render_prefs(db, user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
     profile = await repo.get_or_create_agent_profile(db, int(user["id"]))
     pro_on = bool(profile.get("proactive_enabled"))
+    style = str(profile.get("schedule_style") or "timeline")
+    style_lbl = svc.SCHEDULE_STYLE_LABELS.get(style, "🗓 Поминутный график")
     pace_lbl = svc.PACE_LABELS.get(str(profile.get("pace") or "balanced"), "⚖️ Сбалансированный")
     lines = [
         "⚙ <b>Настройки Личного Агента дня</b>",
+        f"• <b>Формат графика:</b> {style_lbl}",
         f"• <b>Город:</b> {_esc(profile.get('city'))}",
         f"• <b>Темп дня:</b> {pace_lbl}",
         f"• <b>Увлечения / досуг:</b> {_esc(', '.join(profile.get('hobbies') or []))}",
@@ -313,6 +324,7 @@ async def _render_prefs(db, user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMa
         f"• <b>Авто-пинки расписания и старта блока:</b> {'🔔 Включены' if pro_on else '🔕 Выключены'}",
     ]
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Формат: {style_lbl}", callback_data="agent:prefs_style")],
         [InlineKeyboardButton(
             text=f"{'🔕 Выключить' if pro_on else '🔔 Включить'} авто-пинки агента",
             callback_data="agent:prefs_proactive",
@@ -352,6 +364,15 @@ async def agent_rebuild_cb(callback: types.CallbackQuery, state: FSMContext, db)
     user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
     await callback.answer("Пересобираю график дня…")
     txt, kb = await render_agent_hub(db, user, force_rebuild=True)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "agent:replan_now")
+async def agent_replan_now_cb(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    await state.clear()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    await callback.answer("🌊 Пересобрала остаток дня от сейчас")
+    txt, kb = await render_agent_hub(db, user, force_rebuild=True, replan_from_now=True)
     await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
 
 
@@ -756,6 +777,20 @@ async def agent_prefs_cb(callback: types.CallbackQuery, state: FSMContext, db) -
     txt, kb = await _render_prefs(db, user)
     await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "agent:prefs_style")
+async def agent_prefs_style_cb(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    uid = int(user["id"])
+    cur = await repo.get_or_create_agent_profile(db, uid)
+    nxt = "timeline" if cur.get("schedule_style") == "anchors" else "anchors"
+    await repo.update_agent_profile(db, uid, schedule_style=nxt)
+    local_d = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
+    await svc.invalidate_planned_day_blocks(db, uid, local_d)
+    await callback.answer(f"Формат: {svc.SCHEDULE_STYLE_LABELS[nxt]}")
+    txt, kb = await _render_prefs(db, user)
+    await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(lambda c: c.data == "agent:prefs_proactive")

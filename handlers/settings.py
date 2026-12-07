@@ -12,6 +12,7 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import household_service, inbox_service
 from utils import texts
+from utils.profile import ALL_MODULES, MODULE_META, format_modules_list, get_enabled_modules, is_karma_enabled
 from utils.sender import safe_edit
 from utils.time import format_date_display, is_valid_timezone, local_date_str, parse_hhmm, utc_now
 from utils.user import ensure_user
@@ -144,7 +145,10 @@ def settings_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=f"Щадящий фокус {focus_icon}", callback_data="settings:adhd")],
     ]
     if not student:
+        karma_lbl = "Вкл" if is_karma_enabled(user) else "Выкл"
         rows.extend([
+            [InlineKeyboardButton(text="🧩 Модули (что показывать)", callback_data="settings:modules")],
+            [InlineKeyboardButton(text=f"🎮 Карма и строгий тон: {karma_lbl}", callback_data="settings:karma_toggle")],
             [InlineKeyboardButton(text="Срок «скоро истечёт»", callback_data="settings:expiry")],
             [InlineKeyboardButton(text="Общий дом", callback_data="settings:household")],
             [InlineKeyboardButton(text="🤖 Подключить ИИ (MCP)", callback_data="mcp:hub")],
@@ -156,6 +160,33 @@ def settings_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="⬅️ В меню", callback_data="main:menu")],
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _render_modules_screen(user: dict) -> tuple[str, InlineKeyboardMarkup]:
+    enabled = set(get_enabled_modules(user))
+    lines = [
+        "🧩 <b>Модули HiDL</b>",
+        "<i>Включай только те разделы, которые реально нужны — лишнее скроется из меню и экрана /today.</i>\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for mod_key in ALL_MODULES:
+        icon, title, desc = MODULE_META[mod_key]
+        is_on = mod_key in enabled
+        if mod_key == "day":
+            lines.append(f"✅ {icon} <b>{title}</b> — {desc} <i>(основа)</i>")
+            continue
+        lines.append(f"{'✅' if is_on else '⭕️'} {icon} <b>{title}</b> — {desc}")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{'✅ Вкл:' if is_on else '⭕️ Выкл:'} {icon} {title}",
+                callback_data=f"settings:mod_toggle:{mod_key}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🔄 Применить к меню", callback_data="settings:modules_apply"),
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _render_notifications_menu(callback: types.CallbackQuery, db) -> None:
@@ -254,6 +285,44 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
         if not skip_answer:
             await callback.answer()
+        return
+    if action == "modules":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        txt, kb = _render_modules_screen(user)
+        await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+        if not skip_answer:
+            await callback.answer()
+        return
+    if action == "mod_toggle" and len(parts) > 2:
+        mod_key = parts[2]
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        if mod_key in ALL_MODULES and mod_key != "day":
+            cur = list(get_enabled_modules(user))
+            if mod_key in cur:
+                cur.remove(mod_key)
+            else:
+                cur.append(mod_key)
+            await repo.update_user_modules(db, int(user["id"]), format_modules_list(cur))
+            user = dict(await repo.get_user(db, int(user["id"])))
+        txt, kb = _render_modules_screen(user)
+        await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
+        await callback.answer("Сохранено")
+        return
+    if action == "modules_apply":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        await callback.message.answer(
+            "Меню обновлено под выбранные модули 👇",
+            reply_markup=main_menu_keyboard(user),
+        )
+        await callback.answer("Меню обновлено ✅")
+        return
+    if action == "karma_toggle":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        nxt = not is_karma_enabled(user)
+        await repo.update_user_karma_enabled(db, int(user["id"]), nxt)
+        user = dict(await repo.get_user(db, int(user["id"])))
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+        await callback.answer("🎮 Карма включена" if nxt else "🌿 Карма и строгий тон выключены")
         return
     # Вложенное меню «Время и режим дня».
     if action == "time_menu":

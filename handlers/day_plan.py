@@ -12,10 +12,11 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import day_agent_service
 from utils.time import local_date_str, utc_now
+from utils.menu_match import match_menu_label
 from utils.sender import safe_edit
 from utils.user import ensure_user
 from utils.rows import rows_to_dicts
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_student_mode
 
 
 router = Router()
@@ -64,6 +65,18 @@ async def _save_plan(db, user_id: int, plan_date: str, important: List[str], ext
         "day_plan.saved",
         extra={"user_id": user_id, "plan_date": plan_date, "important_cnt": len(important), "extra_cnt": len(extra)},
     )
+
+
+@router.message(lambda m: match_menu_label(m.text, {"план на день"}))
+async def show_day_plan_list_msg(message: types.Message, state: FSMContext, db) -> None:
+    """Открыть список задач плана на сегодня с адаптивной кнопки меню."""
+    await state.clear()
+    user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
+    local_date = local_date_str(utc_now(), user["timezone"])
+    await repo.sync_overdue_day_plan_items(db, user["id"], local_date)
+    items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+    text, kb = _render_day_plan_list_view(items, page=0)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.message(Command("plan_tomorrow"))
@@ -589,6 +602,102 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         text, kb = await _build_stale_triage_payload(db, user, 0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer(f"Перенесено в Идеи: {moved} 💡")
+        return
+    if action == "stale_amnesty_ask":
+        from services import antiparalysis_service
+
+        uid = int(user["id"])
+        ancient = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=15, now_utc=utc_now()
+        )
+        if not ancient:
+            from utils.today import render_today
+
+            text, kb = await render_today(db, dict(user))
+            await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+            await callback.answer("Старых хвостов старше 14 дней уже нет.")
+            return
+        kb = types.InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    types.InlineKeyboardButton(text="✅ Да, перенести в Идеи", callback_data="dplan:stale_amnesty_do"),
+                    types.InlineKeyboardButton(text="⬅️ Назад", callback_data="main:today"),
+                ]
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            f"🌱 <b>Отпустить старые задачи ({len(ancient)} шт.)?</b>\n\n"
+            "Задачи старше 14 дней бережно перенесу в <b>Идеи и на потом</b>, чтобы они не давили с главного экрана. "
+            "Вернуть любую можно в любой момент.",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+    if action == "stale_amnesty_do":
+        from services import antiparalysis_service
+        from utils.today import render_today
+
+        uid = int(user["id"])
+        now_u = utc_now()
+        ancient = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=15, now_utc=now_u
+        )
+        moved = 0
+        for st in ancient:
+            st_id = int(st["id"])
+            title_s = str(st.get("title") or "").strip()
+            await repo.create_journal_entry(
+                db,
+                user_id=uid,
+                entry_type="idea",
+                entry_date=local_date,
+                source="day_plan",
+                user_text=title_s,
+                title=title_s[:80],
+            )
+            await repo.delete_day_plan_item(db, uid, st_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, st_id, local_date)
+            moved += 1
+        fresh_user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        text, kb = await render_today(db, fresh_user, now_utc=now_u)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer(f"🌱 Перенесла в Идеи: {moved}")
+        return
+    if action == "fresh_start":
+        from services import antiparalysis_service
+        from utils.today import render_today
+
+        uid = int(user["id"])
+        now_u = utc_now()
+        await repo.mark_user_fresh_start(db, uid, local_date)
+        ancient = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=15, now_utc=now_u
+        )
+        for st in ancient:
+            st_id = int(st["id"])
+            title_s = str(st.get("title") or "").strip()
+            await repo.create_journal_entry(
+                db,
+                user_id=uid,
+                entry_type="idea",
+                entry_date=local_date,
+                source="day_plan",
+                user_text=title_s,
+                title=title_s[:80],
+            )
+            await repo.delete_day_plan_item(db, uid, st_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, st_id, local_date)
+        await day_agent_service.invalidate_planned_day_blocks(db, uid, local_date)
+        if is_karma_enabled(user):
+            ks = await repo.get_or_create_karma_state(db, uid)
+            if int(ks.get("score") if ks.get("score") is not None else 70) < 60:
+                await repo.update_karma_state(db, uid, score=70)
+        fresh_user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        text, kb = await render_today(db, fresh_user, now_utc=now_u)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer("🌱 Чистый лист! Начинаем спокойно.")
         return
     await callback.answer()
 

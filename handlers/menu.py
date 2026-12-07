@@ -97,9 +97,11 @@ async def more_menu(message: types.Message, state: FSMContext, db) -> None:
                 await handle_free_text_inbox(message, db)
                 return
     await state.clear()
+    user_row = await repo.get_user_by_telegram_id(db, message.from_user.id)
+    user = dict(user_row) if user_row else None
     await message.answer(
-        "Дополнительные разделы (дом, деньги, спорт, фокус, настройки и заморозка ЧП):",
-        reply_markup=more_menu_keyboard(),
+        "Дополнительные разделы (можно настроить под себя через «🧩 Модули»):",
+        reply_markup=more_menu_keyboard(user),
     )
 
 

@@ -23,6 +23,7 @@ AGENT_BLOCK_KINDS = (
 )
 AGENT_BLOCK_STATUSES = ("planned", "in_progress", "done", "skipped")
 AGENT_PACES = ("calm", "balanced", "intense")
+AGENT_SCHEDULE_STYLES = ("anchors", "timeline")
 
 _DEFAULT_HOBBIES = ["чтение", "прогулка", "музыка"]
 _DEFAULT_CULTURE = ["выставки", "кино", "театр", "концерты", "лекции"]
@@ -37,6 +38,8 @@ def _profile_row_to_dict(row: Any) -> Dict[str, Any]:
     d["culture_interests"] = _safe_json_list(d.get("culture_interests_json"), _DEFAULT_CULTURE)
     pace = str(d.get("pace") or "balanced").strip().lower()
     d["pace"] = pace if pace in AGENT_PACES else "balanced"
+    style = str(d.get("schedule_style") or "timeline").strip().lower()
+    d["schedule_style"] = style if style in AGENT_SCHEDULE_STYLES else "timeline"
     d["focus_block_min"] = max(20, min(90, int(d.get("focus_block_min") or 50)))
     d["rest_block_min"] = max(10, min(60, int(d.get("rest_block_min") or 20)))
     return d
@@ -66,8 +69,8 @@ async def get_or_create_agent_profile(
     await conn.execute(
         """
         INSERT INTO agent_profiles
-        (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
-        VALUES (?, 1, 0, 'Москва', ?, ?, 'balanced', 50, 20, '', '', '', ?, ?)
+        (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, schedule_style, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
+        VALUES (?, 1, 0, 'Москва', ?, ?, 'balanced', 'timeline', 50, 20, '', '', '', ?, ?)
         """,
         (
             uid,
@@ -92,6 +95,7 @@ async def update_agent_profile(
     hobbies: Optional[List[str]] = None,
     culture_interests: Optional[List[str]] = None,
     pace: Optional[str] = None,
+    schedule_style: Optional[str] = None,
     focus_block_min: Optional[int] = None,
     rest_block_min: Optional[int] = None,
     last_morning_brief_date: Optional[str] = None,
@@ -125,6 +129,9 @@ async def update_agent_profile(
     if pace is not None and str(pace).strip().lower() in AGENT_PACES:
         fields.append("pace = ?")
         params.append(str(pace).strip().lower())
+    if schedule_style is not None and str(schedule_style).strip().lower() in AGENT_SCHEDULE_STYLES:
+        fields.append("schedule_style = ?")
+        params.append(str(schedule_style).strip().lower())
     if focus_block_min is not None:
         fields.append("focus_block_min = ?")
         params.append(max(20, min(90, int(focus_block_min))))

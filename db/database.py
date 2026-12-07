@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS users (
     coach_mode TEXT NOT NULL DEFAULT 'balanced',
     nutrition_checkin_enabled INTEGER NOT NULL DEFAULT 1,
     nutrition_checkin_last_date TEXT NOT NULL DEFAULT '',
+    enabled_modules_json TEXT NOT NULL DEFAULT '',
+    karma_enabled INTEGER NOT NULL DEFAULT 1,
+    last_fresh_start_date TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -885,6 +888,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     hobbies_json TEXT NOT NULL DEFAULT '["чтение","прогулка","музыка"]',
     culture_interests_json TEXT NOT NULL DEFAULT '["выставки","кино","театр","концерты","лекции"]',
     pace TEXT NOT NULL DEFAULT 'balanced',
+    schedule_style TEXT NOT NULL DEFAULT 'timeline',
     focus_block_min INTEGER NOT NULL DEFAULT 50,
     rest_block_min INTEGER NOT NULL DEFAULT 20,
     last_morning_brief_date TEXT NOT NULL DEFAULT '',
@@ -1232,6 +1236,9 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
         ("sleep_override_date", "TEXT NOT NULL DEFAULT ''"),
         ("sleep_override_time", "TEXT NOT NULL DEFAULT ''"),
         ("weight_skip_until", "TEXT NOT NULL DEFAULT ''"),
+        ("enabled_modules_json", "TEXT NOT NULL DEFAULT ''"),
+        ("karma_enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ("last_fresh_start_date", "TEXT NOT NULL DEFAULT ''"),
     )
 
     table_migrations: Tuple[Tuple[str, Tuple[Tuple[str, str], ...], bool], ...] = (
@@ -1315,6 +1322,7 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
             (
                 ("last_evening_review_date", "TEXT NOT NULL DEFAULT ''"),
                 ("last_weekly_review_week", "TEXT NOT NULL DEFAULT ''"),
+                ("schedule_style", "TEXT NOT NULL DEFAULT 'timeline'"),
             ),
             False,
         ),

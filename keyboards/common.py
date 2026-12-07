@@ -4,7 +4,7 @@ from aiogram.types import (
     KeyboardButton,
     ReplyKeyboardMarkup,
 )
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
 
 
 def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
@@ -15,9 +15,20 @@ def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
             [KeyboardButton(text="😴 Сон и пауза"), KeyboardButton(text="⚙ Настройки")],
         ]
     else:
+        btn_food_or_agent = (
+            KeyboardButton(text="🍽 Еда и покупки")
+            if is_module_enabled(user, "kitchen")
+            else KeyboardButton(text="🎬 Агент дня")
+        )
+        if is_karma_enabled(user):
+            btn_mid = KeyboardButton(text="🌙 Сон и карма")
+        elif is_module_enabled(user, "wellness"):
+            btn_mid = KeyboardButton(text="🌙 Сон и ритм")
+        else:
+            btn_mid = KeyboardButton(text="🎯 План на день")
         rows = [
-            [KeyboardButton(text="📅 Сегодня"), KeyboardButton(text="🍽 Еда и покупки")],
-            [KeyboardButton(text="🌙 Сон и карма"), KeyboardButton(text="🗓 Расписание")],
+            [KeyboardButton(text="📅 Сегодня"), btn_food_or_agent],
+            [btn_mid, KeyboardButton(text="🗓 Расписание")],
             [KeyboardButton(text="📓 Дневник"), KeyboardButton(text="⚙ Ещё")],
         ]
     return ReplyKeyboardMarkup(
@@ -27,43 +38,37 @@ def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
     )
 
 
-def more_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"),
-                InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
-            ],
-            [
-                InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"),
-                InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
-            ],
-            [
-                InlineKeyboardButton(text="🧠 Память дома", callback_data="vault:hub"),
-                InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
-            ],
-            [
-                InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"),
-                InlineKeyboardButton(text="💊 Витамины", callback_data="med:list"),
-            ],
-            [
-                InlineKeyboardButton(text="💰 Деньги", callback_data="more:money"),
-                InlineKeyboardButton(text="📊 Итоги недели", callback_data="stats:week"),
-            ],
-            [
-                InlineKeyboardButton(text="🏋️ Спорт", callback_data="more:sport"),
-                InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
-            ],
-            [
-                InlineKeyboardButton(text="🤒 ЧП-пауза 24ч", callback_data="pulse:sick:prompt:more"),
-                InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
-            ],
-            [
-                InlineKeyboardButton(text="💬 Написать автору", callback_data="fb:start"),
-                InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
-            ],
-        ]
-    )
+def more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
+    btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+        InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+    ]
+    if is_module_enabled(user, "family"):
+        btns.append(InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"))
+    if is_module_enabled(user, "home"):
+        btns.extend([
+            InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"),
+            InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe:hub"),
+            InlineKeyboardButton(text="🧠 Память дома", callback_data="vault:hub"),
+            InlineKeyboardButton(text="💰 Деньги", callback_data="more:money"),
+        ])
+    btns.append(InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"))
+    if is_module_enabled(user, "wellness"):
+        btns.extend([
+            InlineKeyboardButton(text="💊 Витамины", callback_data="med:list"),
+            InlineKeyboardButton(text="🏋️ Спорт", callback_data="more:sport"),
+            InlineKeyboardButton(text="🤒 ЧП-пауза 24ч", callback_data="pulse:sick:prompt:more"),
+        ])
+    btns.extend([
+        InlineKeyboardButton(text="📊 Итоги недели", callback_data="stats:week"),
+        InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
+        InlineKeyboardButton(text="🧩 Модули", callback_data="settings:modules"),
+        InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
+        InlineKeyboardButton(text="💬 Написать автору", callback_data="fb:start"),
+        InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+    ])
+    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def food_menu_keyboard() -> InlineKeyboardMarkup:

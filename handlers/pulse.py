@@ -211,7 +211,7 @@ async def send_pulse_hub(
 
 @router.message(Command("karma"))
 @router.message(Command("pulse"))
-@router.message(lambda m: match_menu_label(m.text, {"сон и карма", "карма", "пульс"}))
+@router.message(lambda m: match_menu_label(m.text, {"сон и карма", "сон и ритм", "карма", "пульс"}))
 async def cmd_pulse_hub(message: types.Message, state: FSMContext, db) -> None:
     await state.clear()
     await send_pulse_hub(message, db)

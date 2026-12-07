@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tup
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import antiparalysis_service, calendar_service, fitness_nutrition, kitchen_ai, pulse_service
-from utils.profile import is_student_mode
+from utils.profile import is_module_enabled, is_student_mode
 from utils.rows import rows_to_dicts
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 
@@ -50,6 +50,11 @@ PACE_LABELS: Dict[str, str] = {
     "calm": "🐢 Спокойный",
     "balanced": "⚖️ Сбалансированный",
     "intense": "⚡ Плотный",
+}
+
+SCHEDULE_STYLE_LABELS: Dict[str, str] = {
+    "anchors": "⚓ Якоря дня",
+    "timeline": "🗓 Поминутный график",
 }
 
 
@@ -582,6 +587,7 @@ async def _allocate_wellness_and_hobby_blocks(
     slots: List[Tuple[int, int]],
     planned_drafts: List[Dict[str, Any]],
     fixed_event_starts: Sequence[int] = (),
+    include_workout: bool = True,
 ) -> List[Tuple[int, int]]:
     kept_kinds = {str(b.get("block_kind")) for b in kept_blocks}
     eff_floor = max(active_floor, work_floor)
@@ -611,8 +617,8 @@ async def _allocate_wellness_and_hobby_blocks(
             )
 
     # Спорт и движение (если сегодня ещё не было тренировки)
-    workouts_today = await repo.list_workout_logs(db, uid, limit=5, since_date=target_date)
-    if not workouts_today and "workout" not in kept_kinds:
+    workouts_today = await repo.list_workout_logs(db, uid, limit=5, since_date=target_date) if include_workout else []
+    if include_workout and not workouts_today and "workout" not in kept_kinds:
         pace = str(profile.get("pace") or "balanced")
         w_dur = 20 if pace == "calm" else 30
         w_title = "Короткая разминка 15м" if pace == "calm" else "Домашняя тренировка / прогулка 30м"
@@ -767,6 +773,7 @@ async def _allocate_plan_and_chore_blocks(
     preview_extra_tasks: Optional[Sequence[Dict[str, Any]]] = None,
     use_llm: bool = True,
     llm_client_instance: Optional[LLMClient] = None,
+    include_chores: bool = True,
 ) -> List[Tuple[int, int]]:
     # Подтягиваем просроченные дела ТОЛЬКО для сегодня/прошлого — никогда не крадём дела в будущий черновик!
     if target_date <= today_str:
@@ -903,7 +910,7 @@ async def _allocate_plan_and_chore_blocks(
             )
 
     # Бытовое регулярное дело (не дублируем, если в плане уже есть уборка, и не ставим в 07:15 раньше 09:00)
-    if not student and not placed_cleaning and not any(b.get("block_kind") == "chore" for b in kept_blocks):
+    if include_chores and not student and not placed_cleaning and not any(b.get("block_kind") == "chore" for b in kept_blocks):
         await repo.ensure_regular_tasks(db, uid, target_date)
         reg_due = await repo.list_regular_tasks(db, uid, due_only=True, local_date=target_date, due_in_days=1)
         chore_min = max(eff_floor, 9 * 60)
@@ -941,6 +948,7 @@ async def build_day_schedule(
     preview_extra_tasks: Optional[Sequence[Dict[str, Any]]] = None,
     use_llm: bool = True,
     llm_client_instance: Optional[LLMClient] = None,
+    replan_from_now: bool = False,
 ) -> Dict[str, Any]:
     """Собрать или вернуть актуальный тайм-блокированный график дня пользователя."""
     user = dict(user)
@@ -949,7 +957,10 @@ async def build_day_schedule(
     now = now_utc or utc_now()
     today_str = local_date_str(now, tz)
     target_date = str(local_date or today_str)
-    student = str(user.get("profile_mode") or "adult").lower() == "student"
+    student = is_student_mode(user)
+    if replan_from_now:
+        force_rebuild = True
+        preserve_done = True
 
     profile = await repo.get_or_create_agent_profile(db, uid)
     existing = await repo.list_agent_blocks(db, uid, target_date)
@@ -1019,6 +1030,8 @@ async def build_day_schedule(
     )
 
     slots = _free_windows(active_floor, sleep_min, busy_intervals)
+    if replan_from_now:
+        fixed_drafts = [d for d in fixed_drafts if hhmm_to_minutes(d.get("end_time")) > active_floor]
     planned_drafts: List[Dict[str, Any]] = list(fixed_drafts)
 
     # Утренний буфер сборов (подъём, умыться, зубы) — дела не лезут поверх пробуждения
@@ -1053,63 +1066,96 @@ async def build_day_schedule(
                 }
             )
 
-    if not student:
-        slots = await _allocate_meal_blocks(
+    style = str(profile.get("schedule_style") or "timeline")
+    mod_kitchen = is_module_enabled(user, "kitchen")
+    mod_home = is_module_enabled(user, "home")
+    mod_wellness = is_module_enabled(user, "wellness")
+
+    if style == "anchors":
+        fixed_summary = [f"{b['start_time']}–{b['end_time']} {b['title']}" for b in fixed_drafts]
+        await _allocate_plan_and_chore_blocks(
             db,
             uid,
             target_date,
+            today_str=today_str,
+            wake_str=wake_str,
+            sleep_str=sleep_str,
             wake_min=wake_min,
+            sleep_min=sleep_min,
+            student=student,
+            profile=profile,
+            active_floor=active_floor,
+            work_floor=work_floor,
+            kept_blocks=kept_blocks,
+            kept_source_keys=kept_source_keys,
+            fixed_events_summary=fixed_summary,
+            slots=slots,
+            planned_drafts=planned_drafts,
+            preview_extra_tasks=preview_extra_tasks,
+            use_llm=use_llm,
+            llm_client_instance=llm_client_instance,
+            include_chores=False,
+        )
+    else:
+        if not student and mod_kitchen:
+            slots = await _allocate_meal_blocks(
+                db,
+                uid,
+                target_date,
+                wake_min=wake_min,
+                sleep_min=sleep_min,
+                active_floor=active_floor,
+                work_floor=work_floor,
+                kept_source_keys=kept_source_keys,
+                kept_titles_cf=kept_titles_cf,
+                slots=slots,
+                planned_drafts=planned_drafts,
+            )
+
+        fixed_event_starts = [
+            hhmm_to_minutes(d.get("start_time"))
+            for d in [*fixed_drafts, *[b for b in kept_blocks if b.get("block_kind") == "event"]]
+            if d.get("start_time")
+        ]
+        slots = await _allocate_wellness_and_hobby_blocks(
+            db,
+            uid,
+            target_date,
+            profile=profile,
             sleep_min=sleep_min,
             active_floor=active_floor,
             work_floor=work_floor,
-            kept_source_keys=kept_source_keys,
-            kept_titles_cf=kept_titles_cf,
+            kept_blocks=kept_blocks,
             slots=slots,
             planned_drafts=planned_drafts,
+            fixed_event_starts=fixed_event_starts,
+            include_workout=mod_wellness,
         )
 
-    fixed_event_starts = [
-        hhmm_to_minutes(d.get("start_time"))
-        for d in [*fixed_drafts, *[b for b in kept_blocks if b.get("block_kind") == "event"]]
-        if d.get("start_time")
-    ]
-    slots = await _allocate_wellness_and_hobby_blocks(
-        db,
-        uid,
-        target_date,
-        profile=profile,
-        sleep_min=sleep_min,
-        active_floor=active_floor,
-        work_floor=work_floor,
-        kept_blocks=kept_blocks,
-        slots=slots,
-        planned_drafts=planned_drafts,
-        fixed_event_starts=fixed_event_starts,
-    )
-
-    fixed_summary = [f"{b['start_time']}–{b['end_time']} {b['title']}" for b in fixed_drafts]
-    await _allocate_plan_and_chore_blocks(
-        db,
-        uid,
-        target_date,
-        today_str=today_str,
-        wake_str=wake_str,
-        sleep_str=sleep_str,
-        wake_min=wake_min,
-        sleep_min=sleep_min,
-        student=student,
-        profile=profile,
-        active_floor=active_floor,
-        work_floor=work_floor,
-        kept_blocks=kept_blocks,
-        kept_source_keys=kept_source_keys,
-        fixed_events_summary=fixed_summary,
-        slots=slots,
-        planned_drafts=planned_drafts,
-        preview_extra_tasks=preview_extra_tasks,
-        use_llm=use_llm,
-        llm_client_instance=llm_client_instance,
-    )
+        fixed_summary = [f"{b['start_time']}–{b['end_time']} {b['title']}" for b in fixed_drafts]
+        await _allocate_plan_and_chore_blocks(
+            db,
+            uid,
+            target_date,
+            today_str=today_str,
+            wake_str=wake_str,
+            sleep_str=sleep_str,
+            wake_min=wake_min,
+            sleep_min=sleep_min,
+            student=student,
+            profile=profile,
+            active_floor=active_floor,
+            work_floor=work_floor,
+            kept_blocks=kept_blocks,
+            kept_source_keys=kept_source_keys,
+            fixed_events_summary=fixed_summary,
+            slots=slots,
+            planned_drafts=planned_drafts,
+            preview_extra_tasks=preview_extra_tasks,
+            use_llm=use_llm,
+            llm_client_instance=llm_client_instance,
+            include_chores=(not student and mod_home),
+        )
 
     planned_drafts.sort(key=lambda b: (b["start_time"], b["end_time"]))
     for idx, d in enumerate(planned_drafts):

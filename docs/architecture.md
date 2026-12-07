@@ -239,4 +239,10 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Пакетный триаж старых задач (`handlers/day_plan.py`, `handlers/day_agent.py`):** `dplan:stale_triage:{page}` с действиями `stale_done`, `stale_idea`, `stale_del`, `stale_all_idea_ask/do`, изоляцией `get_day_plan_item(db, uid, item_id)` и синхронизацией через `sync_removed_day_plan_item`; `/agent` синхронизирован через `antiparalysis_service.find_stale_tasks`.
 - **Буферы расписания (`services/day_agent_service.py`):** `_IN_PERSON_EVENT_RE` добавляет 20-мин буфер дороги до очных событий, а `_allocate_wellness_and_hobby_blocks` оставляет 15-мин буфер после тренировки перед началом фиксированных встреч/занятий.
 
+## Спокойная и модульная HiDL (Спринт 23)
+
+- **Модули профиля (`utils/profile.py`, `db/repos/users_repo.py`, `keyboards/common.py`):** 5 доменов (`day`, `kitchen`, `home`, `wellness`, `family`) управляются через `users.enabled_modules_json` и `users.karma_enabled`, динамически фильтруя `main_menu_keyboard`, `more_menu_keyboard`, `/start` и настройки (`⚙ Настройки → 🧩 Модули`, `🎮 Карма и тон`).
+- **`/today` без чувства вины (`utils/today.py`, `handlers/day_plan.py`):** gating секций и кнопок по модулям и свежести (`get_domain_freshness`, тихий пропуск заброшенных `КБЖУ 0/…` и `>7д` протухшей кладовки), баннер `🌱 С чистого листа` после `>= 3` дней паузы (`get_user_last_activity_date`, `last_fresh_start_date`) и мягкая амнистия задач старше 14 дней в `Идеи` (`dplan:stale_amnesty_ask/do`).
+- **Агент дня `⚓ Якоря дня` + `🌊 День поехал` (`services/day_agent_service.py`, `handlers/day_agent.py`):** `agent_profiles.schedule_style` (`anchors` vs `timeline`), переключение в настройках агента и кнопка `🌊 День поехал` (`replan_from_now=True`) для пересборки остатка дня от текущего времени без прошедших слотов.
+
 

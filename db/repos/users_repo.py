@@ -1235,3 +1235,121 @@ async def update_user_night_catch(
         (caught_at_utc, now, user_id),
     )
     await conn.commit()
+
+
+async def update_user_modules(
+    conn: aiosqlite.Connection, user_id: int, modules: Sequence[str]
+) -> List[str]:
+    """Сохранить включённые разделы HiDL пользователя (базовый 'day' всегда активен)."""
+    from utils.profile import format_modules_list
+
+    normalized = format_modules_list(modules)
+    now = utc_now_str()
+    await conn.execute(
+        "UPDATE users SET enabled_modules_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(normalized, ensure_ascii=False), now, int(user_id)),
+    )
+    await conn.commit()
+    return normalized
+
+
+async def update_user_karma_enabled(
+    conn: aiosqlite.Connection, user_id: int, enabled: bool
+) -> None:
+    """Включить или отключить систему кармы и строгий тон для пользователя."""
+    now = utc_now_str()
+    uid = int(user_id)
+    if enabled:
+        await conn.execute(
+            "UPDATE users SET karma_enabled = 1, updated_at = ? WHERE id = ?",
+            (now, uid),
+        )
+    else:
+        await conn.execute(
+            """
+            UPDATE users
+            SET karma_enabled = 0,
+                strictness = CASE WHEN strictness IN ('mom', 'strict') THEN 'neutral' ELSE strictness END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now, uid),
+        )
+    await conn.commit()
+
+
+async def mark_user_fresh_start(
+    conn: aiosqlite.Connection, user_id: int, date_str: str
+) -> None:
+    """Зафиксировать дату мягкого перезапуска («С чистого листа»)."""
+    now = utc_now_str()
+    await conn.execute(
+        "UPDATE users SET last_fresh_start_date = ?, updated_at = ? WHERE id = ?",
+        (str(date_str or "").strip(), now, int(user_id)),
+    )
+    await conn.commit()
+
+
+async def get_user_last_activity_date(
+    conn: aiosqlite.Connection, user_id: int
+) -> Optional[str]:
+    """Вернуть последнюю дату активности пользователя (YYYY-MM-DD) или None для новичка."""
+    uid = int(user_id)
+    queries = (
+        ("SELECT MAX(substr(updated_at, 1, 10)) FROM day_plan_items WHERE user_id = ? AND done = 1", (uid,)),
+        ("SELECT MAX(plan_date) FROM agent_day_blocks WHERE user_id = ? AND status = 'done'", (uid,)),
+        ("SELECT MAX(local_date) FROM pulse_checkins WHERE user_id = ? AND status = 'done'", (uid,)),
+        ("SELECT MAX(entry_date) FROM journal_entries WHERE user_id = ? AND is_deleted = 0", (uid,)),
+        ("SELECT MAX(local_date) FROM meal_logs WHERE user_id = ?", (uid,)),
+    )
+    dates: List[str] = []
+    for sql, params in queries:
+        cur = await conn.execute(sql, params)
+        row = await cur.fetchone()
+        val = str(row[0] or "").strip()[:10] if row and row[0] else ""
+        if len(val) == 10 and val[4] == "-" and val[7] == "-":
+            dates.append(val)
+    return max(dates) if dates else None
+
+
+async def get_domain_freshness(
+    conn: aiosqlite.Connection, user_id: int
+) -> Dict[str, Optional[str]]:
+    """Вернуть последние даты активности по холодильнику, КБЖУ и регулярке дома."""
+    uid = int(user_id)
+    cur_u = await conn.execute("SELECT household_id FROM users WHERE id = ?", (uid,))
+    row_u = await cur_u.fetchone()
+    hid = int(row_u["household_id"]) if row_u and row_u["household_id"] else None
+
+    if hid:
+        cur_p = await conn.execute(
+            "SELECT MAX(substr(updated_at, 1, 10)) FROM pantry_items WHERE (user_id = ? OR household_id = ?) AND is_active = 1",
+            (uid, hid),
+        )
+    else:
+        cur_p = await conn.execute(
+            "SELECT MAX(substr(updated_at, 1, 10)) FROM pantry_items WHERE user_id = ? AND is_active = 1",
+            (uid,),
+        )
+    row_p = await cur_p.fetchone()
+    pantry_d = str(row_p[0] or "").strip()[:10] if row_p and row_p[0] else None
+
+    cur_m = await conn.execute(
+        "SELECT MAX(substr(created_at, 1, 10)) FROM meal_logs WHERE user_id = ?",
+        (uid,),
+    )
+    row_m = await cur_m.fetchone()
+    meals_d = str(row_m[0] or "").strip()[:10] if row_m and row_m[0] else None
+
+    cur_r = await conn.execute(
+        "SELECT MAX(last_done_date) FROM regular_tasks WHERE user_id = ? AND COALESCE(last_done_date, '') != ''",
+        (uid,),
+    )
+    row_r = await cur_r.fetchone()
+    reg_d = str(row_r[0] or "").strip()[:10] if row_r and row_r[0] else None
+
+    return {
+        "pantry": pantry_d if pantry_d and len(pantry_d) == 10 else None,
+        "meals": meals_d if meals_d and len(meals_d) == 10 else None,
+        "regular_done": reg_d if reg_d and len(reg_d) == 10 else None,
+    }
