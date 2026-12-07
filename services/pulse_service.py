@@ -19,7 +19,7 @@ from utils.time import (
     parse_hhmm,
     tzinfo_from_string,
 )
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_student_mode
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -1656,6 +1656,8 @@ async def _process_due_pulse_checkin(
             slot_key == "bedtime" and chk_local_date and chk_local_date < local_date
         )
         if not quiet_midnight_bedtime:
+            if not is_karma_enabled(user):
+                return 0
             msg = (
                 f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
                 f"Карма: <b>{karma_res['delta']}</b> → <b>{karma_res['score_after']}/100</b>. Я это запомнила."

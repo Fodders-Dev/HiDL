@@ -171,6 +171,7 @@ CREATE TABLE IF NOT EXISTS users (
     enabled_modules_json TEXT NOT NULL DEFAULT '',
     karma_enabled INTEGER NOT NULL DEFAULT 1,
     last_fresh_start_date TEXT NOT NULL DEFAULT '',
+    today_compact INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -1239,6 +1240,7 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
         ("enabled_modules_json", "TEXT NOT NULL DEFAULT ''"),
         ("karma_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ("last_fresh_start_date", "TEXT NOT NULL DEFAULT ''"),
+        ("today_compact", "INTEGER NOT NULL DEFAULT 0"),
     )
 
     table_migrations: Tuple[Tuple[str, Tuple[Tuple[str, str], ...], bool], ...] = (

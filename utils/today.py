@@ -675,6 +675,7 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
                     callback_data="kitchen:fridge_expired_triage",
                 )
             )
+        opt_btns.append(types.InlineKeyboardButton(text="🗜 Коротко", callback_data="today:view:compact"))
         for i in range(0, len(opt_btns), 2):
             kb_buttons.append(opt_btns[i : i + 2])
     if state["stale_tasks"]:
@@ -714,7 +715,77 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
     return types.InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
 
-async def render_today(db, user, *, now_utc: datetime.datetime | None = None) -> Tuple[str, types.InlineKeyboardMarkup]:
+def _build_compact_today(state: Dict[str, Any]) -> Tuple[str, types.InlineKeyboardMarkup]:
+    user = state["user"]
+    now_utc = state["now_utc"]
+    local_date = state["local_date"]
+    summary_lines = _format_today_summary_lines(state)
+
+    lines: List[str] = []
+    if state.get("show_fresh_start"):
+        lines.append(
+            "🌱 <b>С возвращением!</b> Пауза — это нормально, можно начать сегодня с чистого листа."
+        )
+    lines.append(f"<b>План на {format_date_display(local_date)}</b>")
+    lines.append(summary_lines[0])
+
+    agent_blocks_today = state.get("agent_blocks_today") or []
+    if agent_blocks_today:
+        cur_blk, nxt_blk, _ = day_agent_service.get_current_and_next_block(
+            agent_blocks_today, format_time_local(now_utc, user["timezone"])
+        )
+        if cur_blk:
+            lines.append(f"🎬 Сейчас ({cur_blk['start_time']}–{cur_blk['end_time']}): {html.escape(str(cur_blk['title']))}")
+        elif nxt_blk:
+            lines.append(f"⏭ Дальше ({nxt_blk['start_time']}–{nxt_blk['end_time']}): {html.escape(str(nxt_blk['title']))}")
+
+    open_plan = [p for p in (state.get("plan_items") or []) if not p.get("done")]
+    if open_plan:
+        lines.append("<b>🎯 Главное сегодня:</b>")
+        for p in open_plan[:3]:
+            mark = "🔥 " if p.get("is_important") else "• "
+            lines.append(f"{mark}{html.escape(str(p.get('title') or ''))}")
+
+    cal_events = state.get("cal_events_today") or []
+    if cal_events:
+        now_hhmm = format_time_local(now_utc, user["timezone"])
+        upcoming_ev = next(
+            (ev for ev in cal_events if ev.get("is_all_day") or str(ev.get("end_time") or "") > now_hhmm),
+            cal_events[0],
+        )
+        when = "Весь день" if upcoming_ev.get("is_all_day") else f"{upcoming_ev.get('start_time')}–{upcoming_ev.get('end_time')}"
+        lines.append(f"🗓 Ближайшее: {when} · {html.escape(str(upcoming_ev.get('title') or ''))}")
+
+    kb_rows: List[List[types.InlineKeyboardButton]] = [
+        [
+            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+        ]
+    ]
+    if state.get("show_fresh_start"):
+        kb_rows.append([types.InlineKeyboardButton(text="🌱 С чистого листа", callback_data="dplan:fresh_start")])
+    kb_rows.append([
+        types.InlineKeyboardButton(text="📋 Подробно", callback_data="today:view:full"),
+        types.InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
+    ])
+    ancient_stale = state.get("ancient_stale") or []
+    if ancient_stale:
+        kb_rows.append([
+            types.InlineKeyboardButton(
+                text=f"🌱 Отпустить старые ({len(ancient_stale)})",
+                callback_data="dplan:stale_amnesty_ask",
+            )
+        ])
+    return "\n".join(lines), types.InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+async def render_today(
+    db,
+    user,
+    *,
+    now_utc: datetime.datetime | None = None,
+    compact: bool = False,
+) -> Tuple[str, types.InlineKeyboardMarkup]:
     """Build /today text and inline keyboard as dashboard."""
     user = dict(user)
     student = is_student_mode(user)
@@ -722,6 +793,8 @@ async def render_today(db, user, *, now_utc: datetime.datetime | None = None) ->
     local_date = local_date_str(now_utc, user["timezone"])
 
     state = await _collect_today_state(db, user, now_utc, local_date, student)
+    if compact and not student:
+        return _build_compact_today(state)
     summary_lines = _format_today_summary_lines(state)
     blocks = _format_today_detail_blocks(state, summary_lines)
     inline_kb = _build_today_inline_keyboard(state)

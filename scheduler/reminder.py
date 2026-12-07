@@ -16,7 +16,7 @@ from services import calendar_service, coach_knowledge, day_agent_service, fitne
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, should_trigger, tzinfo_from_string, utc_now
 from utils.gender import done_button_label, button_label, g
 from utils.logger import log_debug
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
 
 
 def _hhmm_to_min(hhmm: str) -> Optional[int]:
@@ -192,6 +192,8 @@ class ReminderScheduler:
             )
             for member in targets:
                 m_dict = dict(member)
+                if not is_module_enabled(m_dict, "family"):
+                    continue
                 local_date = local_date_str(now, m_dict.get("timezone") or "UTC")
                 if m_dict.get("quiet_mode") or (m_dict.get("pause_until") and local_date <= str(m_dict["pause_until"])):
                     continue
@@ -586,6 +588,8 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
+            if not is_module_enabled(user, "wellness"):
+                continue
             local_date = local_date_str(now_utc, user["timezone"])
             
             # Проверки паузы
@@ -653,6 +657,8 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
+            if not is_module_enabled(user, "wellness"):
+                continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user["pause_until"] and local_date <= (user["pause_until"] or ""):
                 continue
@@ -898,7 +904,7 @@ class ReminderScheduler:
                 else []
             )
             # Water reminders
-            if wellness["water_enabled"]:
+            if wellness["water_enabled"] and is_module_enabled(user, "wellness"):
                 for t in water_times:
                     key = f"{local_date}-{t}"
                     if wellness.get("water_last_key") == key:
@@ -932,7 +938,9 @@ class ReminderScheduler:
                             )
                             wellness["water_last_key"] = key
             # Meal reminders (only when legacy pings active; water works regardless)
-            if wellness.get("meal_enabled") and not student_mode and self._legacy_pings_active(user):
+            if wellness.get("meal_enabled") and not student_mode and self._legacy_pings_active(user) and (
+                is_module_enabled(user, "kitchen") or is_module_enabled(user, "wellness")
+            ):
                 for t in meal_times:
                     key = f"{local_date}-{t}"
                     if wellness.get("meal_last_key") == key:
@@ -981,7 +989,7 @@ class ReminderScheduler:
         now_utc = utc_now()
         for user in users:
             user = dict(user)
-            if is_student_mode(user):
+            if is_student_mode(user) or not is_module_enabled(user, "home"):
                 continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user.get("pause_until") and local_date <= (user["pause_until"] or ""):
@@ -1003,7 +1011,7 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
-            if is_student_mode(user):
+            if is_student_mode(user) or not is_module_enabled(user, "home"):
                 continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user.get("pause_until") and local_date <= (user["pause_until"] or ""):
@@ -1058,7 +1066,7 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
-            if is_student_mode(user):
+            if is_student_mode(user) or not is_module_enabled(user, "home"):
                 continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user.get("pause_until") and local_date <= (user["pause_until"] or ""):
@@ -1106,7 +1114,7 @@ class ReminderScheduler:
         sent_count = 0
         for user_row in users:
             user = dict(user_row)
-            if is_student_mode(user):
+            if is_student_mode(user) or not is_module_enabled(user, "wellness"):
                 continue
             goal = str(user.get("weight_goal") or "loss").strip().lower()
             if goal == "mindful":
@@ -1509,7 +1517,7 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
-            if not user.get("sleep_mode_enabled"):
+            if not user.get("sleep_mode_enabled") or not is_module_enabled(user, "wellness"):
                 continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user["pause_until"] and local_date <= (user["pause_until"] or ""):
@@ -1566,6 +1574,8 @@ class ReminderScheduler:
         users = await repo.list_users(self.conn)
         for user_row in users:
             user = dict(user_row)
+            if not is_module_enabled(user, "wellness"):
+                continue
             local_date = local_date_str(now_utc, user["timezone"])
             if user["pause_until"] and local_date <= (user["pause_until"] or ""):
                 continue
@@ -1631,7 +1641,9 @@ class ReminderScheduler:
         for row in due_rows:
             uid = int(row["user_id"])
             user_row = users_map.get(uid)
-            if not user_row or is_student_mode(user_row):
+            if not user_row or is_student_mode(user_row) or not (
+                is_module_enabled(user_row, "kitchen") or is_module_enabled(user_row, "wellness")
+            ):
                 await repo.resolve_pending_meal(self.conn, int(row["id"]), status="cancelled")
                 continue
             await inbox_service.commit_pending_meal(
@@ -1652,7 +1664,7 @@ class ReminderScheduler:
         sent_count = 0
         for user_row in users:
             user = dict(user_row)
-            if is_student_mode(user):
+            if is_student_mode(user) or not is_module_enabled(user, "wellness"):
                 continue
             if not int(user.get("nutrition_checkin_enabled", 1)):
                 continue
@@ -1819,8 +1831,18 @@ class ReminderScheduler:
             until_str=(until_utc + datetime.timedelta(days=1)).isoformat(),
             limit=50,
         )
+        users_map = await repo.list_users_by_ids(
+            self.conn, [int(r["user_id"]) for r in rows]
+        ) if rows else {}
         sent_count = 0
         for row in rows:
+            kind = str(row.get("kind") or "place")
+            u_row = users_map.get(int(row["user_id"]))
+            if u_row and not (
+                is_module_enabled(u_row, "home")
+                or (kind == "health_doc" and is_module_enabled(u_row, "wellness"))
+            ):
+                continue
             tz = str(row.get("timezone") or "UTC")
             local_today = local_date_str(now_naive, tz)
             ev_date = str(row.get("event_date") or "").strip()

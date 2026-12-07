@@ -1290,6 +1290,18 @@ async def mark_user_fresh_start(
     await conn.commit()
 
 
+async def update_user_today_compact(
+    conn: aiosqlite.Connection, user_id: int, compact: bool
+) -> None:
+    """Переключить компактный режим отображения /today для пользователя."""
+    now = utc_now_str()
+    await conn.execute(
+        "UPDATE users SET today_compact = ?, updated_at = ? WHERE id = ?",
+        (1 if compact else 0, now, int(user_id)),
+    )
+    await conn.commit()
+
+
 async def get_user_last_activity_date(
     conn: aiosqlite.Connection, user_id: int
 ) -> Optional[str]:

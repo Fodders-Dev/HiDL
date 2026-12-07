@@ -308,6 +308,25 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Сохранено")
         return
+    if action == "mod_enable" and len(parts) > 2:
+        mod_key = parts[2]
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        if mod_key in ALL_MODULES and mod_key != "day":
+            cur = list(get_enabled_modules(user))
+            if mod_key not in cur:
+                cur.append(mod_key)
+                await repo.update_user_modules(db, int(user["id"]), format_modules_list(cur))
+                user = dict(await repo.get_user(db, int(user["id"])))
+            mod_title = MODULE_META[mod_key][1]
+            await callback.message.answer(
+                f"✅ Подключила модуль «<b>{html.escape(mod_title)}</b>» — меню обновлено 👇",
+                reply_markup=main_menu_keyboard(user),
+                parse_mode="HTML",
+            )
+            await callback.answer("Модуль подключён ✅")
+            return
+        await callback.answer()
+        return
     if action == "modules_apply":
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
         await callback.message.answer(

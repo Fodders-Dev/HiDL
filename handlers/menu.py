@@ -60,7 +60,7 @@ async def cmd_today(message: types.Message, db, state: FSMContext) -> None:
     await state.clear()
     user_row = await ensure_user(db, message.from_user.id, message.from_user.full_name)
     user = dict(user_row)
-    text, kb = await render_today(db, user)
+    text, kb = await render_today(db, user, compact=bool(user.get("today_compact")))
     await message.answer(text, reply_markup=kb or main_menu_keyboard(user), parse_mode="HTML")
 
 
@@ -175,9 +175,21 @@ async def today_menu(callback: types.CallbackQuery, db) -> None:
     user_row = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
     user = dict(user_row)
     from utils.today import render_today
-    text, kb = await render_today(db, user)
+    text, kb = await render_today(db, user, compact=bool(user.get("today_compact")))
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
+
+
+@router.callback_query(lambda c: c.data in {"today:view:compact", "today:view:full"})
+async def today_view_toggle(callback: types.CallbackQuery, db) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    is_compact = callback.data == "today:view:compact"
+    await repo.update_user_today_compact(db, int(user["id"]), is_compact)
+    user = dict(await repo.get_user(db, int(user["id"])))
+    from utils.today import render_today
+    text, kb = await render_today(db, user, compact=is_compact)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer("Короткий вид" if is_compact else "Подробный вид")
 
 
 @router.message(lambda m: match_menu_label(m.text, {"настройки"}))

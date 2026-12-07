@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from db import repositories as repo
 from services import day_agent_service, fitness_nutrition
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.time import format_date_display, local_date_str, utc_now
 
@@ -29,9 +29,12 @@ async def build_weekly_review(
     iso_y, iso_w, _ = d_today.isocalendar()
     week_key = f"{iso_y}-W{iso_w:02d}"
     student = is_student_mode(user)
+    mod_wellness = (not student) and is_module_enabled(user, "wellness")
+    mod_home = (not student) and is_module_enabled(user, "home")
+    karma_on = is_karma_enabled(user)
 
     # 1. Вес (только последний тренд, строго личные)
-    weight_rows = [row_to_dict(r) for r in await repo.list_weights(db, uid, limit=20)]
+    weight_rows = [row_to_dict(r) for r in await repo.list_weights(db, uid, limit=20)] if mod_wellness else []
     latest_weight = float(weight_rows[0]["weight"]) if weight_rows else None
     week_weights = [
         w for w in weight_rows if str(w.get("created_at") or "")[:10] >= start_date
@@ -42,14 +45,14 @@ async def build_weekly_review(
     elif len(weight_rows) >= 2:
         weight_delta = round(float(weight_rows[0]["weight"]) - float(weight_rows[1]["weight"]), 1)
 
-    # 2. КБЖУ за 7 дней (для взрослых)
+    # 2. КБЖУ за 7 дней (если включён модуль Здоровье/КБЖУ)
     meal_days = 0
     avg_kcal = 0
     avg_protein = 0.0
     protein_hit_days = 0
     target_kcal = 0
     target_protein = 0
-    if not student:
+    if mod_wellness:
         targets = fitness_nutrition.calculate_daily_targets(user, latest_weight=weight_rows[0] if weight_rows else None)
         target_kcal = int(targets.get("kcal") or 0)
         target_protein = int(targets.get("protein_g") or 0)
@@ -98,10 +101,10 @@ async def build_weekly_review(
     agent_total = int(ag_row.get("total_cnt") or 0)
     agent_done = int(ag_row.get("done_cnt") or 0)
 
-    # 4. Финансы против лимитов (скрыто в student)
+    # 4. Финансы против лимитов (если включён Дом и быт)
     spent_week = 0.0
     cat_alerts: List[str] = []
-    if not student:
+    if mod_home:
         exp_rows = rows_to_dicts(await repo.expenses_last_days(db, uid, days=7))
         spent_week = round(sum(float(e.get("amount") or 0) for e in exp_rows), 1)
         limits = rows_to_dicts(await repo.list_budget_categories(db, uid))
@@ -125,14 +128,15 @@ async def build_weekly_review(
         1 for c in checkins if c.get("slot_key") == "bedtime" and c.get("status") == "done"
     )
 
+    sub_line = f"<i>Неделя {week_key} · Карма: {karma_score}/100</i>" if karma_on else f"<i>Неделя {week_key} · Спокойный режим</i>"
     lines: List[str] = [
         f"📊 <b>Итоги недели ({format_date_display(start_date)}–{format_date_display(local_today)})</b>",
-        f"<i>Неделя {week_key} · Карма: {karma_score}/100</i>",
+        sub_line,
         "",
         f"🎯 <b>Дела и Агент дня:</b> задачи {tasks_done}/{tasks_total} · блоки дня {agent_done}/{agent_total}",
         f"🌙 <b>Сон и режим:</b> отбой в срок {bed_ok}/7 · серия сна {sleep_streak} · долг {sleep_debt} проп.",
     ]
-    if not student:
+    if mod_wellness:
         if meal_days:
             lines.append(
                 f"🍽 <b>Питание ({meal_days} дн.):</b> ~{avg_kcal}/{target_kcal} ккал · "
@@ -147,6 +151,7 @@ async def build_weekly_review(
                 else ""
             )
             lines.append(f"⚖️ <b>Вес:</b> {latest_weight:.1f} кг{d_txt}")
+    if mod_home:
         fin_line = f"💸 <b>Траты за 7 дн.:</b> {spent_week:.0f} ₽"
         if cat_alerts:
             fin_line += " · лимиты: " + html.escape(", ".join(cat_alerts))

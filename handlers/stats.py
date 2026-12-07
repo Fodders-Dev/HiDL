@@ -4,9 +4,10 @@ from collections import defaultdict
 from aiogram import Router, types
 from aiogram.filters import Command
 
+from config import get_owner_telegram_id
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from services import weekly_review_service
+from services import analytics_service, weekly_review_service
 from utils.sender import clamp_telegram_text, safe_edit
 from utils.time import local_date_str, utc_now
 from utils.tone import tone_message
@@ -251,3 +252,15 @@ async def stats_week_cb(callback: types.CallbackQuery, db) -> None:
         parse_mode="HTML",
     )
     await callback.answer()
+
+
+@router.message(Command("admin_stats"))
+async def cmd_admin_stats(message: types.Message, db) -> None:
+    """Владелец-only аналитика удержания DAU/WAU/D2/D7 и модулей."""
+    owner_id = get_owner_telegram_id()
+    uid_tg = int(getattr(getattr(message, "from_user", None), "id", 0) or 0)
+    if not owner_id or uid_tg != owner_id:
+        return
+    report = await analytics_service.build_retention_report(db)
+    text = analytics_service.format_retention_report(report, use_html=True)
+    await message.answer(clamp_telegram_text(text), parse_mode="HTML")

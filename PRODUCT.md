@@ -50,7 +50,7 @@ A human-toned **"day producer"** (женский род, without corporate jargo
 ## Evidence on Hand
 
 - Working production Telegram bot (`@HiDL_bot`) and MCP 2.0 server (`https://hidl.fodders.ru`).
-- 317 passing automated unit/integration tests (`tests/test_*.py`), smoke suite (`tests/smoke.py`), OOUX/Breadboard specification (`docs/hidl-object-map.md`), and module architecture (`docs/architecture.md`).
+- 323 passing automated unit/integration tests (`tests/test_*.py`), smoke suite (`tests/smoke.py`), OOUX/Breadboard specification (`docs/hidl-object-map.md`), and module architecture (`docs/architecture.md`).
 - **Explicit absences (never fabricate):** No published pricing tiers, external customer testimonials, case studies, press coverage, or third-party benchmark claims exist yet.
 
 ## Product Principles

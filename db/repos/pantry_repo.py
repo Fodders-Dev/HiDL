@@ -494,3 +494,44 @@ async def restore_pantry_item(
         str(item_data.get("category") or "продукты"),
         item_data.get("low_threshold"),
     )
+
+
+async def touch_pantry_item(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    item_id: int,
+) -> bool:
+    """Подтвердить наличие продукта при ревизии (обновить updated_at в рамках владельца/дома)."""
+    now = utc_now_str()
+    uid = int(user_id)
+    hid = await get_or_create_household(conn, uid)
+    cur = await conn.execute(
+        """
+        UPDATE pantry_items
+        SET updated_at = ?
+        WHERE id = ? AND is_active = 1 AND (user_id = ? OR household_id = ?)
+        """,
+        (now, int(item_id), uid, int(hid)),
+    )
+    await conn.commit()
+    return (cur.rowcount or 0) > 0
+
+
+async def touch_all_pantry_items(
+    conn: aiosqlite.Connection,
+    user_id: int,
+) -> int:
+    """Подтвердить актуальность всех активных продуктов в холодильнике пользователя/дома."""
+    now = utc_now_str()
+    uid = int(user_id)
+    hid = await get_or_create_household(conn, uid)
+    cur = await conn.execute(
+        """
+        UPDATE pantry_items
+        SET updated_at = ?
+        WHERE is_active = 1 AND (user_id = ? OR household_id = ?)
+        """,
+        (now, uid, int(hid)),
+    )
+    await conn.commit()
+    return int(cur.rowcount or 0)

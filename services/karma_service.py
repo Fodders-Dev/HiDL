@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from db import repositories as repo
 from utils.time import format_time_local, local_date_str, utc_now
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_student_mode
 
 SICK_FREEZE_MONTHLY_LIMIT = 2
 SICK_FREEZE_HOURS = 24
@@ -231,6 +231,17 @@ async def record_karma_event(
     old_score = int(state.get("score") if state.get("score") is not None else 70)
     old_mode = get_karma_mode(old_score, user)
 
+    if delta < 0 and not is_karma_enabled(user):
+        return {
+            "score_before": old_score,
+            "score_after": old_score,
+            "delta": 0,
+            "frozen": False,
+            "mode": old_mode,
+            "mode_changed": False,
+            "state": state,
+        }
+
     frozen = delta < 0 and is_sick_freeze_active(user, now)
     actual_delta = 0 if frozen else int(delta)
     new_score = max(0, min(100, old_score + actual_delta))
@@ -371,6 +382,19 @@ def format_karma_screen(
             continue
         icon = status_icons.get(str(row.get("status") or "pending"), "⏳")
         today_items.append(f"{icon} {slot_titles[sk]}")
+
+    if not is_karma_enabled(user):
+        calm_lines = [
+            "<b>🌙 Сон и ритм</b>",
+            "<i>Спокойный режим: баллы кармы и строгие напоминания отключены.</i>",
+            "",
+            "<b>🕒 График сна и ритм:</b>",
+            *sched_lines,
+        ]
+        if today_items:
+            calm_lines.append("")
+            calm_lines.append("<b>🌤 Чек-ины сегодня:</b> " + " · ".join(today_items))
+        return "\n".join(calm_lines)
 
     callout = domain_debt_callout(state)
     lines = [

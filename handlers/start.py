@@ -11,7 +11,7 @@ from keyboards.common import main_menu_keyboard
 from services import desk_service, household_service
 from utils import texts
 from utils.time import is_valid_timezone, parse_hhmm, tzinfo_from_string, utc_now
-from utils.profile import ALL_MODULES, MODULE_META, format_modules_list, is_student_mode
+from utils.profile import ALL_MODULES, MODULE_META, format_modules_list, is_karma_enabled, is_module_enabled, is_student_mode
 from utils.sender import safe_edit
 
 router = Router()
@@ -616,23 +616,56 @@ async def cmd_help(message: types.Message, db) -> None:
         )
         return
     has_desk = bool(user and await desk_service.get_link_for_user(db, int(user["id"])))
-    desk_line = "• 📚 /desk — занятия и задания из Fodder's Desk\n" if has_desk else ""
+    mod_k = is_module_enabled(user, "kitchen")
+    mod_h = is_module_enabled(user, "home")
+    mod_w = is_module_enabled(user, "wellness")
+    mod_f = is_module_enabled(user, "family")
+    karma_on = is_karma_enabled(user)
+
+    bullets = ["• 📅 Сегодня — план дня, главное сейчас и прогресс"]
+    if mod_k:
+        bullets.append("• 🍽 Еда и покупки — рецепты, холодильник и список покупок")
+    if karma_on:
+        bullets.append("• 🌙 Сон и карма — мягкий режим дня и чек-ины")
+    elif mod_w:
+        bullets.append("• 🌙 Сон и ритм — график сна и мягкие чек-ины")
+    bullets.append("• 🗓 Расписание и 📓 Дневник — события, мысли и дела")
+    extra_names = ["🎬 Агент дня", "☕ Фокус"]
+    if mod_f:
+        extra_names.append("🏠 Наш дом (пара)")
+    if mod_h:
+        extra_names.extend(["👗 Гардероб", "🧠 Память дома", "🧹 Уборка", "💰 Деньги"])
+    if mod_w:
+        extra_names.extend(["💊 Витамины", "🏋️ Спорт", "🔥 КБЖУ"])
+    extra_names.append("🧩 Модули и ⚙ Настройки")
+    bullets.append("• ⚙ Ещё — " + ", ".join(extra_names))
+    if has_desk:
+        bullets.append("• 📚 /desk — занятия и задания из Fodder's Desk")
+
+    cmds = ["/agent", "/evening", "/week", "/today", "/diary"]
+    if mod_k:
+        cmds.append("/pantry")
+    if mod_h:
+        cmds.extend(["/wardrobe", "/vault"])
+    if mod_f:
+        cmds.append("/house")
+    cmds.extend(["/reminders", "/sleep", "/settings", "/feedback"])
+
+    examples = ["• «купить молоко, завтра в 15 позвонить маме»"]
+    if mod_h:
+        examples.append("• «что надеть сегодня?», «где лежит загранпаспорт?», «потратил 650 на кофе»")
+    if mod_k or mod_w:
+        examples.append("• «что на завтрак?» или скинуть фото еды / скрин корзины")
+    examples.append("• задать вопрос по сну, делам или плану")
+
     await message.answer(
         "В обычной жизни достаточно кнопок меню внизу — команды учить не нужно.\n\n"
-        "• 📅 Сегодня — план дня, рутины, прогресс\n"
-        "• 🍽 Еда и покупки — рецепты, КБЖУ, холодильник и список покупок\n"
-        "• 🌙 Сон и карма — мягкий режим дня и чек-ины\n"
-        "• 🗓 Расписание и 📓 Дневник — события, мысли и дела\n"
-        "• ⚙ Ещё — 👗 Гардероб, 🧠 Память дома, 🏠 Наш дом (пара), 🧹 Уборка и быт, 💰 Деньги, 🏋️ Спорт, ☕ Фокус и ⚙ Настройки\n"
-        f"{desk_line}\n"
-        "✨ <b>Попробуй просто написать или надиктовать голосом в чат:</b>\n"
-        "• «купить молоко, завтра в 15 позвонить маме, потратил 650 на кофе»\n"
-        "• «что надеть сегодня?», «где лежит загранпаспорт?», «что на завтрак?»\n"
-        "• скинуть фото еды, вещи (подпись «гардероб») или полочки/аптечки/бардака\n"
-        "• задать вопрос по питанию, сну или плану\n\n"
-        "Полезные команды:\n"
-        "/agent • /evening • /week • /today • /wardrobe • /vault • /diary • /pantry • /house • /reminders • /sleep • /settings • /feedback\n"
-        "/help_now — срочная поддержка, когда мало сил",
+        + "\n".join(bullets)
+        + "\n\n✨ <b>Попробуй просто написать или надиктовать голосом в чат:</b>\n"
+        + "\n".join(examples)
+        + "\n\nПолезные команды:\n"
+        + " • ".join(cmds)
+        + "\n/help_now — срочная поддержка, когда мало сил",
         reply_markup=main_menu_keyboard(user),
         parse_mode="HTML",
     )

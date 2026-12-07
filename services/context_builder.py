@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from db import repositories as repo
 from services import calendar_service, fitness_nutrition, karma_service, pulse_service
 from utils.rows import rows_to_dicts
-from utils.profile import is_student_mode
+from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
 from utils.time import format_time_local, local_date_str, parse_hhmm, utc_now
 
 DIET_LABELS = {
@@ -334,6 +334,10 @@ async def build_user_day_snapshot(
         "meal_plan_today": [] if student else meal_plan_today,
         "meal_profile": meal_profile,
         "student_mode": student,
+        "karma_enabled": is_karma_enabled(user),
+        "mod_kitchen": is_module_enabled(user, "kitchen"),
+        "mod_home": is_module_enabled(user, "home"),
+        "mod_wellness": is_module_enabled(user, "wellness"),
         "weight_goal": str(user.get("weight_goal") or "loss"),
         "coach_mode": str(user.get("coach_mode") or "balanced"),
         "coach_directive": fitness_nutrition.get_coach_directive(user, student=student),
@@ -352,15 +356,18 @@ async def build_user_day_snapshot(
 
 def _format_nutrition_block(snapshot: Dict[str, Any]) -> List[str]:
     lines: List[str] = []
-    pantry_names = [str(p.get("name") or "") for p in snapshot["pantry_items"][:12] if p.get("name")]
-    pantry_str = ", ".join(pantry_names) if pantry_names else "пусто"
-    shop_names = [str(s.get("item_name") or "") for s in snapshot["shopping_unbought"][:6] if s.get("item_name")]
-    shop_str = ", ".join(shop_names) if shop_names else "пусто"
+    if snapshot.get("mod_kitchen", True):
+        pantry_names = [str(p.get("name") or "") for p in snapshot["pantry_items"][:12] if p.get("name")]
+        pantry_str = ", ".join(pantry_names) if pantry_names else "пусто"
+        shop_names = [str(s.get("item_name") or "") for s in snapshot["shopping_unbought"][:6] if s.get("item_name")]
+        shop_str = ", ".join(shop_names) if shop_names else "пусто"
 
-    lines.append(
-        f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}. "
-        f"Холодильник: {pantry_str}. Покупки: {shop_str}."
-    )
+        lines.append(
+            f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}. "
+            f"Холодильник: {pantry_str}. Покупки: {shop_str}."
+        )
+    if not snapshot.get("mod_wellness", True):
+        return lines
     if snapshot.get("coach_directive"):
         lines.append(str(snapshot["coach_directive"]))
     n_adv = snapshot.get("nutrition_advice")
@@ -504,10 +511,19 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     )
     if snapshot.get("late_wake_time"):
         pulse_core += f", поздний подъём отмечен в {snapshot['late_wake_time']}"
+    karma_on = bool(snapshot.get("karma_enabled", True))
+    if student:
+        karma_line = f"Тон: спокойный бережный ритм (ученик). {tone_directives.get('strict', '')}"
+    elif karma_on:
+        karma_line = f"Карма: {score}/100 ({mode['emoji']} {mode['label']}), долги: {debts_str}. {tone_directives.get(mode_code, '')}"
+    else:
+        karma_line = (
+            "Режим: спокойный (карма отключена — не упоминай баллы кармы/долги и не используй строгий тон или КАПС)."
+        )
     lines = [
         "=== Снимок дня пользователя ===",
         f"Сейчас: {snapshot['local_date']} {snapshot['local_time']} ({snapshot['timezone']}), подъём {snapshot['wake_up_time']}, отбой {snapshot['sleep_time']} ({sleep_left_str}).",
-        f"Карма: {score}/100 ({mode['emoji']} {mode['label']}), долги: {debts_str}. {tone_directives.get(mode_code, '')}",
+        karma_line,
         f"Пульс: {pulse_core}, ЧП-заморозка={'да' if snapshot.get('sick_freeze_active') else 'нет'}.",
         f"Задачи на сегодня (открыто {len(snapshot['pending_tasks'])}, закрыто {snapshot['done_tasks_count']}): {pending_str}.",
     ]
@@ -540,7 +556,7 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
         ]
         if rem_parts:
             lines.append("Напоминания: " + "; ".join(rem_parts) + ".")
-    if not student:
+    if not student and snapshot.get("mod_home", True):
         m_spent = float(snapshot.get("month_spent") or 0.0)
         m_lim = snapshot.get("monthly_limit")
         if m_spent > 0 or m_lim:
@@ -548,7 +564,7 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
             lines.append(f"Финансы за месяц: потрачено {m_spent:.0f} ₽{lim_txt}.")
     if snapshot.get("today_diary"):
         lines.append("Заметки дня: " + "; ".join(snapshot["today_diary"][:3]) + ".")
-    last_ev = str(state.get("last_event_summary") or "").strip()
+    last_ev = str(state.get("last_event_summary") or "").strip() if karma_on else ""
     if last_ev:
         lines.append(f"Последнее событие кармы: {last_ev}.")
     if snapshot.get("portrait_text"):

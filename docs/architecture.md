@@ -245,4 +245,11 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **`/today` без чувства вины (`utils/today.py`, `handlers/day_plan.py`):** gating секций и кнопок по модулям и свежести (`get_domain_freshness`, тихий пропуск заброшенных `КБЖУ 0/…` и `>7д` протухшей кладовки), баннер `🌱 С чистого листа` после `>= 3` дней паузы (`get_user_last_activity_date`, `last_fresh_start_date`) и мягкая амнистия задач старше 14 дней в `Идеи` (`dplan:stale_amnesty_ask/do`).
 - **Агент дня `⚓ Якоря дня` + `🌊 День поехал` (`services/day_agent_service.py`, `handlers/day_agent.py`):** `agent_profiles.schedule_style` (`anchors` vs `timeline`), переключение в настройках агента и кнопка `🌊 День поехал` (`replan_from_now=True`) для пересборки остатка дня от текущего времени без прошедших слотов.
 
+## Сквозная модульность, компактный `/today`, ревизия и аналитика (Спринт 24)
+
+- **Планировщик и zero-guilt карма (`scheduler/reminder.py`, `services/karma_service.py`):** все доменные тики фильтруются по `is_module_enabled` (`wellness`, `home`, `kitchen`, `family`), а при `karma_enabled=0` не начисляются штрафы и долги (`record_karma_event`).
+- **Сквозная согласованность (`handlers/{pulse,start}.py`, `services/{day_agent_service,weekly_review_service,context_builder}.py`):** экраны `/pulse` («Сон и ритм»), `/evening`, `/week`, `/help` и LLM-снимок адаптированы к модулям и выключенной карме.
+- **Самораскрывающийся инбокс и компактный `/today` (`services/inbox_service.py`, `handlers/{settings,menu}.py`, `utils/today.py`):** кнопка `➕ Подключить «Модуль»` (`settings:mod_enable:*`) при захвате сущности из скрытого домена и 1-тап переключатель `/today` `🗜 Коротко` ↔ `📋 Подробно` (`users.today_compact`).
+- **Ревизия холодильника и аналитика (`db/repos/pantry_repo.py`, `handlers/{kitchen,stats}.py`, `services/analytics_service.py`, `tools/retention_report.py`):** постраничная ревизия кладовки (`✅ Есть` / `🗑 Нет` / `✅ Всё актуально`), владелец-only `/admin_stats` и read-only CLI-отчёт по DAU/WAU и D2/D7 удержанию.
+
 

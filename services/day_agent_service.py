@@ -2006,15 +2006,18 @@ async def build_evening_review(
         f"🌙 <b>Вечернее закрытие дня · {format_date_display(local_today)}</b>",
         f"• Агент дня: закрыто <b>{len(done_blocks)}/{len(blocks)}</b> блоков · План дня: <b>{len(dp_done)}/{len(dp_rows)}</b> дел.",
     ]
-    if not student:
+    if not student and is_module_enabled(user, "wellness"):
         try:
             adv = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
             eaten = adv.get("eaten") or {}
             targs = adv.get("targets") or {}
-            lines.append(
-                f"• КБЖУ за сегодня: <b>{int(eaten.get('kcal') or 0)}/{int(targs.get('kcal') or 0)} ккал</b> · "
-                f"белок {float(eaten.get('protein_g') or 0):.0f}/{int(targs.get('protein_g') or 0)} г"
-            )
+            meals_cnt = int(eaten.get("meals_count") or 0)
+            has_goal = bool((user.get("weight_goal") or "").strip()) or int(user.get("custom_kcal_target") or 0) > 0
+            if meals_cnt > 0 or has_goal:
+                lines.append(
+                    f"• КБЖУ за сегодня: <b>{int(eaten.get('kcal') or 0)}/{int(targs.get('kcal') or 0)} ккал</b> · "
+                    f"белок {float(eaten.get('protein_g') or 0):.0f}/{int(targs.get('protein_g') or 0)} г"
+                )
         except Exception:
             pass
 

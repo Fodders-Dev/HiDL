@@ -2647,13 +2647,23 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
                 text += f"• {_h(i.get('name',''))} — {format_quantity(i['amount'], i['unit'])}{low}\n"
 
     kb_rows: list[list[InlineKeyboardButton]] = []
+    audit_row: list[InlineKeyboardButton] = []
     if expired_cnt:
-        kb_rows.append([
+        audit_row.append(
             InlineKeyboardButton(
-                text=f"🧹 Разобрать просрочку ({expired_cnt})",
+                text=f"🧹 Просрочка ({expired_cnt})",
                 callback_data="kitchen:fridge_expired_triage:0",
             )
-        ])
+        )
+    if items:
+        audit_row.append(
+            InlineKeyboardButton(
+                text="🔄 Ревизия",
+                callback_data="kitchen:fridge_audit:0",
+            )
+        )
+    if audit_row:
+        kb_rows.append(audit_row)
     kb_rows.extend([
         [
             InlineKeyboardButton(text="➕ Добавить", callback_data="kitchen:fridge_add"),
@@ -2826,6 +2836,116 @@ async def _find_user_pantry_item(db, user_id: int, pid: int) -> Optional[Dict[st
         return None
     items = rows_to_dicts(await repo.list_pantry_items(db, int(user_id)))
     return next((it for it in items if int(it.get("id") or 0) == int(pid)), None)
+
+
+async def _build_fridge_audit_payload(
+    db, user: Dict[str, Any], page: int = 0
+) -> Tuple[str, InlineKeyboardMarkup]:
+    items = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+    items.sort(key=lambda x: (str(x.get("updated_at") or ""), int(x.get("id") or 0)))
+    if not items:
+        return (
+            "🔄 <b>Ревизия холодильника</b>\n\nХолодильник сейчас пуст — проверять нечего.",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge")]]
+            ),
+        )
+    per_page = 4
+    total = len(items)
+    max_page = max(0, (total - 1) // per_page)
+    eff_page = max(0, min(int(page), max_page))
+    chunk = items[eff_page * per_page : (eff_page + 1) * per_page]
+
+    lines = [
+        f"🔄 <b>Ревизия холодильника ({total})</b>",
+        f"<i>Сверху самые давно не проверявшиеся позиции (стр. {eff_page + 1}/{max_page + 1}):</i>",
+        "",
+    ]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for it in chunk:
+        pid = int(it["id"])
+        name = str(it.get("name") or "Продукт").strip()
+        qty = format_quantity(it.get("amount"), it.get("unit") or "шт")
+        lines.append(f"• <b>{_h(name)}</b> — {qty}")
+        short_n = name[:18] + ("…" if len(name) > 18 else "")
+        kb_rows.append([
+            InlineKeyboardButton(text=f"✅ Есть: {short_n}", callback_data=f"kitchen:audit_ok:{pid}:{eff_page}"),
+            InlineKeyboardButton(text="🗑 Нет", callback_data=f"kitchen:audit_empty:{pid}:{eff_page}"),
+        ])
+
+    if max_page > 0:
+        nav: list[InlineKeyboardButton] = []
+        if eff_page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"kitchen:fridge_audit:{eff_page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{eff_page + 1}/{max_page + 1}", callback_data="kitchen:noop"))
+        if eff_page < max_page:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"kitchen:fridge_audit:{eff_page + 1}"))
+        kb_rows.append(nav)
+
+    kb_rows.append([
+        InlineKeyboardButton(text="✅ Всё актуально", callback_data="kitchen:audit_all_ok"),
+        InlineKeyboardButton(text="⬅️ Холодильник", callback_data="kitchen:fridge"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:fridge_audit"))
+async def fridge_audit_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    page = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    text, kb = await _build_fridge_audit_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+    await _safe_answer_callback(callback)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:audit_ok:"))
+async def fridge_audit_ok_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    pid = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    page = _safe_int(parts[3], 0) if len(parts) > 3 else 0
+    ok = await repo.touch_pantry_item(db, int(user["id"]), pid)
+    await _safe_answer_callback(callback, "✅ Отмечено актуальным" if ok else "Позиция не найдена")
+    text, kb = await _build_fridge_audit_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("kitchen:audit_empty:"))
+async def fridge_audit_empty_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    pid = _safe_int(parts[2], 0) if len(parts) > 2 else 0
+    page = _safe_int(parts[3], 0) if len(parts) > 3 else 0
+    item = await _find_user_pantry_item(db, int(user["id"]), pid)
+    if not item:
+        await _safe_answer_callback(callback, "Позиция уже убрана.")
+    else:
+        await repo.delete_pantry_item(db, int(user["id"]), pid)
+        await _safe_answer_callback(callback, f"🗑 Убрала: {item['name']}")
+    text, kb = await _build_fridge_audit_payload(db, user, page=page)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(lambda c: c.data == "kitchen:audit_all_ok")
+async def fridge_audit_all_ok_cb(callback: types.CallbackQuery, db):
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    if is_student_mode(user):
+        await callback.answer("Раздел кухни скрыт в режиме «Ученик».", show_alert=True)
+        return
+    cnt = await repo.touch_all_pantry_items(db, int(user["id"]))
+    await _safe_answer_callback(callback, f"✅ Обновила актуальность ({cnt})")
+    text, kb = await _build_fridge_payload(db, callback.from_user.id, callback.from_user.full_name)
+    await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(lambda c: c.data and (c.data.startswith("kitchen:exp_drop:") or c.data.startswith("kitchen:exp_used:")))

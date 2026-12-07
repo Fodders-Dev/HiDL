@@ -41,7 +41,26 @@ from utils.pantry import format_quantity
 from utils.rows import rows_to_dicts
 from utils.sender import clamp_telegram_text
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
-from utils.profile import is_student_mode
+from utils.profile import MODULE_META, is_karma_enabled, is_module_enabled, is_student_mode
+
+_ITEM_KIND_TO_MODULE: dict[str, str] = {
+    "expense": "home",
+    "bill": "home",
+    "home_task": "home",
+    "supply": "home",
+    "vault": "home",
+    "wardrobe": "home",
+    "pantry_add": "kitchen",
+    "pantry_use": "kitchen",
+    "shopping": "kitchen",
+    "recipe_add": "kitchen",
+    "meal_log": "wellness",
+    "pending_meal": "wellness",
+    "weight": "wellness",
+    "workout": "wellness",
+    "med": "wellness",
+    "household_request": "family",
+}
 
 _DIARY_FATIGUE_RE = re.compile(
     r"(?iu)\b(?:устал\w*|выжат\w*|выгорел\w*|нет\s+сил|мало\s+сил|не\s+до\s+слежки\s+за\s+собой)\b"
@@ -382,7 +401,8 @@ def build_inbox_keyboard(
     active_or_clar = [a for a in actions if a.get("status") in {"active", "clarifying"}]
     ctrl_row: list[InlineKeyboardButton] = []
     if len(active_or_clar) == 1 and active_or_clar[0].get("item_kind") == "pulse_log" and not awaiting:
-        ctrl_row.append(InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub"))
+        pulse_label = "🌙 Сон и карма" if (user is None or is_karma_enabled(user)) else "🌙 Сон и ритм"
+        ctrl_row.append(InlineKeyboardButton(text=pulse_label, callback_data="pulse:hub"))
         ctrl_row.append(
             InlineKeyboardButton(
                 text="📓 В дневник",
@@ -426,6 +446,23 @@ def build_inbox_keyboard(
         ctrl_row.append(InlineKeyboardButton(text="🔁 Переразобрать", callback_data=f"inbox:retry_llm:{inbox_id}"))
     if ctrl_row:
         rows.append(ctrl_row)
+
+    if user is not None and not is_student_mode(user):
+        suggested_mod = ""
+        for act in actions:
+            if act.get("status") not in {"active", "clarifying", "awaiting_confirm"}:
+                continue
+            cand = _ITEM_KIND_TO_MODULE.get(str(act.get("item_kind") or ""))
+            if cand and not is_module_enabled(user, cand):
+                suggested_mod = cand
+                break
+        if suggested_mod and suggested_mod in MODULE_META:
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"➕ Подключить «{MODULE_META[suggested_mod][1]}»",
+                    callback_data=f"settings:mod_enable:{suggested_mod}",
+                )
+            ])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

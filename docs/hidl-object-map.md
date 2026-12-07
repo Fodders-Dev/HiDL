@@ -564,3 +564,37 @@ flowchart LR
 | **3. Empty / Новый пользователь** | У свежего пользователя (`last_activity is None`) баннер «С возвращением / С чистого листа» не показывается; КБЖУ `0/2205` и просроченные напоминания кухни/дома не шумят на `/today`, если пользователь ими не пользовался `> 7` дней. |
 | **4. Error / Idempotency** | Повторное нажатие `dplan:fresh_start` в тот же день не дублирует записи в Дневнике (`last_fresh_start_date == local_date`), повторная амнистия `dplan:stale_amnesty_do` безопасна при 0 задач; чужой `day_plan_item` не затрагивается. |
 | **5. Edge cases** | Старый пользователь (`enabled_modules_json=''`, `karma_enabled=1`) сохраняет 100% прежних кнопок; в режиме `student` принудительно доступны только `day` и `wellness`; `🌊 День поехал` скрывает прошедшие календарные слоты и перестраивает день от `now`, не затирая `done`/`in_progress`. |
+
+---
+
+## 17. Спринт 24 — Сквозная модульность, компактный `/today`, ревизия холодильника и аналитика
+
+> **Статус:** **В разработке (Спринт 24)** — `scheduler/reminder.py`, `services/{karma_service,pulse_service,day_agent_service,weekly_review_service,context_builder,inbox_service,analytics_service}.py`, `handlers/{pulse,start,settings,menu,kitchen,stats}.py`, `utils/today.py`, `db/database.py`, `db/repos/{users,pantry}_repo.py`, `tools/retention_report.py`.
+
+### OOUX, права (`CRUD × Роли`) и Delete-first
+1. **Новые поля и сущности:** `users.today_compact` (`INTEGER NOT NULL DEFAULT 0`), `touch_pantry_item` / `touch_all_pantry_items` для подтверждения свежести `pantry_items.updated_at` без правки количества, и read-only агрегатор удержания `analytics_service.build_retention_report`.
+2. **Права и изоляция (`owner_id == user_id` / `household_id`):** ревизия холодильника (`kitchen:fridge_audit:*`, `audit_ok`, `audit_empty`, `audit_all_ok`) разрешена только участникам дома/владельцу и заблокирована в `student`; команда `/admin_stats` скрыта от `/help` и меню команд и отвечает строго `OWNER_TELEGRAM_ID` / `MCP_OWNER_TELEGRAM_ID`.
+3. **Zero-guilt инвариант:** при `karma_enabled=0` планировщик не начисляет штрафы/долги (`record_karma_event` с `delta < 0` обнуляет штраф и не растит `*_debt`), `/pulse` отображается как «🌙 Сон и ритм», `/week` скрывает баллы кармы, а LLM-контекст прямо запрещает нотации и КАПС.
+
+### Схема переходов (Breadboard)
+
+```mermaid
+flowchart LR
+    inbox["Свободный инбокс (текст/голос)"] -->|"домен выключен (напр. home)"| modBtn["➕ Подключить модуль (settings:mod_enable:*)"]
+    modBtn --> refreshMenu["Обновлённое reply-меню"]
+    todayFull["/today (Подробно)"] -->|"🗜 Коротко (today:view:compact)"| todayCompact["/today (Короткая карточка 5–7 строк)"]
+    todayCompact -->|"📋 Подробно (today:view:full)"| todayFull
+    fridge["❄️ Холодильник"] -->|"🔄 Ревизия (kitchen:fridge_audit:0)"| audit["Список по 4 шт. (updated_at ASC)"]
+    audit -->|"✅ Есть / 🗑 Нет / ✅ Всё актуально"| fridge
+    ownerCmd["/admin_stats (только OWNER_ID)"] --> report["DAU/WAU · D2/D7 Retention · Модули"]
+```
+
+### Матрица состояний (5 обязательных состояний)
+
+| Состояние | Ожидаемое поведение UI и данных |
+|---|---|
+| **1. Ideal** | Планировщик будит только по включённым модулям; `/pulse`, `/evening`, `/week`, `/help` и LLM-ответы согласованы с флагами; инбокс сам предлагает подключить нужный модуль; `/today` переключается между коротким и подробным видом; ревизия холодильника в 1 тап обновляет `updated_at` или удаляет пустое. |
+| **2. Loading / Toggle** | `today:view:compact/full` и `settings:mod_enable:*` сразу сохраняются в SQLite и перерисовывают экран/нижнюю клавиатуру; ревизия холодильника сортирует с самых старых позиций (`updated_at ASC`). |
+| **3. Empty / Offline** | Всё работает 100% детерминированно без LLM; при пустом холодильнике кнопка ревизии не шумит; в аналитике на пустой/новой БД D2/D7 показывают честные `0/0` без деления на ноль. |
+| **4. Error / Idempotency** | Повторное `audit_ok` или `audit_empty` по удалённому продукту безопасно; чужой `pantry_items.id` отклоняется; пользователь без прав `OWNER_ID` не получает ответа от `/admin_stats`. |
+| **5. Edge cases** | Старые пользователи с `enabled_modules_json=''`, `karma_enabled=1`, `today_compact=0` сохраняют привычное поведение; `student` блокирует ревизию и самоподключение взрослых модулей в инбоксе; `python -m tools.retention_report` читает БД строго в `mode=ro`. |

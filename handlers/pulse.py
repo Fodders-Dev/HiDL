@@ -137,9 +137,9 @@ class PulseScheduleState(StatesGroup):
     we_sleep = State()
 
 
-def _hub_keyboard(*, score: Optional[int] = None) -> InlineKeyboardMarkup:
+def _hub_keyboard(*, score: Optional[int] = None, karma_enabled: bool = True) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
-    if score is not None and int(score) <= 10:
+    if karma_enabled and score is not None and int(score) <= 10:
         rows.append([InlineKeyboardButton(text="🌱 Начать с чистого листа (50/100)", callback_data="pulse:fresh_start")])
     rows.extend([
         [
@@ -151,8 +151,10 @@ def _hub_keyboard(*, score: Optional[int] = None) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🤒 Болею 24ч", callback_data="pulse:sick:prompt"),
         ],
         [
-            InlineKeyboardButton(text="🔔 Настройки пульса", callback_data="pulse:toggles_menu"),
-            InlineKeyboardButton(text="📜 История кармы", callback_data="pulse:history"),
+            InlineKeyboardButton(text="🔔 Настройки пульса" if karma_enabled else "🔔 Настройки ритма", callback_data="pulse:toggles_menu"),
+            InlineKeyboardButton(text="📜 История кармы", callback_data="pulse:history")
+            if karma_enabled
+            else InlineKeyboardButton(text="🎮 Включить карму", callback_data="settings:karma_toggle"),
         ],
         [
             InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
@@ -191,8 +193,10 @@ async def _build_hub_payload(
         now_utc=now,
         effective_schedule=eff,
     )
+    from utils.profile import is_karma_enabled
+
     score = int(state.get("score") if state.get("score") is not None else 70)
-    return text, _hub_keyboard(score=score)
+    return text, _hub_keyboard(score=score, karma_enabled=is_karma_enabled(user))
 
 
 async def send_pulse_hub(
