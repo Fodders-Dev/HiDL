@@ -2645,16 +2645,7 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
                 low = " ⚠️" if is_low(i) else ""
                 text += f"• {_h(i.get('name',''))} — {format_quantity(i['amount'], i['unit'])}{low}\n"
 
-    kb_rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(text="➕ Добавить продукт", callback_data="kitchen:fridge_add"),
-            InlineKeyboardButton(text="⚡ Добавить списком", callback_data="kitchen:fridge_bulk"),
-        ],
-        [
-            InlineKeyboardButton(text="⏰ Скоро истекает", callback_data="kitchen:fridge_expiring"),
-            InlineKeyboardButton(text="📅 Править срок", callback_data="kitchen:fridge_expiry_view"),
-        ],
-    ]
+    kb_rows: list[list[InlineKeyboardButton]] = []
     if expired_cnt:
         kb_rows.append([
             InlineKeyboardButton(
@@ -2664,8 +2655,16 @@ async def _build_fridge_payload(db, tg_user_id: int, tg_full_name: str) -> Tuple
         ])
     kb_rows.extend([
         [
-            InlineKeyboardButton(text="🗑 Удалить что-то", callback_data="kitchen:fridge_del_view"),
-            InlineKeyboardButton(text="🧺 Базовый минимум", callback_data="kitchen:shop_min:add"),
+            InlineKeyboardButton(text="➕ Добавить", callback_data="kitchen:fridge_add"),
+            InlineKeyboardButton(text="⚡ Списком", callback_data="kitchen:fridge_bulk"),
+        ],
+        [
+            InlineKeyboardButton(text="⏰ Сроки", callback_data="kitchen:fridge_expiring"),
+            InlineKeyboardButton(text="📅 Править дату", callback_data="kitchen:fridge_expiry_view"),
+        ],
+        [
+            InlineKeyboardButton(text="🗑 Убрать продукт", callback_data="kitchen:fridge_del_view"),
+            InlineKeyboardButton(text="🧺 База в покупки", callback_data="kitchen:shop_min:add"),
         ],
         [InlineKeyboardButton(text="⬅️ Меню кухни", callback_data="kitchen:main")],
     ])

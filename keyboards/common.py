@@ -55,11 +55,11 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
             ],
             [
-                InlineKeyboardButton(text="🤒 Болею / ЧП (24ч)", callback_data="pulse:sick:prompt:more"),
+                InlineKeyboardButton(text="🤒 ЧП-пауза 24ч", callback_data="pulse:sick:prompt:more"),
                 InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
             ],
             [
-                InlineKeyboardButton(text="💬 Баг / идея автору", callback_data="fb:start"),
+                InlineKeyboardButton(text="💬 Написать автору", callback_data="fb:start"),
                 InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
             ],
         ]
@@ -71,23 +71,25 @@ def food_menu_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="🍳 Что приготовить сейчас?", callback_data="kitchen:quick_pick")],
             [
-                InlineKeyboardButton(text="🛒 Не хватает 1–2 прод.", callback_data="kitchen:almost_ready:0"),
-                InlineKeyboardButton(text="✨ ИИ-шеф", callback_data="kitchen:ai_chef"),
-            ],
-            [
-                InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
-                InlineKeyboardButton(text="📅 Меню на 3 дня", callback_data="kitchen:meal_plan"),
-            ],
-            [
                 InlineKeyboardButton(text="❄️ Холодильник", callback_data="kitchen:fridge"),
                 InlineKeyboardButton(text="🛒 Покупки", callback_data="kitchen:shoplist"),
             ],
             [
-                InlineKeyboardButton(text="📥 Импорт корзины", callback_data="kitchen:cart_import"),
-                InlineKeyboardButton(text="📥 Импорт рецепта", callback_data="kitchen:recipe_import"),
+                InlineKeyboardButton(text="📅 Меню на 3 дня", callback_data="kitchen:meal_plan"),
+                InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
             ],
-            [InlineKeyboardButton(text="📖 Рецепты", callback_data="kitchen:recipes")],
-            [InlineKeyboardButton(text="⬅️ В меню", callback_data="main:menu")],
+            [
+                InlineKeyboardButton(text="✨ ИИ-шеф", callback_data="kitchen:ai_chef"),
+                InlineKeyboardButton(text="📖 Рецепты", callback_data="kitchen:recipes"),
+            ],
+            [
+                InlineKeyboardButton(text="🛒 Докупить 1–2", callback_data="kitchen:almost_ready:0"),
+                InlineKeyboardButton(text="📥 Импорт корзины", callback_data="kitchen:cart_import"),
+            ],
+            [
+                InlineKeyboardButton(text="📥 Импорт рецепта", callback_data="kitchen:recipe_import"),
+                InlineKeyboardButton(text="⬅️ В меню", callback_data="main:menu"),
+            ],
         ]
     )
 
@@ -96,14 +98,22 @@ def money_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="➕ Записать трату", callback_data="money:spent")],
-            [InlineKeyboardButton(text="🏠 Общие траты дома", callback_data="money:household")],
-            [InlineKeyboardButton(text="📊 Отчёт за неделю", callback_data="money:report")],
-            [InlineKeyboardButton(text="🗑 Последние траты", callback_data="money:history")],
-            [InlineKeyboardButton(text="🎯 Лимиты", callback_data="money:cat")],
-            [InlineKeyboardButton(text="⏳ До зарплаты", callback_data="money:payday")],
-            [InlineKeyboardButton(text="📅 Счета", callback_data="money:bills")],
-            [InlineKeyboardButton(text="💡 Советы", callback_data="money:tips")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu")],
+            [
+                InlineKeyboardButton(text="📊 Отчёт за неделю", callback_data="money:report"),
+                InlineKeyboardButton(text="🗑 Последние траты", callback_data="money:history"),
+            ],
+            [
+                InlineKeyboardButton(text="🎯 Лимиты", callback_data="money:cat"),
+                InlineKeyboardButton(text="📅 Счета", callback_data="money:bills"),
+            ],
+            [
+                InlineKeyboardButton(text="🏠 Общие траты", callback_data="money:household"),
+                InlineKeyboardButton(text="⏳ До зарплаты", callback_data="money:payday"),
+            ],
+            [
+                InlineKeyboardButton(text="💡 Советы", callback_data="money:tips"),
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu"),
+            ],
         ]
     )
 
@@ -111,15 +121,23 @@ def money_menu_keyboard() -> InlineKeyboardMarkup:
 def home_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🏠 Наш дом", callback_data="hh:hub")],
             [InlineKeyboardButton(text="🧽 Уборка сейчас", callback_data="home:now")],
-            [InlineKeyboardButton(text="🧽 Зона недели", callback_data="home:zones")],
-            [InlineKeyboardButton(text="⚡ Быстрые сценарии", callback_data="home:quickmenu")],
-            [InlineKeyboardButton(text="📅 План на неделю", callback_data="home:week")],
-            [InlineKeyboardButton(text="📋 Все дела по дому", callback_data="home:all")],
-            [InlineKeyboardButton(text="🧴 Бытовая химия", callback_data="home:supplies")],
-            [InlineKeyboardButton(text="🧴 Запахи дома и стирка", callback_data="home:smell")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu")],
+            [
+                InlineKeyboardButton(text="📅 План на неделю", callback_data="home:week"),
+                InlineKeyboardButton(text="🧽 Зона недели", callback_data="home:zones"),
+            ],
+            [
+                InlineKeyboardButton(text="⚡ Быстрые дела", callback_data="home:quickmenu"),
+                InlineKeyboardButton(text="📋 Все дела", callback_data="home:all"),
+            ],
+            [
+                InlineKeyboardButton(text="🧴 Химия", callback_data="home:supplies"),
+                InlineKeyboardButton(text="🫧 Запахи и стирка", callback_data="home:smell"),
+            ],
+            [
+                InlineKeyboardButton(text="🏠 Наш дом", callback_data="hh:hub"),
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu"),
+            ],
         ]
     )
 
@@ -127,17 +145,21 @@ def home_menu_keyboard() -> InlineKeyboardMarkup:
 def movement_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🫠 Лень начинать (микро-старт 3–5 мин)", callback_data="fit:lazy")],
-            [InlineKeyboardButton(text="🏋️ Тренировка под мой дом", callback_data="fit:workout_menu")],
-            [InlineKeyboardButton(text="⚖ Умные весы и параметры тела", callback_data="fit:body")],
-            [InlineKeyboardButton(text="🧰 Мой инвентарь дома", callback_data="fit:gear")],
+            [InlineKeyboardButton(text="🫠 Микро-старт 3–5 мин", callback_data="fit:lazy")],
             [
+                InlineKeyboardButton(text="🏋️ Тренировка дома", callback_data="fit:workout_menu"),
+                InlineKeyboardButton(text="🚶 Прогулка", callback_data="move:short"),
+            ],
+            [
+                InlineKeyboardButton(text="⚖ Весы и тело", callback_data="fit:body"),
                 InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+            ],
+            [
+                InlineKeyboardButton(text="📊 Прогресс", callback_data="fit:stats"),
                 InlineKeyboardButton(text="🎯 Цель и коуч", callback_data="fit:coach_menu"),
             ],
-            [InlineKeyboardButton(text="📊 Прогресс за неделю", callback_data="fit:stats")],
             [
-                InlineKeyboardButton(text="🚶 Прогулка", callback_data="move:short"),
+                InlineKeyboardButton(text="🧰 Инвентарь", callback_data="fit:gear"),
                 InlineKeyboardButton(text="⏱ Фокус 20/10", callback_data="move:focus"),
             ],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="main:menu")],

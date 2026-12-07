@@ -279,11 +279,15 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
 
     summary_lines = [
         f"{karma_mode['emoji']} Карма: {karma_score}/100 ({karma_mode['label']}) • Пульс дня: {pulse_done}/{pulse_total}{sick_badge}",
-        f"✅ Прогресс: {done_today}/{important_total or total_today or 0} за сегодня",
-        f"🌞 Рутины: {routine_done_cnt}/{routine_total_cnt}",
     ]
+    prog_total = important_total or total_today
+    if prog_total:
+        summary_lines.append(f"✅ Прогресс: {done_today}/{prog_total} за сегодня")
+    if routine_total_cnt:
+        summary_lines.append(f"🌞 Рутины: {routine_done_cnt}/{routine_total_cnt}")
 
     reg_due = state["reg_due"]
+    home_summary = ""
     if reg_due:
         total_home = len(reg_due)
         max_titles = 1 if adhd else 2
@@ -305,8 +309,6 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
                 f"🧹 Дом: сегодня {total_home} "
                 f"{_ru_plural(total_home, 'дело', 'дела', 'дел')} по дому."
             )
-    else:
-        home_summary = "🧹 Дом: на эту неделю всё чисто, можешь выдохнуть."
 
     if state["finance_line"] and not student:
         summary_lines.append(state["finance_line"])
@@ -343,11 +345,10 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
     plan_items = state["plan_items"]
     if plan_items:
         important_plan = [p for p in plan_items if p.get("is_important")]
-        extra_plan = [p for p in plan_items if not p.get("is_important")]
         plan_done = [p for p in plan_items if p.get("done")]
+        imp_note = f" (важных {len(important_plan)})" if important_plan else ""
         summary_lines.append(
-            f"🎯 План на день: выполнено {len(plan_done)}/{len(plan_items)} дел "
-            f"(важных {len(important_plan)}, доп. {len(extra_plan)})."
+            f"🎯 План на день: {len(plan_done)}/{len(plan_items)}{imp_note}"
         )
 
     agent_blocks_today = state["agent_blocks_today"]
@@ -367,10 +368,19 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
         listed = ", ".join(names)
         total_pantry = len(soon_pantry_d) + len(expired_pantry_d)
         extra_note = f" и ещё {total_pantry - len(names)}" if total_pantry > len(names) else ""
-        summary_lines.append(
-            f"🧊 Продукты: у {len(soon_pantry_d)} вещей скоро срок, "
-            f"у {len(expired_pantry_d)} уже истёк — {listed}{extra_note}."
-        )
+        if soon_pantry_d and expired_pantry_d:
+            summary_lines.append(
+                f"🧊 Продукты: скоро срок — {len(soon_pantry_d)}, "
+                f"срок истёк — {len(expired_pantry_d)} ({listed}{extra_note})."
+            )
+        elif expired_pantry_d:
+            summary_lines.append(
+                f"🧊 Продукты: срок истёк ({len(expired_pantry_d)}) — {listed}{extra_note}."
+            )
+        else:
+            summary_lines.append(
+                f"🧊 Продукты: скоро срок ({len(soon_pantry_d)}) — {listed}{extra_note}."
+            )
 
     meds_total = state["meds_total"]
     if meds_total and not student:
@@ -386,7 +396,7 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
                 f"{(log.get('planned_time') or '')[:5]} — {log.get('name') or 'курс'}"
                 for log in upcoming[:2]
             ]
-            meds_line += " Ближайшие: " + "; ".join(details_parts) + ". Остальное — в кнопке «Таблетки» ниже."
+            meds_line += " Ближайшие: " + "; ".join(details_parts) + "."
         summary_lines.append(meds_line)
 
     affirm_mode = (state["wellness"] or {}).get("affirm_mode", "off")
@@ -504,71 +514,69 @@ def _format_today_detail_blocks(state: Dict[str, Any], summary_lines: List[str])
 def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardMarkup:
     student = state["student"]
     kb_buttons = []
-    if state["first_pending_routine_row"]:
-        kb_buttons.append(state["first_pending_routine_row"])
-    if not student:
-        kb_buttons.append(
-            [
-                types.InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub"),
-                types.InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
-            ]
-        )
     has_any_reminders = bool(state["custom"])
     rem_btn = (
-        types.InlineKeyboardButton(text="Напоминания", callback_data="rem:list")
+        types.InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list")
         if has_any_reminders
         else types.InlineKeyboardButton(text="➕ Напоминание", callback_data="rem:add")
     )
     if student:
-        kb_buttons.append([types.InlineKeyboardButton(text="📚 Учёба / Desk", callback_data="desk:main"), rem_btn])
-        kb_buttons.append([
-            types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
-            types.InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
-        ])
-        kb_buttons.append([
-            types.InlineKeyboardButton(text="😴 Сон и пауза", callback_data="pause:menu"),
-            types.InlineKeyboardButton(text="Мои очки", callback_data="stats:view"),
-        ])
         kb_buttons.append([
             types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="📚 Учёба / Desk", callback_data="desk:main"),
+        ])
+        if state["first_pending_routine_row"]:
+            kb_buttons.append(state["first_pending_routine_row"])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+            rem_btn,
+        ])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="☕ Кафе фокуса", callback_data="more:focus"),
+            types.InlineKeyboardButton(text="😴 Сон и пауза", callback_data="pause:menu"),
+        ])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="⭐ Мои очки", callback_data="stats:view"),
             types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
         ])
     else:
         kb_buttons.append([
+            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
             types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
-            rem_btn,
+        ])
+        if state["first_pending_routine_row"]:
+            kb_buttons.append(state["first_pending_routine_row"])
+        kb_buttons.append([
+            types.InlineKeyboardButton(text="🌙 Сон и карма", callback_data="pulse:hub"),
+            types.InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
         ])
         kb_buttons.append([
             types.InlineKeyboardButton(text="🍽 Меню на 3 дня", callback_data="kitchen:meal_plan"),
             types.InlineKeyboardButton(text="🧹 План по дому", callback_data="home:week"),
         ])
         kb_buttons.append([
-            types.InlineKeyboardButton(text="Финансы", callback_data="money:report"),
-            types.InlineKeyboardButton(text="Мои очки", callback_data="stats:view"),
+            rem_btn,
+            types.InlineKeyboardButton(text="💰 Финансы", callback_data="money:report"),
         ])
-        extra_row = []
+        tail_btns = [types.InlineKeyboardButton(text="⭐ Мои очки", callback_data="stats:view")]
         if state["meds_total"]:
-            extra_row.append(types.InlineKeyboardButton(text="Таблетки", callback_data="meds:today"))
+            tail_btns.append(types.InlineKeyboardButton(text="💊 Таблетки", callback_data="meds:today"))
         if state["soon_pantry_d"] or state["expired_pantry_d"]:
-            extra_row.append(types.InlineKeyboardButton(text="Продукты", callback_data="pantry:expiring"))
+            tail_btns.append(types.InlineKeyboardButton(text="⏰ Сроки продуктов", callback_data="pantry:expiring"))
         if state["expired_pantry_d"]:
-            extra_row.append(
+            tail_btns.append(
                 types.InlineKeyboardButton(
                     text=f"🧹 Просрочка ({len(state['expired_pantry_d'])})",
                     callback_data="kitchen:fridge_expired_triage",
                 )
             )
-        if extra_row:
-            kb_buttons.append(extra_row)
-        kb_buttons.append([
-            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
-            types.InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
-        ])
+        for i in range(0, len(tail_btns), 2):
+            kb_buttons.append(tail_btns[i : i + 2])
     if state["stale_tasks"]:
         top_s = state["stale_tasks"][0]
         kb_buttons.append([
             types.InlineKeyboardButton(
-                text=f"🧩 Разобрать висяк: {top_s['title'][:20]}",
+                text=f"🧩 Разобрать: {top_s['title'][:22]}",
                 callback_data=f"dplan:unstick:{int(top_s['id'])}",
             )
         ])

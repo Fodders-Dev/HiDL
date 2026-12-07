@@ -103,7 +103,7 @@ async def render_agent_hub(
         else:
             st_lbl = f"старт через ~{mins_left} мин"
         lines.append(
-            f"\n🔥 <b>Сейчас в фокусе ({_esc(active_blk['start_time'])}–{_esc(active_blk['end_time'])}, {st_lbl}):</b>\n"
+            f"\n🔥 <b>Сейчас ({_esc(active_blk['start_time'])}–{_esc(active_blk['end_time'])} · {st_lbl}):</b>\n"
             f"{a_icon} <b>{_esc(active_blk['title'])}</b>"
         )
         ctx_note = str((active_blk.get("playbook") or {}).get("context_note") or "").strip()
@@ -156,23 +156,23 @@ async def render_agent_hub(
     rows: List[List[InlineKeyboardButton]] = []
     if active_blk:
         rows.append([
-            InlineKeyboardButton(text="🚀 Вкатиться сейчас", callback_data=f"agent:view:{int(active_blk['id'])}"),
-            InlineKeyboardButton(text="✅ Закрыть сейчас", callback_data=f"agent:done:{int(active_blk['id'])}"),
+            InlineKeyboardButton(text="▶️ Шаги блока", callback_data=f"agent:view:{int(active_blk['id'])}"),
+            InlineKeyboardButton(text="✅ Сделано", callback_data=f"agent:done:{int(active_blk['id'])}"),
         ])
     rows.append([
-        InlineKeyboardButton(text="🎭 Культура и досуг", callback_data="agent:culture"),
-        InlineKeyboardButton(text="🔄 Пересобрать день", callback_data="agent:rebuild"),
+        InlineKeyboardButton(text="🌙 Итог дня", callback_data="agent:evening"),
+        InlineKeyboardButton(text="🗓 На завтра", callback_data="agent:tomorrow"),
     ])
     rows.append([
         InlineKeyboardButton(text="➕ Добавить блок", callback_data="agent:add"),
-        InlineKeyboardButton(text="📋 Все блоки (править)", callback_data="agent:list"),
+        InlineKeyboardButton(text="✏️ Править график", callback_data="agent:list"),
     ])
     rows.append([
-        InlineKeyboardButton(text="⚙ Настройки агента", callback_data="agent:prefs"),
-        InlineKeyboardButton(text="🌙 Итог дня", callback_data="agent:evening"),
+        InlineKeyboardButton(text="🎭 Досуг и афиша", callback_data="agent:culture"),
+        InlineKeyboardButton(text="🔄 Пересобрать", callback_data="agent:rebuild"),
     ])
     rows.append([
-        InlineKeyboardButton(text="🗓 На завтра", callback_data="agent:tomorrow"),
+        InlineKeyboardButton(text="⚙ Настройки", callback_data="agent:prefs"),
         InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -200,17 +200,17 @@ async def render_block_playbook_card(
         f"{k_icon} <b>{_esc(block['title'])}</b>",
         f"<i>{s_icon} {_esc(block['start_time'])}–{_esc(block['end_time'])} ({int(block['duration_min'])} мин) · {k_label}</i>",
         "",
-        f"🚀 <b>С чего начать (первые 2 мин):</b>\n{_esc(pb.get('start_step'))}",
+        f"🚀 <b>С чего начать (2 мин):</b>\n{_esc(pb.get('start_step'))}",
         "",
-        "📋 <b>Как сделать на 100%:</b>",
+        "📋 <b>План шагов:</b>",
     ]
     for idx, step in enumerate(list(pb.get("steps") or [])[:5], 1):
         lines.append(f"{idx}. {_esc(step)}")
 
     if pb.get("watch_out"):
-        lines.append(f"\n⚠️ <b>На что обратить внимание:</b> {_esc(pb['watch_out'])}")
+        lines.append(f"\n⚠️ <b>Не забыть:</b> {_esc(pb['watch_out'])}")
     if pb.get("done_criteria"):
-        lines.append(f"🏁 <b>Критерий 100% готово:</b> {_esc(pb['done_criteria'])}")
+        lines.append(f"🏁 <b>Когда готово:</b> {_esc(pb['done_criteria'])}")
     if pb.get("action_hint"):
         lines.append(f"<i>💡 {_esc(pb['action_hint'])}</i>")
 
@@ -230,7 +230,7 @@ async def render_block_playbook_card(
         rows.append([InlineKeyboardButton(text="🎭 Идеи культуры и досуга", callback_data="agent:culture")])
 
     rows.append([
-        InlineKeyboardButton(text="▶️ Вкатываюсь", callback_data=f"agent:start:{bid}"),
+        InlineKeyboardButton(text="▶️ Начать", callback_data=f"agent:start:{bid}"),
         InlineKeyboardButton(text="✅ Сделано", callback_data=f"agent:done:{bid}"),
     ])
     rows.append([
@@ -242,7 +242,7 @@ async def render_block_playbook_card(
         InlineKeyboardButton(text="🗑 Убрать", callback_data=f"agent:del_ask:{bid}"),
     ])
     rows.append([
-        InlineKeyboardButton(text="✨ Обновить план шагов", callback_data=f"agent:pb_refresh:{bid}"),
+        InlineKeyboardButton(text="✨ Другие шаги", callback_data=f"agent:pb_refresh:{bid}"),
         InlineKeyboardButton(text="⬅️ К графику", callback_data="agent:hub"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
