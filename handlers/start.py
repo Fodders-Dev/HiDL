@@ -62,6 +62,7 @@ def _tz_preset_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Новосиб +7", callback_data="regtz:Asia/Novosibirsk"),
             ],
             [InlineKeyboardButton(text="✍️ Введу свой / время HH:MM", callback_data="regtz:manual")],
+            [InlineKeyboardButton(text="⚡ Завершить по умолчанию", callback_data="regfast:start")],
         ]
     )
 
@@ -79,6 +80,7 @@ def _wake_preset_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="09:00", callback_data="regwake:09:00"),
                 InlineKeyboardButton(text="10:00", callback_data="regwake:10:00"),
             ],
+            [InlineKeyboardButton(text="⚡ Завершить по умолчанию", callback_data="regfast:start")],
         ]
     )
 
@@ -96,6 +98,7 @@ def _sleep_preset_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="00:30", callback_data="regsleep:00:30"),
                 InlineKeyboardButton(text="01:00", callback_data="regsleep:01:00"),
             ],
+            [InlineKeyboardButton(text="⚡ Завершить по умолчанию", callback_data="regfast:start")],
         ]
     )
 
@@ -163,19 +166,55 @@ async def cmd_start(message: types.Message, state: FSMContext, db) -> None:
     first_name = message.from_user.first_name or "друг"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="⚡ Быстрый старт (Москва, 08:00–23:30)", callback_data="regfast:start")],
             [
                 InlineKeyboardButton(text=f"Да, {first_name}", callback_data=f"regname:{first_name}"),
                 InlineKeyboardButton(text="Другое имя", callback_data="regname:other"),
-            ]
+            ],
         ]
     )
     await message.answer(
-        "Привет 👋\nЯ HiDL — домашняя помощница. Помогу с бытом, едой, деньгами и мягкими напоминаниями.\n\n"
-        "Мы будем больше работать через кнопки, команды помнить не нужно. "
-        "Все настройки — имя, часовой пояс, подъём/отбой — всегда можно поменять позже в ⚙ Настройки.\n\n"
-        f"Можно буду звать тебя {first_name}?",
+        "Привет 👋\n"
+        "Я <b>HiDL</b> — личный и домашний помощник прямо в Telegram: голосовые/фото в дела и покупки, "
+        "реалистичный график дня, холодильник и КБЖУ, общий дом для пары.\n\n"
+        "Настройка займёт <b>~30 секунд</b> — или жми <b>«⚡ Быстрый старт»</b> и погнали сразу "
+        "(всё потом легко поменять в ⚙ Настройки).\n\n"
+        f"<i>Шаг 1/5</i> · Можно буду звать тебя <b>{html.escape(first_name)}</b>?",
         reply_markup=kb,
+        parse_mode="HTML",
     )
+
+
+@router.callback_query(lambda c: c.data == "regfast:start")
+async def regfast_start(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    existing = await repo.get_user_by_telegram_id(db, callback.from_user.id)
+    if existing:
+        await state.clear()
+        await callback.message.answer(
+            "Ты уже с нами — открываю меню.",
+            reply_markup=main_menu_keyboard(dict(existing)),
+        )
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    first_name = getattr(callback.from_user, "first_name", None) or getattr(callback.from_user, "full_name", None) or "друг"
+    await state.update_data(
+        name=str(data.get("name") or first_name),
+        gender=str(data.get("gender") or "neutral"),
+        start_mode=str(data.get("start_mode") or "calm"),
+        timezone=str(data.get("timezone") or "Europe/Moscow"),
+        wake_up=str(data.get("wake_up") or "08:00"),
+    )
+    await _finish_registration(
+        callback.message,
+        state,
+        db,
+        callback.from_user,
+        "23:30",
+        bot=getattr(callback, "bot", None),
+    )
+    await callback.answer("Готово!")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("regname:"))
@@ -185,8 +224,9 @@ async def regname_choice(callback: types.CallbackQuery, state: FSMContext) -> No
         await state.update_data(name=choice)
         await state.set_state(Registration.gender)
         await callback.message.answer(
-            "Как мне к тебе обращаться? Это нужно, чтобы писать окончания нормально (сделал/сделала).",
+            "<i>Шаг 2/5</i> · Как мне к тебе обращаться? Это нужно, чтобы писать окончания правильно (сделал/сделала).",
             reply_markup=_gender_keyboard(),
+            parse_mode="HTML",
         )
     else:
         await state.set_state(Registration.name)
@@ -201,8 +241,9 @@ async def reg_name(message: types.Message, state: FSMContext) -> None:
     await state.update_data(name=(message.text or "").strip() or message.from_user.first_name or "друг")
     await state.set_state(Registration.gender)
     await message.answer(
-        "Как мне к тебе обращаться? Это нужно, чтобы писать окончания нормально (сделал/сделала).",
+        "<i>Шаг 2/5</i> · Как мне к тебе обращаться? Это нужно, чтобы писать окончания правильно (сделал/сделала).",
         reply_markup=_gender_keyboard(),
+        parse_mode="HTML",
     )
 
 
@@ -215,7 +256,7 @@ async def reggender_choice(callback: types.CallbackQuery, state: FSMContext) -> 
     await state.update_data(gender=gender)
     await state.set_state(Registration.start_mode)
     await callback.message.answer(
-        "Как начнём знакомство? Потом в любой момент легко переключить в Настройках:\n"
+        "<i>Шаг 3/5</i> · Как начнём знакомство? Потом легко переключить в Настройках:\n"
         "• <b>Спокойный</b> — без утренних/вечерних пингов сна и кармы, только то, о чём сам попросишь.\n"
         "• <b>Полный</b> — мягкий режим дня, чек-ины сна и карма.",
         reply_markup=_start_mode_keyboard(),
@@ -233,7 +274,7 @@ async def regmode_choice(callback: types.CallbackQuery, state: FSMContext) -> No
     await state.update_data(start_mode=mode)
     await state.set_state(Registration.timezone)
     await callback.message.answer(
-        "Выбери часовой пояс (или просто напиши текущее время <code>HH:MM</code> / пояс вроде <code>UTC+3</code>):",
+        "<i>Шаг 4/5</i> · Выбери часовой пояс (или напиши текущее время <code>HH:MM</code> / <code>UTC+3</code>):",
         reply_markup=_tz_preset_keyboard(),
         parse_mode="HTML",
     )
@@ -257,7 +298,7 @@ async def regtz_choice(callback: types.CallbackQuery, state: FSMContext) -> None
     await state.update_data(timezone=tz_val)
     await state.set_state(Registration.wake_up)
     await callback.message.answer(
-        f"Часовой пояс: <b>{html.escape(tz_val)}</b>. Во сколько обычно просыпаешься? Выбери ниже или напиши время <code>HH:MM</code>.",
+        f"<i>Шаг 5/5</i> · Часовой пояс: <b>{html.escape(tz_val)}</b>. Во сколько обычно просыпаешься? Выбери ниже или напиши <code>HH:MM</code>.",
         reply_markup=_wake_preset_keyboard(),
         parse_mode="HTML",
     )
@@ -290,7 +331,7 @@ async def reg_timezone(message: types.Message, state: FSMContext) -> None:
     await state.update_data(timezone=tz_raw)
     await state.set_state(Registration.wake_up)
     await message.answer(
-        f"Часовой пояс: <b>{html.escape(tz_raw)}</b>. Во сколько обычно просыпаешься? Выбери ниже или напиши <code>HH:MM</code>.",
+        f"<i>Шаг 5/5</i> · Часовой пояс: <b>{html.escape(tz_raw)}</b>. Во сколько обычно просыпаешься? Выбери ниже или напиши <code>HH:MM</code>.",
         reply_markup=_wake_preset_keyboard(),
         parse_mode="HTML",
     )
@@ -392,21 +433,21 @@ async def _finish_registration(
     wow_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
-                InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today"),
+                InlineKeyboardButton(text="🎬 Собрать мой день", callback_data="agent:hub"),
+                InlineKeyboardButton(text="📅 План на сегодня", callback_data="today:menu"),
             ],
             [
-                InlineKeyboardButton(text="📅 План на сегодня", callback_data="today:menu"),
-                InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
+                InlineKeyboardButton(text="🍳 Что приготовить?", callback_data="kitchen:quick_pick"),
+                InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"),
             ],
         ]
     )
     await target_message.answer(
         "✨ <b>Что можно попробовать прямо сейчас:</b>\n"
-        "1) Надиктуй голосом или напиши в чат одной фразой:\n"
+        "1) Надиктуй голосом или напиши одной фразой:\n"
         "<i>«купить молоко, завтра в 15 позвонить маме, потратил 650 на кофе»</i>\n"
-        "2) Скинь <b>фото тарелки</b> — посчитаю КБЖУ.\n"
-        "3) Нажми «🍳 Что приготовить?» — подберу идею или меню.",
+        "2) Скинь <b>фото тарелки или скрин корзины</b> — посчитаю КБЖУ или разберу продукты в холодильник.\n"
+        "3) Нажми <b>«🎬 Собрать мой день»</b> — выстрою график с утренним буфером, шагами и отдыхом.",
         reply_markup=wow_kb,
         parse_mode="HTML",
     )

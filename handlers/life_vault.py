@@ -106,9 +106,19 @@ async def render_vault_list(
     items = await repo.list_life_vault_items(db, uid, kind=eff_kind, status="active", include_household=True, limit=150)
 
     if not items:
+        kind_examples = {
+            "place": "«загранпаспорт в верхнем ящике стола»",
+            "medkit": "«ибупрофен и пластырь в зелёной коробке»",
+            "health_doc": "«ОАК от 05.12 — гемоглобин 142» (🔒 строго лично, семье не видно)",
+            "person_gift": "«маме нравится керамика и зелёный чай»",
+            "warranty": "«чек и гарантия на блендер до 12.2027»",
+            "couple_wish": "«сходить на каток или в камерный джаз»",
+        }
+        ex = kind_examples.get(eff_kind, "«важная заметка»")
         text = (
             f"{emoji} <b>{_h(title)}</b>\n\n"
-            "Пока пусто. Нажми «➕ Добавить» и пришли фото (полки/лекарства/анализа/чека) или напиши текстом."
+            f"Пока пусто.\nПример: <i>{ex}</i>\n"
+            "Нажми <b>«➕ Добавить»</b> или пришли фото (полки/лекарства/анализа/чека) прямо в чат."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="➕ Добавить запись", callback_data=f"vault:add:{eff_kind}")],

@@ -1190,7 +1190,11 @@ async def _render_diary_view(
         msgs = await repo.list_inbox_messages(db, user["id"], limit=10)
         lines = ["<b>📥 Сырые входящие (последние):</b>"]
         if not msgs:
-            lines.append("Пока пусто.")
+            lines.append(
+                "Пока пусто.\n"
+                "Сюда попадают голосовые, сообщения и фото с историей разбора и кнопкой отмены.\n"
+                "Попробуй написать: <i>«купить молоко, завтра в 15 позвонить маме, потратил 650 на кофе»</i>."
+            )
         else:
             for m in msgs:
                 src_icon = "🎙" if m.get("source") == "voice" else "💬"
@@ -1206,7 +1210,12 @@ async def _render_diary_view(
         entries = await repo.list_journal_entries(db, user["id"], entry_type=entry_type, limit=10)
         lines = [f"<b>{title_map[entry_type]} (последние):</b>"]
         if not entries:
-            lines.append("Пока пусто. Напиши или надиктуй мысль в чат — я сохраню.")
+            empty_hints = {
+                "diary": "Пока пусто.\nСюда сохраняются личные заметки, мысли и самочувствие — просто напиши или надиктуй в чат.",
+                "idea": "Пока пусто.\nСюда попадают задумки без жёсткой даты: напиши «хочу когда-нибудь …» или «идея: …», а потом в 1 тап перенесёшь в План дня.",
+                "done": "Пока пусто.\nЗдесь копятся выполненные дела, которые ты отмечаешь по ходу дня («уже купил билеты», ✅ в плане или Агенте дня).",
+            }
+            lines.append(empty_hints[entry_type])
         else:
             edit_row: list[InlineKeyboardButton] = []
             del_row: list[InlineKeyboardButton] = []

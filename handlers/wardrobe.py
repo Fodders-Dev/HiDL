@@ -121,7 +121,12 @@ async def render_wardrobe_list(
 
     if not items:
         cat_name = wardrobe_service.WARDROBE_CAT_LABELS.get(category, "Все вещи")
-        text = f"👗 <b>Гардероб · {_h(cat_name)}</b>\n\nПока пусто. Нажми «➕ Добавить вещь» и пришли фото или название."
+        text = (
+            f"👗 <b>Гардероб · {_h(cat_name)}</b>\n\n"
+            "Пока пусто — добавь 3–5 базовых вещей, чтобы я подбирала образы под погоду и встречи, "
+            "помогала в примерочной и собирала чемодан.\n\n"
+            "Нажми <b>«➕ Добавить вещь»</b> или пришли фото в чат с подписью <code>гардероб</code>."
+        )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             filter_row1,
             filter_row2,
