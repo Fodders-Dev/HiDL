@@ -1,7 +1,7 @@
 import datetime
 import html
 import logging
-from typing import List, Dict
+from typing import Dict, List, Tuple
 
 from aiogram import Router, types
 from aiogram.filters import Command
