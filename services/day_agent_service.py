@@ -840,22 +840,55 @@ async def get_or_build_playbook(
     return pb
 
 
+_MD_PAREN_CITATION_RE = re.compile(r"\s*\(\s*\[[^\]]*\]\(https?://[^)\s]*(?:\)|$)\s*\)?")
+_MD_DOMAIN_LINK_RE = re.compile(r"\s*\[[^\]\s]+\.[a-z]{2,}\]\(https?://[^)\s]*(?:\)|$)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)\s]*(?:\)|$)")
+_BARE_URL_RE = re.compile(r"\s*\(?https?://\S+\)?")
+_EMPTY_PARENS_RE = re.compile(r"\s*\(\s*\)")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;:!?])")
+
+
+def _clean_culture_text(value: Any, max_len: int) -> str:
+    """Убирает markdown-цитаты/URL веб-поиска и обрезает текст по границе слова."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = _MD_PAREN_CITATION_RE.sub("", text)
+    text = _MD_DOMAIN_LINK_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _BARE_URL_RE.sub("", text)
+    text = _EMPTY_PARENS_RE.sub("", text)
+    text = _WS_COLLAPSE_RE.sub(" ", text)
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text).strip()
+    if len(text) > max_len:
+        cut = text[: max(1, max_len - 1)]
+        last_sp = cut.rfind(" ")
+        if last_sp >= max_len // 2:
+            cut = cut[:last_sp]
+        cut = cut.rstrip(" ,;:-—([")
+        text = f"{cut}…"
+    return text
+
+
 def _clean_culture_picks(raw_items: Any, slot_hint: str) -> List[Dict[str, Any]]:
     picks: List[Dict[str, Any]] = []
     if not isinstance(raw_items, list):
         return picks
     for raw_it in raw_items[:3]:
-        if not isinstance(raw_it, dict) or not str(raw_it.get("title") or "").strip():
+        if not isinstance(raw_it, dict) or not _clean_culture_text(raw_it.get("title"), 140):
             continue
         picks.append(
             {
-                "title": str(raw_it.get("title") or "").strip()[:120],
-                "category": str(raw_it.get("category") or "культура").strip()[:40],
+                "title": _clean_culture_text(raw_it.get("title"), 140),
+                "category": _clean_culture_text(raw_it.get("category") or "культура", 45) or "культура",
                 "duration_min": max(30, min(240, int(raw_it.get("duration_min") or 90))),
-                "suggested_slot": str(raw_it.get("suggested_slot") or slot_hint).strip()[:60],
-                "why": str(raw_it.get("why") or "").strip()[:180],
-                "how_to_go": str(raw_it.get("how_to_go") or "").strip()[:180],
-                "check_note": str(raw_it.get("check_note") or "Сверь точное время на сайте площадки.").strip()[:140],
+                "suggested_slot": _clean_culture_text(raw_it.get("suggested_slot") or slot_hint, 100) or slot_hint,
+                "why": _clean_culture_text(raw_it.get("why"), 240),
+                "how_to_go": _clean_culture_text(raw_it.get("how_to_go"), 240),
+                "check_note": _clean_culture_text(
+                    raw_it.get("check_note") or "Сверь точное время на сайте площадки.", 160
+                ),
             }
         )
     return picks

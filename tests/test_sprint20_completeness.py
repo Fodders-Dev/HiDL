@@ -370,15 +370,36 @@ class Sprint20CompletenessTests(unittest.IsolatedAsyncioTestCase):
         blocks_after_rep = await repo.list_agent_blocks(self.db, self.uid, today)
         self.assertTrue(any(b["block_kind"] == "rest" for b in blocks_after_rep))
 
-        # 3. Live web afisha + fallback on exception
+        # 3. Live web afisha + citation/truncation cleanup + fallback on exception
         async def _ok_web(_sys, _usr):
-            return {"items": [{"title": "Выставка авангарда в ГЭС-2", "category": "выставки", "duration_min": 90}]}
+            return {
+                "items": [
+                    {
+                        "title": "Выставка авангарда в ГЭС-2",
+                        "category": "выставки",
+                        "duration_min": 90,
+                        "suggested_slot": (
+                            "Суббота или воскресенье, 12–13 декабря; время посещения лучше уточнить "
+                            "на официальном сайте площадки перед выездом"
+                        ),
+                        "why": "Редкая экспозиция на этих выходных. ([morepost.ru](https://morepost.ru/moscow/event/long-slug))",
+                        "how_to_go": "Дом культуры ГЭС-2 ([afisha365.ru](https://afisha365.ru/msk/afisha/12-de",
+                    }
+                ]
+            }
 
         res_live = await day_agent_service.suggest_cultural_events(
             self.db, self.owner, now_utc=now_day, web_search_fn=_ok_web, use_web=True
         )
         self.assertTrue(res_live["live_afisha"])
         self.assertEqual(res_live["items"][0]["title"], "Выставка авангарда в ГЭС-2")
+        self.assertNotIn("http", res_live["items"][0]["why"])
+        self.assertNotIn("[", res_live["items"][0]["why"])
+        self.assertNotIn("http", res_live["items"][0]["how_to_go"])
+        self.assertNotIn("[", res_live["items"][0]["how_to_go"])
+        slot_val = res_live["items"][0]["suggested_slot"]
+        self.assertTrue(slot_val.endswith("…"))
+        self.assertNotIn("перед выездо…", slot_val)
 
         async def _fail_web(_sys, _usr):
             raise RuntimeError("network down")
