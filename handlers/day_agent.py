@@ -131,10 +131,11 @@ async def render_agent_hub(
             k_icon = svc.KIND_ICONS.get(str(b.get("block_kind")), "🎯")
             s_icon = svc.STATUS_ICONS.get(str(b.get("status")), "⏳")
             is_cur = active_blk and int(b["id"]) == int(active_blk["id"])
-            mark = " 👈" if is_cur else ""
+            lead_icon = ("▶️" if b.get("status") == "in_progress" else "👉") if is_cur else s_icon
+            title_html = f"<b>{_esc(b['title'])}</b>" if is_cur else _esc(b["title"])
             lines.append(
-                f"{s_icon} <code>{_esc(b['start_time'])}–{_esc(b['end_time'])}</code> "
-                f"{k_icon} {_esc(b['title'])}{mark}"
+                f"{lead_icon} <code>{_esc(b['start_time'])}–{_esc(b['end_time'])}</code> "
+                f"{k_icon} {title_html}"
             )
     if not is_student_mode(user) and not any(b.get("block_kind") == "task" for b in blocks):
         lines.append(

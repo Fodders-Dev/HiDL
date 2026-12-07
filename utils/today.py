@@ -300,7 +300,7 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
     if reg_due and not student:
         total_home = len(reg_due)
         summary_lines.append(
-            f"🧹 Дом: сегодня {total_home} {_ru_plural(total_home, 'дело', 'дела', 'дел')} по дому."
+            f"🧹 Дом: сегодня {total_home} {_ru_plural(total_home, 'дело', 'дела', 'дел')}."
         )
 
     if state["finance_line"] and not student:
@@ -568,18 +568,18 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
         if len(state["stale_tasks"]) >= 2:
             kb_buttons.append([
                 types.InlineKeyboardButton(
-                    text=f"🧩 Разобрать: {_clip_label(str(top_s['title']), 16)}",
+                    text="🧩 3 шага по висяку",
                     callback_data=f"dplan:unstick:{int(top_s['id'])}",
                 ),
                 types.InlineKeyboardButton(
-                    text=f"🧹 Хвосты ({len(state['stale_tasks'])})",
+                    text=f"🧹 Все хвосты ({len(state['stale_tasks'])})",
                     callback_data="dplan:stale_triage:0",
                 ),
             ])
         else:
             kb_buttons.append([
                 types.InlineKeyboardButton(
-                    text=f"🧩 Разобрать: {_clip_label(str(top_s['title']), 22)}",
+                    text=f"🧩 Разобрать: {_clip_label(str(top_s['title']), 26)}",
                     callback_data=f"dplan:unstick:{int(top_s['id'])}",
                 )
             ])

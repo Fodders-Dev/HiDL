@@ -113,26 +113,33 @@ class Sprint22PolishAndTriageTests(unittest.IsolatedAsyncioTestCase):
         await repo.upsert_regular_task(
             self.db, self.uid, "Поменять полотенца", 5, None, overdue_d
         )
-        await self._add_stale_task(self.uid, local_d, "Начать делать сайт Папе Насти", 12)
-        await self._add_stale_task(self.uid, local_d, "Починить ванну в квартире", 8)
-
+        await self._add_stale_task(self.uid, local_d, "Начать делать сайт Папе Насти для подарка", 12)
         u = dict(await ensure_user(self.db, 22001, "Fodder"))
+        text_one, kb_one = await render_today(self.db, u)
+        self.assertIn("🧹 Дом: сегодня 1 дело.", text_one)
+        self.assertNotIn("по дому.", text_one)
+        self.assertIn("пора обновить", text_one)
+        self.assertNotIn("давно не обновлялось", text_one)
+        # Task title appears only once (in the 🔁 Регулярка по дому section, not duplicated in top summary)
+        self.assertEqual(text_one.count("Поменять полотенца"), 1)
+        flat_one = [btn for row in kb_one.inline_keyboard for btn in row]
+        unstick_one = [b for b in flat_one if (b.callback_data or "").startswith("dplan:unstick:")]
+        self.assertEqual(len(unstick_one), 1)
+        self.assertTrue(unstick_one[0].text.startswith("🧩 Разобрать: "))
+        self.assertTrue(unstick_one[0].text.endswith("…"))
+
+        await self._add_stale_task(self.uid, local_d, "Починить ванну в квартире", 8)
         text, kb = await render_today(self.db, u)
 
-        self.assertIn("🧹 Дом: сегодня 1 дело по дому.", text)
-        self.assertIn("пора обновить", text)
-        self.assertNotIn("давно не обновлялось", text)
-        # Task title appears only once (in the 🔁 Регулярка по дому section, not duplicated in top summary)
-        self.assertEqual(text.count("Поменять полотенца"), 1)
-
+        self.assertIn("🧹 Дом: сегодня 1 дело.", text)
         self.assertTrue(all(len(row) <= 2 for row in kb.inline_keyboard))
         flat = [btn for row in kb.inline_keyboard for btn in row]
         triage_btns = [b for b in flat if b.callback_data == "dplan:stale_triage:0"]
         self.assertEqual(len(triage_btns), 1)
-        self.assertEqual(triage_btns[0].text, "🧹 Хвосты (2)")
+        self.assertEqual(triage_btns[0].text, "🧹 Все хвосты (2)")
         unstick_btns = [b for b in flat if (b.callback_data or "").startswith("dplan:unstick:")]
         self.assertEqual(len(unstick_btns), 1)
-        self.assertTrue(unstick_btns[0].text.endswith("…"))
+        self.assertEqual(unstick_btns[0].text, "🧩 3 шага по висяку")
 
     async def test_batch_stale_triage_and_owner_isolation(self) -> None:
         now = utc_now()
@@ -252,6 +259,7 @@ class Sprint22PolishAndTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(stale_cnt, 1)
         text, kb = await day_agent.render_agent_hub(self.db, self.user, local_date_override=local_d)
         self.assertIn(f"{stale_cnt} шт.", text)
+        self.assertNotIn(" 👈", text)
         flat = [b for row in kb.inline_keyboard for b in row]
         self.assertTrue(
             any(
@@ -259,6 +267,19 @@ class Sprint22PolishAndTriageTests(unittest.IsolatedAsyncioTestCase):
                 for b in flat
             )
         )
+
+        # Active block indicator goes before time/title and bolds the title (no trailing wrap)
+        from utils.time import tzinfo_from_string
+
+        tz_obj = tzinfo_from_string(str(self.user.get("timezone") or "UTC"))
+        active_utc = (
+            datetime.datetime.combine(datetime.date.fromisoformat(local_d), datetime.time(10, 15), tzinfo=tz_obj)
+            .astimezone(datetime.timezone.utc)
+            .replace(tzinfo=None)
+        )
+        text_active, _ = await day_agent.render_agent_hub(self.db, self.user, now_utc=active_utc)
+        self.assertNotIn(" 👈", text_active)
+        self.assertIn("👉 <code>10:00–10:50</code> 🎯 <b>Новая важная задача</b>", text_active)
 
     async def test_commute_and_pre_lesson_workout_buffers(self) -> None:
         now = utc_now()
