@@ -277,14 +277,15 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         except ValueError:
             await callback.answer()
             return
-        item = next((it for it in items if int(it.get("id") or 0) == item_id), None)
+        uid = int(user["id"])
+        item = await repo.get_day_plan_item(db, uid, item_id)
         if not item:
             await callback.answer("Дело уже убрано.", show_alert=True)
             return
         title = str(item.get("title") or "").strip() or "Отложенное дело"
         await repo.create_journal_entry(
             db,
-            user_id=int(user["id"]),
+            user_id=uid,
             entry_type="idea",
             entry_date=local_date,
             source="chat",
@@ -293,9 +294,9 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             model_note="Отложено из плана дня",
             tags=["backlog"],
         )
-        await repo.delete_day_plan_item(db, user["id"], item_id)
-        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
-        items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+        await repo.delete_day_plan_item(db, uid, item_id)
+        await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+        items = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_date))
         text, kb = _render_day_plan_list_view(items, page=0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Перенесла в 💡 Идеи и на потом ⏳")
@@ -322,7 +323,8 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         except ValueError:
             await callback.answer()
             return
-        item = next((it for it in items if int(it.get("id") or 0) == item_id), None)
+        uid = int(user["id"])
+        item = await repo.get_day_plan_item(db, uid, item_id)
         if not item:
             await callback.answer("Задача не найдена.", show_alert=True)
             return
@@ -379,21 +381,27 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             except ValueError:
                 page = 0
         
-        item = next((it for it in items if it.get("id") == item_id), None)
-        await repo.mark_day_plan_item_done(db, item_id, True)
-        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
-        # важные дела дают больше очков
-        base_points = 3 if item and item.get("is_important") else 1
-        await repo.add_points(db, user["id"], base_points, local_date=local_date)
+        uid = int(user["id"])
+        item = await repo.get_day_plan_item(db, uid, item_id)
+        if not item:
+            await callback.answer("Задача не найдена или уже удалена.", show_alert=True)
+            return
+        was_done = bool(item.get("done"))
+        await repo.mark_day_plan_item_done(db, item_id, True, user_id=uid)
+        await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+        # важные дела дают больше очков (начисляем один раз)
+        base_points = (3 if item.get("is_important") else 1) if not was_done else 0
+        if base_points:
+            await repo.add_points(db, uid, base_points, local_date=local_date)
         logger.info(
             "day_plan.done",
-            extra={"user_id": user["id"], "date": local_date, "item_id": item_id, "points": base_points},
+            extra={"user_id": uid, "date": local_date, "item_id": item_id, "points": base_points},
         )
         await callback.answer("Отметила дело из плана.")
         
         # SMART REFRESH
         if from_list:
-            items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+            items = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_date))
             text, kb = _render_day_plan_list_view(items, page=page)
             await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         else:
@@ -408,9 +416,14 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         except ValueError:
             await callback.answer()
             return
-        await repo.delete_day_plan_item(db, user["id"], item_id)
-        await day_agent_service.sync_removed_day_plan_item(db, user["id"], item_id, local_date)
-        items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+        uid = int(user["id"])
+        item = await repo.get_day_plan_item(db, uid, item_id)
+        if not item:
+            await callback.answer("Задача не найдена или уже удалена.", show_alert=True)
+            return
+        await repo.delete_day_plan_item(db, uid, item_id)
+        await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
+        items = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_date))
         text, kb = _render_day_plan_list_view(items, page=0)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Убрала из плана.")
@@ -517,7 +530,7 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
             return
         title_s = str(item.get("title") or "")
         if action == "stale_done":
-            await repo.mark_day_plan_item_done(db, item_id, True)
+            await repo.mark_day_plan_item_done(db, item_id, True, user_id=uid)
             await day_agent_service.sync_removed_day_plan_item(db, uid, item_id, local_date)
             toast = "Готово ✅"
         elif action == "stale_idea":
@@ -665,6 +678,36 @@ async def day_plan_callbacks(callback: types.CallbackQuery, state: FSMContext, d
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer(f"🌱 Перенесла в Идеи: {moved}")
         return
+    if action == "stale_amnesty_triage":
+        from services import antiparalysis_service
+
+        uid = int(user["id"])
+        now_u = utc_now()
+        ancient = await antiparalysis_service.find_stale_tasks(
+            db, uid, min_age_days=15, now_utc=now_u
+        )
+        moved = 0
+        for st in ancient:
+            st_id = int(st["id"])
+            title_s = str(st.get("title") or "").strip()
+            await repo.create_journal_entry(
+                db,
+                user_id=uid,
+                entry_type="idea",
+                entry_date=local_date,
+                source="day_plan",
+                user_text=title_s,
+                title=title_s[:80],
+            )
+            await repo.delete_day_plan_item(db, uid, st_id)
+            await day_agent_service.sync_removed_day_plan_item(db, uid, st_id, local_date)
+            moved += 1
+        text, kb = await _build_stale_triage_payload(db, user, 0)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        await callback.answer(
+            f"🌱 Отпустила старые в идеи: {moved}" if moved else "Задач старше 14 дней уже нет."
+        )
+        return
     if action == "fresh_start":
         from services import antiparalysis_service
         from utils.today import render_today
@@ -709,9 +752,12 @@ async def _build_stale_triage_payload(db, user: Dict, page: int = 0) -> Tuple[st
     from services import antiparalysis_service
 
     uid = int(user["id"])
-    stale_items = await antiparalysis_service.find_stale_tasks(
-        db, uid, min_age_days=5, now_utc=utc_now()
+    grouped = await antiparalysis_service.group_stale_tasks(
+        db, uid, min_age_days=5, ancient_after_days=14, now_utc=utc_now()
     )
+    stale_items = grouped["all"]
+    recent_items = grouped["recent"]
+    ancient_items = grouped["ancient"]
     if not stale_items:
         text = (
             "🧹 <b>Разбор старых хвостов</b>\n\n"
@@ -734,14 +780,20 @@ async def _build_stale_triage_payload(db, user: Dict, page: int = 0) -> Tuple[st
     lines = [
         f"🧹 <b>Разбор старых хвостов ({total})</b>",
         f"<i>Задачи старше 5 дней — выбери действие в 1 тап (стр. {page_idx + 1}/{total_pages}):</i>",
-        "",
     ]
+    if ancient_items:
+        lines.append(
+            f"<i>Недавние (5–14 дн.): {len(recent_items)} · Давние (&gt;14 дн.): {len(ancient_items)}</i>"
+        )
+    lines.append("")
     kb_rows: List[List[types.InlineKeyboardButton]] = []
     for idx_in_page, item in enumerate(chunk, start=start + 1):
         item_id = int(item["id"])
         title = str(item.get("title") or "").strip()
         age_days = int(item.get("age_days") or 0)
-        lines.append(f"{idx_in_page}. <b>{html.escape(title)}</b> <i>({age_days} дн.)</i>")
+        imp_mark = "⭐ " if item.get("is_important") else ""
+        age_tag = f"🕰 {age_days} дн." if item.get("bucket") == "ancient" else f"{age_days} дн."
+        lines.append(f"{idx_in_page}. {imp_mark}<b>{html.escape(title)}</b> <i>({age_tag})</i>")
         kb_rows.append(
             [
                 types.InlineKeyboardButton(
@@ -774,6 +826,16 @@ async def _build_stale_triage_payload(db, user: Dict, page: int = 0) -> Tuple[st
         )
     if nav_row:
         kb_rows.append(nav_row)
+
+    if ancient_items:
+        kb_rows.append(
+            [
+                types.InlineKeyboardButton(
+                    text=f"🌱 Отпустить старые в идеи ({len(ancient_items)})",
+                    callback_data="dplan:stale_amnesty_triage",
+                )
+            ]
+        )
 
     kb_rows.append(
         [
@@ -818,9 +880,14 @@ async def day_plan_rename_item_msg(message: types.Message, state: FSMContext, db
         await message.answer("Переименование отменено.")
         return
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    await repo.update_day_plan_item_title(db, int(user["id"]), item_id, new_title)
+    uid = int(user["id"])
+    item = await repo.get_day_plan_item(db, uid, item_id)
+    if not item:
+        await message.answer("Задача не найдена.")
+        return
+    await repo.update_day_plan_item_title(db, uid, item_id, new_title)
     local_date = local_date_str(utc_now(), user["timezone"])
-    await day_agent_service.invalidate_planned_day_blocks(db, int(user["id"]), local_date)
-    items = rows_to_dicts(await repo.list_day_plan_items(db, user["id"], local_date))
+    await day_agent_service.invalidate_planned_day_blocks(db, uid, local_date)
+    items = rows_to_dicts(await repo.list_day_plan_items(db, uid, local_date))
     text, kb = _render_day_plan_list_view(items, page=0)
     await message.answer(f"✏️ Переименовала задачу.\n\n{text}", reply_markup=kb, parse_mode="HTML")

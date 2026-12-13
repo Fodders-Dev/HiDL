@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Tuple
 from aiogram import types
 
 from db import repositories as repo
-from services import antiparalysis_service, calendar_service, day_agent_service, fitness_nutrition, karma_service
+from services import antiparalysis_service, calendar_service, day_agent_service, fitness_nutrition, karma_service, kitchen_ai
 from utils.finance import payday_summary
 from utils.time import local_date_str, format_date_display, format_time_local, utc_now
 from utils.formatting import format_money
@@ -259,7 +259,13 @@ async def _collect_today_state(
     karma_state = await repo.get_or_create_karma_state(db, uid)
     checkins_today = await repo.list_pulse_checkins_for_date(db, uid, local_date)
     finance_line = "" if (student or not mod_home) else await payday_summary(db, user, local_date)
-    meal_plan_today = [] if (student or not mod_kitchen) else await repo.get_meal_plan_for_date(db, uid, local_date)
+    meal_plan_today = (
+        []
+        if (student or not mod_kitchen)
+        else await kitchen_ai.filter_meal_plan_rows_for_user(
+            db, uid, await repo.get_meal_plan_for_date(db, uid, local_date)
+        )
+    )
     kbju_advice = (
         None
         if (student or not mod_wellness)
@@ -688,7 +694,7 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
     if state["stale_tasks"]:
         recent_stale = state.get("recent_stale") or []
         ancient_stale = state.get("ancient_stale") or []
-        if ancient_stale and not recent_stale:
+        if ancient_stale:
             kb_buttons.append([
                 types.InlineKeyboardButton(
                     text=f"🌱 Отпустить старые ({len(ancient_stale)})",

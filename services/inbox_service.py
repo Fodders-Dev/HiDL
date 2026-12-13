@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import difflib
 import html
+import inspect
 import json
 import re
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -35,8 +37,10 @@ from services.inbox_parser import (
     compute_one_time_last_sent,
     is_explicit_recipe_capture,
     is_sick_signal,
+    normalize_text_with_vocab,
     resolve_temporal_expression,
 )
+from utils.logger import log_error
 from utils.pantry import format_quantity
 from utils.rows import rows_to_dicts
 from utils.sender import clamp_telegram_text
@@ -52,15 +56,28 @@ _ITEM_KIND_TO_MODULE: dict[str, str] = {
     "wardrobe": "home",
     "pantry_add": "kitchen",
     "pantry_use": "kitchen",
+    "pantry_expiry": "kitchen",
     "shopping": "kitchen",
     "recipe_add": "kitchen",
     "meal_log": "wellness",
     "pending_meal": "wellness",
+    "profile_update": "wellness",
     "weight": "wellness",
     "workout": "wellness",
     "med": "wellness",
     "household_request": "family",
 }
+
+_PUNCT_ONLY_STRIP_RE = re.compile(r"[^\w\s]+")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
+_TOKEN_WORD_RE = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
+_SLOT_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<!\d)|(?<=:\d{2}))\.(?!\d)|[!?\n;]+")
+_COMMA_SPLIT_RE = re.compile(r"\s*,\s*")
+_PANTRY_EXPIRY_NUM_UNIT_PREFIX_RE = re.compile(
+    r"^(?:один|одно|одна|одну|два|две|три|четыре|пять|шесть|пол|половину|половинку|\d+(?:[.,]\d+)?)\s*"
+    r"(?:шт\.?|штук[аи]?|г|гр|грамм\w*|кг|мл|л)?\s+",
+    re.IGNORECASE,
+)
 
 _DIARY_FATIGUE_RE = re.compile(
     r"(?iu)\b(?:устал\w*|выжат\w*|выгорел\w*|нет\s+сил|мало\s+сил|не\s+до\s+слежки\s+за\s+собой)\b"
@@ -90,8 +107,11 @@ KIND_LABELS = {
     "shopping_remove": ("🗑", "Убрано из покупок"),
     "pantry_add": ("🧊", "В холодильник"),
     "pantry_remove": ("🍽", "Убрано из холодильника"),
+    "pantry_expiry": ("⏳", "Срок годности"),
     "recipe_add": ("📖", "Рецепт"),
     "pulse_log": ("💓", "Режим и карма"),
+    "pulse_slot_toggle": ("🔕", "Слот Пульса"),
+    "profile_update": ("⚙️", "Профиль и ритм"),
     "rollover_tasks": ("➡️", "Перенос хвостов"),
     "shift_bedtime": ("🌙", "Сдвиг отбоя"),
     "shift_wake": ("⏰", "Подъём"),
@@ -309,6 +329,14 @@ def _format_action_line(action: dict[str, Any]) -> str:
         next_due = str(payload.get("completed_regular_next_due") or "")
         due_note = f", след. раз {format_date_display(next_due)}" if next_due else ""
         return f"🧹 Регулярка дома: «{reg_title}» отмечено{due_note}"
+    if kind == "pantry_expiry":
+        if action.get("status") == "skipped" or payload.get("not_found"):
+            return f"ℹ️ Не нашла «{title}» в холодильнике"
+        return f"⏳ Срок годности: {title}"
+    if kind == "profile_update":
+        return f"⚙️ Профиль: {title}"
+    if kind == "pulse_slot_toggle":
+        return f"🔕 {title}"
     if kind == "task":
         p_date = str(payload.get("plan_date") or "")
         c_date = str(payload.get("created_date") or "")
@@ -754,6 +782,155 @@ def _build_meal_raw_for_parse(
     return raw_for_parse, sq, th
 
 
+async def _get_user_food_vocab(
+    db,
+    user_id: int,
+    *,
+    is_student: bool = False,
+) -> list[str]:
+    if db is None or is_student:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    try:
+        pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, int(user_id)))
+        for row in pantry_rows[:30]:
+            nm = str(row.get("name") or "").strip()
+            k = nm.casefold().replace("ё", "е")
+            if nm and k not in seen:
+                seen.add(k)
+                terms.append(nm)
+    except Exception:
+        pass
+    try:
+        recipes = await repo.list_user_recipes(db, int(user_id), limit=20)
+        for rec in recipes:
+            title = str(rec.get("title") or "").strip()
+            k = title.casefold().replace("ё", "е")
+            if title and k not in seen:
+                seen.add(k)
+                terms.append(title)
+            for ing in rec.get("ingredients") or []:
+                if isinstance(ing, dict):
+                    iname = str(ing.get("name") or "").strip()
+                    ik = iname.casefold().replace("ё", "е")
+                    if iname and ik not in seen:
+                        seen.add(ik)
+                        terms.append(iname)
+    except Exception:
+        pass
+    return terms
+
+
+def _text_mentions_vocab(text: str, vocab_names: Sequence[str]) -> bool:
+    if not text or not vocab_names:
+        return False
+    low = text.lower().replace("ё", "е")
+    tokens = _TOKEN_WORD_RE.findall(low)
+    token_stems = {repo._ru_stem(t) or t for t in tokens if len(t) >= 3}  # noqa: SLF001
+    for name in vocab_names:
+        for w in _TOKEN_WORD_RE.findall(str(name or "").lower().replace("ё", "е")):
+            if len(w) < 3:
+                continue
+            w_stem = repo._ru_stem(w) or w  # noqa: SLF001
+            if w in low or (len(w_stem) >= 3 and w_stem in token_stems):
+                return True
+    return False
+
+
+async def _build_stt_prompt_hint(
+    db,
+    user_id: int,
+    *,
+    local_date: Optional[str] = None,
+    is_student: Optional[bool] = None,
+) -> str:
+    """Собрать короткую словарную подсказку для STT (<=220 симв.) из холодильника, рецептов и плана дня."""
+    if db is None:
+        return ""
+    uid = int(user_id)
+    eff_date = local_date
+    eff_student = is_student
+    if eff_date is None or eff_student is None:
+        try:
+            u_row = await repo.get_user(db, uid)
+            u_dict = dict(u_row) if u_row else {}
+            if eff_student is None:
+                eff_student = is_student_mode(u_dict)
+            if eff_date is None:
+                tz = str(u_dict.get("timezone") or "UTC")
+                eff_date = local_date_str(utc_now(), tz)
+        except Exception:
+            eff_date = eff_date or local_date_str(utc_now(), "UTC")
+            eff_student = bool(eff_student)
+
+    candidates: list[str] = []
+    if not eff_student:
+        try:
+            pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, uid))
+            candidates.extend(str(p.get("name") or "").strip() for p in pantry_rows[:14])
+        except Exception:
+            pass
+        try:
+            recipes = await repo.list_user_recipes(db, uid, limit=12)
+            candidates.extend(str(r.get("title") or "").strip() for r in recipes[:10])
+        except Exception:
+            pass
+    try:
+        plan_rows = rows_to_dicts(await repo.list_day_plan_items(db, uid, str(eff_date)))
+        candidates.extend(str(p.get("title") or "").strip() for p in plan_rows if not p.get("done"))
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    parts: list[str] = []
+    total_len = 0
+    for raw_item in candidates:
+        item = _WHITESPACE_COLLAPSE_RE.sub(" ", raw_item).strip(" ,.;")
+        if len(item) < 2:
+            continue
+        key = item.casefold().replace("ё", "е")
+        if key in seen:
+            continue
+        sep_len = 2 if parts else 0
+        if total_len + sep_len + len(item) > 220:
+            if not parts and len(item) > 220:
+                parts.append(item[:220].rstrip())
+            break
+        seen.add(key)
+        parts.append(item)
+        total_len += sep_len + len(item)
+    return ", ".join(parts)[:220]
+
+
+async def _invoke_stt_callable(
+    fn: Callable[..., Any],
+    audio_bytes: bytes,
+    *,
+    filename: str,
+    mime_type: str,
+    prompt_hint: str = "",
+) -> Any:
+    kwargs: dict[str, Any] = {"filename": filename, "mime_type": mime_type}
+    accepts_hint = False
+    try:
+        sig = inspect.signature(fn)
+        accepts_hint = "prompt_hint" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_hint = bool(prompt_hint)
+    if accepts_hint and (prompt_hint or "prompt_hint" in getattr(sig, "parameters", {})):
+        kwargs["prompt_hint"] = prompt_hint
+    try:
+        res = fn(audio_bytes, **kwargs)
+        return await res if inspect.isawaitable(res) else res
+    except TypeError:
+        kwargs.pop("prompt_hint", None)
+        res = fn(audio_bytes, **kwargs)
+        return await res if inspect.isawaitable(res) else res
+
+
 async def _persist_meal_item(
     db,
     user: dict[str, Any],
@@ -776,9 +953,14 @@ async def _persist_meal_item(
     raw_for_parse, sq, th = _build_meal_raw_for_parse(
         inbox_row, source_quote=source_quote, title_hint=title_hint, is_single_item=is_single_item
     )
+    vocab = await _get_user_food_vocab(db, uid, is_student=is_student_mode(user))
+    vocab_replacements: list[tuple[str, str]] = []
+    if vocab:
+        raw_for_parse, vocab_replacements = normalize_text_with_vocab(raw_for_parse, vocab)
+        th, _ = normalize_text_with_vocab(th, vocab)
 
     if isinstance(pre_parsed_meal, dict):
-        parsed_meal = pre_parsed_meal
+        parsed_meal = dict(pre_parsed_meal)
     else:
         parsed_meal = await fitness_nutrition.parse_meal_input(
             raw_text=raw_for_parse,
@@ -790,6 +972,14 @@ async def _persist_meal_item(
             title_hint=th,
             meal_slot_hint=meal_slot_hint,
         )
+    if (
+        not parsed_meal.get("used_llm")
+        and parsed_meal.get("needs_clarification")
+        and (vocab_replacements or _text_mentions_vocab(raw_for_parse, vocab))
+        and "Что именно было в тарелке" in str(parsed_meal.get("clarification_question") or "")
+    ):
+        parsed_meal["needs_clarification"] = False
+        parsed_meal["clarification_question"] = ""
     if not parsed_meal.get("ok"):
         parsed_meal = {
             "ok": True,
@@ -937,6 +1127,7 @@ _STUDENT_REMAPPED_KINDS = frozenset(
         "pantry_add",
         "pantry_remove",
         "pantry_use",
+        "pantry_expiry",
         "meal_done",
         "expense",
         "meal_log",
@@ -977,6 +1168,8 @@ async def _pre_parse_batch_meals(
     if len(meal_indices) < 2:
         return {}
 
+    vocab = await _get_user_food_vocab(db, int(user["id"]), is_student=False)
+
     async def _pre_parse(it: ParsedInboxItem) -> dict[str, Any]:
         raw_q, _, th_q = _build_meal_raw_for_parse(
             inbox_row,
@@ -984,6 +1177,9 @@ async def _pre_parse_batch_meals(
             title_hint=it.title,
             is_single_item=is_single_item,
         )
+        if vocab:
+            raw_q, _ = normalize_text_with_vocab(raw_q, vocab)
+            th_q, _ = normalize_text_with_vocab(th_q, vocab)
         return await fitness_nutrition.parse_meal_input(
             raw_text=raw_q,
             llm_client_instance=llm_client_instance,
@@ -1911,7 +2107,7 @@ async def _persist_journal_or_done_item(
         if matched_task:
             task_id = int(matched_task["id"])
             task_title = str(matched_task.get("title") or item.title)
-            await repo.mark_day_plan_item_done(ctx.db, task_id, done=True)
+            await repo.mark_day_plan_item_done(ctx.db, task_id, done=True, user_id=int(ctx.user["id"]))
             karma_res = await karma_service.record_karma_event(
                 ctx.db,
                 ctx.user,
@@ -1980,6 +2176,202 @@ async def _persist_journal_or_done_item(
     )
 
 
+def _merge_meal_times_slot(existing_raw: str, slot: str, hhmm: str) -> str:
+    """Обновить ТОЛЬКО указанный слот (breakfast/lunch/dinner) в строке meal_times, сохраняя остальные."""
+    valid: list[str] = []
+    for part in str(existing_raw or "").split(","):
+        p = parse_hhmm(part.strip())
+        if p is not None:
+            valid.append(p.strftime("%H:%M"))
+    if not valid:
+        valid = ["13:00", "19:00"]
+
+    bf: Optional[str] = None
+    lu: str = "13:00"
+    di: str = "19:00"
+    if len(valid) >= 3:
+        bf, lu, di = valid[0], valid[1], valid[2]
+    elif len(valid) == 2:
+        lu, di = valid[0], valid[1]
+    elif len(valid) == 1:
+        lu = valid[0]
+
+    parsed_new = parse_hhmm(hhmm)
+    norm_new = parsed_new.strftime("%H:%M") if parsed_new is not None else hhmm
+    if slot == "breakfast":
+        bf = norm_new
+    elif slot == "lunch":
+        lu = norm_new
+    elif slot == "dinner":
+        di = norm_new
+    return ",".join(x for x in (bf, lu, di) if x)
+
+
+async def _find_pantry_item_fuzzy(
+    db, user_id: int, query: str
+) -> Optional[dict[str, Any]]:
+    matched = await repo.find_pantry_item_by_name(db, user_id, query)
+    if matched is not None:
+        return matched
+    raw = str(query or "").strip().casefold().replace("ё", "е")
+    if not raw:
+        return None
+    stripped = _PANTRY_EXPIRY_NUM_UNIT_PREFIX_RE.sub("", raw).strip()
+    rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    if not rows:
+        return None
+    q_tokens = _TOKEN_WORD_RE.findall(stripped or raw)
+    q_stems = [repo._ru_stem(t) or t for t in q_tokens if len(t) >= 2]  # noqa: SLF001
+    best_row: Optional[dict[str, Any]] = None
+    best_score = 0.0
+    for row in rows:
+        name_norm = str(row.get("name") or "").strip().casefold().replace("ё", "е")
+        n_tokens = _TOKEN_WORD_RE.findall(name_norm)
+        n_stems = [repo._ru_stem(t) or t for t in n_tokens if len(t) >= 2]  # noqa: SLF001
+        if q_stems and n_stems and set(q_stems) & set(n_stems):
+            return row
+        ratio = difflib.SequenceMatcher(None, stripped or raw, name_norm).ratio()
+        for qt in q_tokens:
+            for nt in n_tokens:
+                ratio = max(ratio, difflib.SequenceMatcher(None, qt, nt).ratio())
+        if ratio >= 0.72 and ratio > best_score:
+            best_score = ratio
+            best_row = row
+    return best_row
+
+
+async def _persist_pantry_expiry_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    expires_at = item.schedule.resolved_date if item.schedule else None
+    matched = await _find_pantry_item_fuzzy(ctx.db, int(ctx.user["id"]), item.title or item.source_quote)
+    if matched and expires_at:
+        pid = int(matched["id"])
+        p_name = str(matched.get("name") or item.title)
+        prev_exp = matched.get("expires_at")
+        await repo.update_pantry_item(ctx.db, int(ctx.user["id"]), pid, expires_at=expires_at)
+        return await repo.create_inbox_action(
+            ctx.db,
+            user_id=ctx.user["id"],
+            inbox_message_id=ctx.inbox_id,
+            item_kind="pantry_expiry",
+            target_table="pantry_expiry_updated",
+            target_id=pid,
+            title=f"{p_name} — до {format_date_display(expires_at)}",
+            source_quote=item.source_quote,
+            payload={
+                "pantry_id": pid,
+                "name": p_name,
+                "prev_expires_at": prev_exp,
+                "new_expires_at": expires_at,
+                "model_note": item.model_note,
+            },
+            status="active",
+        )
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=ctx.user["id"],
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pantry_expiry",
+        target_table="pantry_expiry_updated",
+        target_id=None,
+        title=item.title or item.source_quote,
+        source_quote=item.source_quote,
+        payload={"not_found": True, "expires_at": expires_at, "model_note": item.model_note},
+        status="skipped",
+    )
+
+
+async def _persist_profile_update_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    uid = int(ctx.user["id"])
+    cat = str(item.category or "").strip().lower()
+    if cat.startswith("meal_time:"):
+        slot = cat.split(":", 1)[1].strip()
+        hhmm = item.schedule.resolved_time if item.schedule else None
+        if slot in {"breakfast", "lunch", "dinner"} and hhmm:
+            existing_w = await repo.get_wellness(ctx.db, uid)
+            prev_times = str((dict(existing_w) if existing_w else {}).get("meal_times") or "13:00,19:00")
+            new_times = _merge_meal_times_slot(prev_times, slot, hhmm)
+            await repo.upsert_wellness(ctx.db, uid, meal_times=new_times)
+            slot_ru = {"breakfast": "Завтрак", "lunch": "Обед", "dinner": "Ужин"}[slot]
+            return await repo.create_inbox_action(
+                ctx.db,
+                user_id=uid,
+                inbox_message_id=ctx.inbox_id,
+                item_kind="profile_update",
+                target_table="wellness_meal_times",
+                target_id=uid,
+                title=f"{slot_ru} в {hhmm}",
+                source_quote=item.source_quote,
+                payload={
+                    "update_type": "meal_times",
+                    "slot": slot,
+                    "hhmm": hhmm,
+                    "prev_meal_times": prev_times,
+                    "new_meal_times": new_times,
+                    "model_note": item.model_note,
+                },
+                status="active",
+            )
+    if cat.startswith("activity_level:"):
+        level = cat.split(":", 1)[1].strip()
+        if level in {"sedentary", "light", "moderate", "active"}:
+            prev_act = str(ctx.user.get("activity_level") or "")
+            await repo.update_user_body(ctx.db, uid, activity_level=level)
+            ctx.user["activity_level"] = level
+            try:
+                await context_builder.refresh_user_portrait_if_needed(
+                    ctx.db, ctx.user, now_utc=ctx.now, force=True
+                )
+            except Exception:
+                pass
+            lvl_label = fitness_nutrition.ACTIVITY_MULTIPLIERS.get(level, (level, 1.2))[0]
+            return await repo.create_inbox_action(
+                ctx.db,
+                user_id=uid,
+                inbox_message_id=ctx.inbox_id,
+                item_kind="profile_update",
+                target_table="user_activity_level",
+                target_id=uid,
+                title=f"Активность: {lvl_label}",
+                source_quote=item.source_quote,
+                payload={
+                    "update_type": "activity_level",
+                    "activity_level": level,
+                    "prev_activity_level": prev_act,
+                    "model_note": item.model_note,
+                },
+                status="active",
+            )
+    return await _persist_journal_or_done_item(ctx, _idx, item, "diary")
+
+
+async def _persist_pulse_slot_toggle_item(ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem) -> int:
+    uid = int(ctx.user["id"])
+    slot_key = str(item.category or "").strip().lower()
+    if slot_key not in {"breakfast", "lunch", "dinner", "wake", "afternoon", "winddown", "bedtime"}:
+        slot_key = "lunch"
+    res = await pulse_service.set_pulse_slot_enabled(ctx.db, ctx.user, slot_key, False, now_utc=ctx.now)
+    refreshed = await repo.get_user(ctx.db, uid)
+    if refreshed:
+        ctx.user.update(dict(refreshed))
+    slot_title = str(res.get("title") or pulse_service.SLOT_TITLES.get(slot_key, slot_key))
+    return await repo.create_inbox_action(
+        ctx.db,
+        user_id=uid,
+        inbox_message_id=ctx.inbox_id,
+        item_kind="pulse_slot_toggle",
+        target_table="user_pulse_slot",
+        target_id=uid,
+        title=f"Слот «{slot_title}» отключён",
+        source_quote=item.source_quote,
+        payload={
+            "slot_key": slot_key,
+            "enabled": False,
+            "model_note": item.model_note,
+        },
+        status="active",
+    )
+
+
 _PERSIST_ITEM_HANDLERS: dict[str, Callable[..., Any]] = {
     "task": _persist_task_item,
     "shopping": _persist_shopping_item,
@@ -1987,6 +2379,9 @@ _PERSIST_ITEM_HANDLERS: dict[str, Callable[..., Any]] = {
     "shopping_remove": _persist_shopping_remove_item,
     "pantry_add": _persist_pantry_add_item,
     "pantry_remove": _persist_pantry_remove_item,
+    "pantry_expiry": _persist_pantry_expiry_item,
+    "profile_update": _persist_profile_update_item,
+    "pulse_slot_toggle": _persist_pulse_slot_toggle_item,
     "recipe_add": _persist_recipe_add_item,
     "meal_log": _persist_meal_log_item,
     "weight_log": _persist_weight_log_item,
@@ -2010,16 +2405,18 @@ async def _persist_parsed_items(
     local_date: str,
     now_utc: Optional[datetime.datetime] = None,
     llm_client_instance: Optional[LLMClient] = None,
+    extra_items: Optional[list[ParsedInboxItem]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     actions: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
     now = now_utc or utc_now()
-    is_single_item = len(parsed.items) == 1
+    all_items = list(extra_items or []) + list(parsed.items or [])
+    is_single_item = len(all_items) == 1
     pre_parsed_meals = await _pre_parse_batch_meals(
         db,
         user,
         inbox_row,
-        parsed.items,
+        all_items,
         is_single_item=is_single_item,
         llm_client_instance=llm_client_instance,
     )
@@ -2038,7 +2435,7 @@ async def _persist_parsed_items(
         pre_parsed_meals=pre_parsed_meals,
     )
 
-    for idx, item in enumerate(parsed.items):
+    for idx, item in enumerate(all_items):
         kind = item.kind
         if ctx.student_mode and kind in _STUDENT_REMAPPED_KINDS:
             kind = "task" if kind == "shopping" else "diary"
@@ -2077,6 +2474,13 @@ def _normalize_utc(dt: Optional[datetime.datetime]) -> datetime.datetime:
     return cur.astimezone(datetime.timezone.utc)
 
 
+def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
+    cur = dt or utc_now()
+    if cur.tzinfo is not None:
+        return cur.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return cur
+
+
 def _get_recent_context(
     user_id: int,
     now_utc: Optional[datetime.datetime] = None,
@@ -2096,6 +2500,92 @@ def _get_recent_context(
     else:
         _DIALOG_HISTORY.pop(int(user_id), None)
     return list(fresh)
+
+
+async def _load_recent_context(
+    db,
+    user_id: int,
+    now_utc: Optional[datetime.datetime] = None,
+) -> list[dict[str, Any]]:
+    """Вернуть недавние реплики диалога из кэша или восстановить из БД после рестарта."""
+    cached = _get_recent_context(user_id, now_utc)
+    if cached or db is None:
+        return cached
+    try:
+        db_turns = await repo.get_dialog_history(
+            db,
+            int(user_id),
+            max_age_sec=_DIALOG_TTL_SEC,
+            now_utc=_naive_utc(now_utc),
+        )
+    except Exception:
+        return []
+    hydrated: list[dict[str, Any]] = []
+    for t in db_turns:
+        if not isinstance(t, dict):
+            continue
+        raw_ts = t.get("ts")
+        ts_dt: Optional[datetime.datetime] = None
+        if isinstance(raw_ts, datetime.datetime):
+            ts_dt = _normalize_utc(raw_ts)
+        elif raw_ts:
+            try:
+                ts_dt = _normalize_utc(datetime.datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00")))
+            except Exception:
+                ts_dt = None
+        if ts_dt is None:
+            ts_dt = _normalize_utc(now_utc)
+        hydrated.append(
+            {
+                "role": str(t.get("role") or "user"),
+                "text": str(t.get("text") or "").strip(),
+                "ts": ts_dt,
+                "meta": dict(t.get("meta") or {}) if isinstance(t.get("meta"), dict) else {},
+            }
+        )
+    hydrated = hydrated[-_DIALOG_MAX_TURNS:]
+    if hydrated:
+        _DIALOG_HISTORY[int(user_id)] = hydrated
+    return list(hydrated)
+
+
+async def _persist_dialog_turns(
+    db,
+    user_id: int,
+    entries: list[tuple[str, str, Optional[dict[str, Any]]]],
+    now_utc: Optional[datetime.datetime] = None,
+) -> None:
+    if not entries:
+        return
+    now_aware = _normalize_utc(now_utc)
+    now_naive = _naive_utc(now_aware)
+    for role, text, meta in entries:
+        _append_dialog_turn(user_id, role, text, now_aware, meta=meta)
+    if db is None:
+        return
+    payload_turns = [
+        {
+            "role": role,
+            "text": (text or "").strip(),
+            "ts": now_naive.isoformat(),
+            "meta": dict(meta or {}),
+        }
+        for role, text, meta in entries
+        if (text or "").strip()
+    ]
+    if not payload_turns:
+        return
+    try:
+        await repo.append_dialog_turns(
+            db,
+            int(user_id),
+            payload_turns,
+            max_turns=_DIALOG_MAX_TURNS,
+            max_age_sec=_DIALOG_TTL_SEC,
+            now_utc=now_naive,
+        )
+    except Exception:
+        pass
 
 
 def record_active_recipe_context(
@@ -2202,7 +2692,7 @@ async def _render_food_suggestions_with_meta(
 
     now = _normalize_utc(now_utc)
     uid = int(user["id"])
-    recent = _get_recent_context(uid, now)
+    recent = await _load_recent_context(db, uid, now)
     prev_meta = _latest_food_meta(recent)
 
     q_lower = f"{raw_text} {query_term}".lower()
@@ -2410,8 +2900,15 @@ async def _render_food_suggestions_with_meta(
     kb = InlineKeyboardMarkup(inline_keyboard=btn_rows)
 
     if record_history:
-        _append_dialog_turn(uid, "user", raw_text or ("Ещё варианты блюд" if is_more else "Что приготовить?"), now)
-        _append_dialog_turn(uid, "assistant", text, now, meta=new_meta)
+        await _persist_dialog_turns(
+            db,
+            uid,
+            [
+                ("user", raw_text or ("Ещё варианты блюд" if is_more else "Что приготовить?"), None),
+                ("assistant", text, new_meta),
+            ],
+            now_utc=now,
+        )
 
     return text, kb, new_meta
 
@@ -3227,6 +3724,56 @@ async def _build_query_response(
     )
 
 
+_MEAL_HABITUAL_PHRASES: frozenset[str] = frozenset(
+    {
+        "я так всегда ем",
+        "обычная порция",
+        "как всегда",
+        "как обычно",
+        "стандартная порция",
+        "все как обычно",
+        "да обычная",
+        "обычно так и ем",
+    }
+)
+_MEAL_AFFIRMATIVE_PHRASES: frozenset[str] = frozenset(
+    {
+        "да",
+        "конечно",
+        "именно",
+        "ага",
+        "ага да",
+        "да конечно",
+        "да именно",
+        "беру",
+        "подтверждаю",
+        "записывай",
+        "запиши",
+    }
+)
+_MEAL_CHECK_COMMIT_PHRASES: frozenset[str] = frozenset(
+    {
+        "ок съел", "ок съела", "ок я съел", "ок я съела", "съел", "съела",
+        "я съел", "я съела", "ок беру", "ок буду", "ем", "буду", "поел", "поела",
+    }
+)
+_MEAL_CHECK_HALF_PHRASES: frozenset[str] = frozenset(
+    {
+        "ок полпорции", "полпорции", "половину", "половина", "съем половину", "возьму половину",
+    }
+)
+_MEAL_CHECK_CANCEL_PHRASES: frozenset[str] = frozenset(
+    {
+        "не буду", "не буду есть", "передумал", "передумала", "пропущу",
+    }
+)
+
+
+def _norm_reply_phrase(raw: str) -> str:
+    cleaned = _PUNCT_ONLY_STRIP_RE.sub(" ", str(raw or "").lower().replace("ё", "е"))
+    return _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned).strip()
+
+
 async def _handle_pending_meal_reply(
     db,
     user: dict[str, Any],
@@ -3240,8 +3787,71 @@ async def _handle_pending_meal_reply(
         return None, ""
     uid = int(user["id"])
     inbox_id = int(inbox_row["id"])
+    norm_txt = _norm_reply_phrase(raw_text)
     pending = await repo.get_active_pending_meal(db, uid, now_utc=now_utc)
     if pending is None:
+        check_pending = await repo.get_latest_meal_check(db, uid, now_utc=now_utc)
+        if check_pending is not None and norm_txt in (
+            _MEAL_AFFIRMATIVE_PHRASES
+            | _MEAL_CHECK_COMMIT_PHRASES
+            | _MEAL_CHECK_HALF_PHRASES
+            | _MEAL_CHECK_CANCEL_PHRASES
+        ):
+            if norm_txt in _MEAL_CHECK_CANCEL_PHRASES or fitness_nutrition.is_meal_cancel_reply(raw_text):
+                await repo.resolve_pending_meal(db, int(check_pending["id"]), status="cancelled")
+                await repo.update_inbox_message(db, inbox_id, status="processed")
+                updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+                body = f"Окей, «{_esc(check_pending.get('title') or 'блюдо')}» не записываю 👍"
+                await _persist_dialog_turns(
+                    db, uid, [("user", raw_text, None), ("assistant", body, {"query_type": "none"})], now_utc=now_utc
+                )
+                return (
+                    InboxProcessOutcome(
+                        inbox_id=inbox_id,
+                        status="processed",
+                        is_duplicate=False,
+                        source=updated_row.get("source") or "text",
+                        raw_text=raw_text,
+                        actions=[],
+                        clarifications=[],
+                        used_llm=False,
+                        reply_text=body,
+                        reply_markup=None,
+                    ),
+                    "",
+                )
+            mult = 0.5 if norm_txt in _MEAL_CHECK_HALF_PHRASES else 1.0
+            committed = await commit_pending_meal(
+                db, user, check_pending, mult=mult, status="committed", now_utc=now_utc
+            )
+            await repo.update_inbox_message(db, inbox_id, status="processed")
+            updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+            rem_txt = ""
+            if not committed["advice"]["targets"].get("mindful_mode"):
+                rem = committed["advice"]["remaining"]
+                rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок {rem['protein_g']} г"
+            reply_body = (
+                f"🍽 Записала: <b>{_esc(committed['title'])}</b> — ~{committed['kcal']} ккал "
+                f"(Б {committed['protein_g']:g} / Ж {committed['fat_g']:g} / У {committed['carbs_g']:g}){rem_txt}"
+            )
+            await _persist_dialog_turns(
+                db, uid, [("user", raw_text, None), ("assistant", reply_body, {"query_type": "none"})], now_utc=now_utc
+            )
+            return (
+                InboxProcessOutcome(
+                    inbox_id=inbox_id,
+                    status="processed",
+                    is_duplicate=False,
+                    source=updated_row.get("source") or "text",
+                    raw_text=raw_text,
+                    actions=[],
+                    clarifications=[],
+                    used_llm=False,
+                    reply_text=reply_body,
+                    reply_markup=None,
+                ),
+                "",
+            )
         return None, ""
 
     if fitness_nutrition.is_meal_cancel_reply(raw_text):
@@ -3250,6 +3860,9 @@ async def _handle_pending_meal_reply(
         updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
         v_line = _voice_prefix_line(updated_row)
         body = "👌 Ок, не записываю этот приём."
+        await _persist_dialog_turns(
+            db, uid, [("user", raw_text, None), ("assistant", body, {"query_type": "none"})], now_utc=now_utc
+        )
         return (
             InboxProcessOutcome(
                 inbox_id=inbox_id,
@@ -3266,7 +3879,9 @@ async def _handle_pending_meal_reply(
             "",
         )
 
-    if fitness_nutrition.is_lazy_accept_reply(raw_text):
+    is_habitual = norm_txt in _MEAL_HABITUAL_PHRASES
+    is_affirm = norm_txt in _MEAL_AFFIRMATIVE_PHRASES
+    if is_habitual or is_affirm or fitness_nutrition.is_lazy_accept_reply(raw_text):
         committed = await commit_pending_meal(
             db, user, pending, mult=1.0, status="committed", now_utc=now_utc
         )
@@ -3277,8 +3892,13 @@ async def _handle_pending_meal_reply(
         if not committed["advice"]["targets"].get("mindful_mode"):
             rem = committed["advice"]["remaining"]
             rem_txt = f"\nОстаток на сегодня: <b>{rem['kcal']} ккал</b> · белок +{rem['protein_g']} г"
+        lead = (
+            "👌 Поняла, записала привычную порцию:"
+            if is_habitual
+            else ("👌 Записала:" if is_affirm else "👌 Без заморочек — записала примерно:")
+        )
         reply_body = (
-            f"👌 Без заморочек — записала примерно: <b>{_esc(committed['title'])}</b>\n"
+            f"{lead} <b>{_esc(committed['title'])}</b>\n"
             f"🔥 ~<b>{committed['kcal']} ккал</b> (Б {committed['protein_g']:g}/Ж {committed['fat_g']:g}/У {committed['carbs_g']:g}){rem_txt}"
         )
         kb = InlineKeyboardMarkup(
@@ -3289,6 +3909,9 @@ async def _handle_pending_meal_reply(
                 ],
                 [InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today")],
             ]
+        )
+        await _persist_dialog_turns(
+            db, uid, [("user", raw_text, None), ("assistant", reply_body, {"query_type": "none"})], now_utc=now_utc
         )
         return (
             InboxProcessOutcome(
@@ -3307,7 +3930,9 @@ async def _handle_pending_meal_reply(
         )
 
     if fitness_nutrition.looks_like_meal_clarification(raw_text):
-        combined = f"{pending['raw_text']} ({raw_text})"
+        vocab = await _get_user_food_vocab(db, uid, is_student=False)
+        norm_reply_txt, _ = normalize_text_with_vocab(raw_text, vocab) if vocab else (raw_text, [])
+        combined = f"{pending['raw_text']} ({norm_reply_txt})"
         refined = await fitness_nutrition.parse_meal_input(
             raw_text=combined,
             llm_client_instance=llm_client_instance,
@@ -3344,6 +3969,9 @@ async def _handle_pending_meal_reply(
                 ],
                 [InlineKeyboardButton(text="🔥 Мой КБЖУ", callback_data="kbju:today")],
             ]
+        )
+        await _persist_dialog_turns(
+            db, uid, [("user", raw_text, None), ("assistant", reply_body, {"query_type": "none"})], now_utc=now_utc
         )
         return (
             InboxProcessOutcome(
@@ -3410,8 +4038,12 @@ async def _handle_query_intent(
     reply_text = f"{voice_line}\n\n{body_text}" if voice_line else body_text
     if preface_note:
         reply_text = preface_note + reply_text
-    _append_dialog_turn(uid, "user", raw_text, now_utc)
-    _append_dialog_turn(uid, "assistant", body_text, now_utc, meta=query_meta)
+    await _persist_dialog_turns(
+        db,
+        uid,
+        [("user", raw_text, None), ("assistant", body_text, query_meta)],
+        now_utc=now_utc,
+    )
     return InboxProcessOutcome(
         inbox_id=inbox_id,
         status="answered",
@@ -3455,8 +4087,12 @@ async def _handle_chat_intent(
     reply_text = f"{voice_line}\n\n{chat_msg}" if voice_line else chat_msg
     if preface_note:
         reply_text = preface_note + reply_text
-    _append_dialog_turn(uid, "user", raw_text, now_utc)
-    _append_dialog_turn(uid, "assistant", chat_msg, now_utc, meta={"query_type": "none"})
+    await _persist_dialog_turns(
+        db,
+        uid,
+        [("user", raw_text, None), ("assistant", chat_msg, {"query_type": "none"})],
+        now_utc=now_utc,
+    )
     return InboxProcessOutcome(
         inbox_id=inbox_id,
         status="replied",
@@ -3540,8 +4176,9 @@ _EXPLICIT_DISABLE_CMD_RE = re.compile(
 )
 
 
-_EXTRA_SLOT_PREF_CONTENT_RE = re.compile(
-    r"(?iu)\b(?:работа|офис|весом|купил|потратил|напомни|задач|проснул|выпил|съел)\b"
+_SLOT_META_ONLY_RE = re.compile(
+    r"(?iu)^(?:пожалуйста|спасибо|ок|окей|ладно|убери(?:те)?(?:\s+(?:слот|из\s+пульса|напоминания))?|"
+    r"не\s+(?:надо|нужно|спрашивай(?:те)?|напоминай(?:те)?|пиши(?:те)?))[\s,!.]*$"
 )
 
 
@@ -3561,38 +4198,68 @@ def _extract_habitual_disabled_meal_slots(raw_text: str) -> list[str]:
     return found
 
 
+def _strip_slot_pref_clauses(raw_text: str) -> str:
+    kept_parts: list[str] = []
+    for chunk in _SLOT_CLAUSE_SPLIT_RE.split(str(raw_text or "").strip()):
+        part = chunk.strip(" ,")
+        if not part:
+            continue
+        if not _extract_habitual_disabled_meal_slots(part):
+            kept_parts.append(part)
+            continue
+        if "," in part:
+            sub_kept = [
+                sub.strip()
+                for sub in _COMMA_SPLIT_RE.split(part)
+                if sub.strip() and not _extract_habitual_disabled_meal_slots(sub)
+            ]
+            if sub_kept:
+                kept_parts.append(", ".join(sub_kept))
+    return ". ".join(kept_parts).strip()
+
+
 async def _try_handle_pulse_slot_preference(
     db,
     user: dict[str, Any],
     inbox_row: dict[str, Any],
     raw_text: str,
     now_utc: datetime.datetime,
-) -> tuple[Optional[InboxProcessOutcome], str]:
+) -> tuple[Optional[InboxProcessOutcome], list[ParsedInboxItem], str]:
     """Обработать фразу вроде «я не обедаю» и сразу выключить слот Пульса и плана дня."""
     if is_student_mode(user):
-        return None, ""
+        return None, [], raw_text
     slots = _extract_habitual_disabled_meal_slots(raw_text)
     if not slots:
-        return None, ""
+        return None, [], raw_text
 
     disabled_names: list[str] = []
+    applied_items: list[ParsedInboxItem] = []
     first_slot = slots[0]
     for slot_key in slots:
         res = await pulse_service.set_pulse_slot_enabled(db, user, slot_key, False, now_utc=now_utc)
         if res.get("ok"):
-            disabled_names.append(str(res.get("title") or slot_key))
+            s_title = str(res.get("title") or pulse_service.SLOT_TITLES.get(slot_key, slot_key))
+            disabled_names.append(s_title)
+            applied_items.append(
+                ParsedInboxItem(
+                    kind="pulse_slot_toggle",
+                    title=f"Слот «{s_title}» отключён",
+                    source_quote=raw_text,
+                    category=slot_key,
+                )
+            )
     if not disabled_names:
-        return None, ""
+        return None, [], raw_text
 
     refreshed_user = await repo.get_user(db, int(user["id"]))
     if refreshed_user:
         user.update(dict(refreshed_user))
 
+    remaining_text = _strip_slot_pref_clauses(raw_text)
     names_txt = ", ".join(f"«{_esc(n)}»" for n in disabled_names)
-    clean_len = len(str(raw_text or "").strip())
-    is_pure_pref = clean_len <= 60 and not _EXTRA_SLOT_PREF_CONTENT_RE.search(raw_text or "")
-    if not is_pure_pref:
-        return None, f"🚫 Отключила слот {names_txt} в Пульсе и плане дня — больше не буду дёргать и штрафовать за него.\n\n"
+    is_pure_pref = not remaining_text or bool(_SLOT_META_ONLY_RE.fullmatch(remaining_text))
+    if not is_pure_pref and remaining_text:
+        return None, applied_items, remaining_text
 
     inbox_id = int(inbox_row["id"])
     uid = int(user["id"])
@@ -3612,8 +4279,12 @@ async def _try_handle_pulse_slot_preference(
             ]
         ]
     )
-    _append_dialog_turn(uid, "user", raw_text, now_utc)
-    _append_dialog_turn(uid, "assistant", body, now_utc, meta={"query_type": "none"})
+    await _persist_dialog_turns(
+        db,
+        uid,
+        [("user", raw_text, None), ("assistant", body, {"query_type": "none"})],
+        now_utc=now_utc,
+    )
     return (
         InboxProcessOutcome(
             inbox_id=inbox_id,
@@ -3627,11 +4298,12 @@ async def _try_handle_pulse_slot_preference(
             reply_text=(f"{v_line}\n\n{body}" if v_line else body),
             reply_markup=kb,
         ),
+        [],
         "",
     )
 
 
-async def _analyze_and_persist(
+async def _analyze_and_persist_inner(
     db,
     user: dict[str, Any],
     inbox_row: dict[str, Any],
@@ -3651,28 +4323,26 @@ async def _analyze_and_persist(
     if early_outcome is not None:
         return early_outcome
 
-    slot_outcome, slot_preface = await _try_handle_pulse_slot_preference(
+    slot_outcome, applied_slot_items, effective_text = await _try_handle_pulse_slot_preference(
         db, user, inbox_row, raw_text, now_utc
     )
     if slot_outcome is not None:
         return slot_outcome
-    if slot_preface:
-        preface_note = preface_note + slot_preface
 
-    recent_ctx = _get_recent_context(uid, now_utc)
+    recent_ctx = await _load_recent_context(db, uid, now_utc)
     ctx_for_parser = list(recent_ctx)
     if str(reply_context or "").strip():
         ctx_for_parser.append(
             {"role": "assistant", "text": str(reply_context).strip()[:400], "is_reply_context": True}
         )
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now_utc)
-    if is_explicit_recipe_capture(raw_text):
+    if is_explicit_recipe_capture(effective_text):
         parsed = InboxParseResult(
             items=[
                 ParsedInboxItem(
                     kind="recipe_add",
                     title="Рецепт",
-                    source_quote=raw_text,
+                    source_quote=effective_text,
                 )
             ],
             used_llm=False,
@@ -3680,16 +4350,24 @@ async def _analyze_and_persist(
         )
     else:
         ctx_for_llm = context_builder.format_context_for_llm(snapshot)
+        food_vocab = await _get_user_food_vocab(db, uid, is_student=is_student_mode(user))
+        already_applied = [
+            f"pulse_slot:{it.category}=off"
+            for it in applied_slot_items
+            if it.category
+        ]
         parsed = await analyze_inbox_text(
-            raw_text,
+            effective_text,
             now_utc=now_utc,
             tz_str=tz,
             llm_client_instance=llm_client_instance,
             recent_context=ctx_for_parser,
             user_context_block=ctx_for_llm,
+            already_applied=already_applied or None,
+            food_vocab=food_vocab or None,
         )
 
-    if parsed.intent == "query":
+    if parsed.intent == "query" and not applied_slot_items:
         return await _handle_query_intent(
             db,
             user,
@@ -3703,7 +4381,7 @@ async def _analyze_and_persist(
             preface_note=preface_note,
         )
 
-    if parsed.intent == "chat" and not parsed.items:
+    if parsed.intent == "chat" and not parsed.items and not applied_slot_items:
         return await _handle_chat_intent(
             db,
             user,
@@ -3714,6 +4392,9 @@ async def _analyze_and_persist(
             preface_note=preface_note,
         )
 
+    if applied_slot_items and parsed.intent in {"chat", "query"}:
+        parsed.intent = "capture"
+
     actions, clarifications = await _persist_parsed_items(
         db,
         user,
@@ -3722,6 +4403,7 @@ async def _analyze_and_persist(
         local_date,
         now_utc=now_utc,
         llm_client_instance=llm_client_instance,
+        extra_items=applied_slot_items or None,
     )
     support_reply = await _append_wrapup_priorities_or_support(
         db, uid, raw_text, parsed, snapshot, now_utc, tz
@@ -3748,8 +4430,12 @@ async def _analyze_and_persist(
     )
     if preface_note:
         reply_text = preface_note + reply_text
-    _append_dialog_turn(uid, "user", raw_text, now_utc)
-    _append_dialog_turn(uid, "assistant", reply_text, now_utc, meta={"query_type": "none"})
+    await _persist_dialog_turns(
+        db,
+        uid,
+        [("user", raw_text, None), ("assistant", reply_text, {"query_type": "none"})],
+        now_utc=now_utc,
+    )
     return InboxProcessOutcome(
         inbox_id=inbox_id,
         status=new_status,
@@ -3763,6 +4449,55 @@ async def _analyze_and_persist(
         reply_text=reply_text,
         reply_markup=reply_markup,
     )
+
+
+async def _analyze_and_persist(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    raw_text: str,
+    now_utc: datetime.datetime,
+    llm_client_instance: Optional[LLMClient] = None,
+    reply_context: str = "",
+) -> InboxProcessOutcome:
+    uid = int(user["id"])
+    inbox_id = int(inbox_row["id"])
+    try:
+        return await _analyze_and_persist_inner(
+            db,
+            user,
+            inbox_row,
+            raw_text,
+            now_utc,
+            llm_client_instance=llm_client_instance,
+            reply_context=reply_context,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"{exc.__class__.__name__}: {str(exc)[:300]}"
+        log_error(f"[inbox] analyze_and_persist failed inbox_id={inbox_id} uid={uid}: {err_msg}")
+        try:
+            await repo.mark_inbox_message_failed(db, inbox_id, err_msg, user_id=uid)
+        except Exception:
+            pass
+        retry_kb = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔁 Переразобрать", callback_data=f"inbox:retry_llm:{inbox_id}")]
+                ]
+            )
+            if str(raw_text or "").strip()
+            else None
+        )
+        return InboxProcessOutcome(
+            inbox_id=inbox_id,
+            status="failed",
+            is_duplicate=False,
+            source=str(inbox_row.get("source") or "text"),
+            raw_text=str(raw_text or ""),
+            llm_error=err_msg,
+            reply_text="⚠️ Не удалось разобрать сообщение — я сохранила исходный текст. Можно нажать «🔁 Переразобрать».",
+            reply_markup=retry_kb,
+        )
 
 
 async def capture_and_process_text(
@@ -3911,8 +4646,17 @@ async def capture_and_process_voice(
 
     mime_type = getattr(voice, "mime_type", None) or "audio/ogg"
     filename = "voice.mp4" if "mp4" in mime_type else "voice.ogg"
+    prompt_hint = await _build_stt_prompt_hint(
+        db, int(user["id"]), local_date=local_date, is_student=is_student_mode(user)
+    )
     if stt_fn is not None:
-        raw_res = await stt_fn(audio_bytes, filename=filename, mime_type=mime_type)
+        raw_res = await _invoke_stt_callable(
+            stt_fn,
+            audio_bytes,
+            filename=filename,
+            mime_type=mime_type,
+            prompt_hint=prompt_hint,
+        )
         if isinstance(raw_res, stt.STTResult):
             stt_res = raw_res
         elif isinstance(raw_res, str) and raw_res.strip():
@@ -3920,7 +4664,13 @@ async def capture_and_process_voice(
         else:
             stt_res = stt.STTResult(ok=False, error="empty_transcript")
     else:
-        stt_res = await stt.transcribe_voice(audio_bytes, filename=filename, mime_type=mime_type)
+        stt_res = await _invoke_stt_callable(
+            stt.transcribe_voice,
+            audio_bytes,
+            filename=filename,
+            mime_type=mime_type,
+            prompt_hint=prompt_hint,
+        )
 
     if not stt_res.ok or not stt_res.text.strip():
         await repo.update_inbox_message(
@@ -4104,11 +4854,55 @@ async def _rollback_calendar_event(db, user_id: int, action: dict[str, Any], pay
     )
 
 
+async def _rollback_pantry_expiry(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    pid = payload.get("pantry_id") or action.get("target_id")
+    if not pid:
+        return
+    prev_exp = payload.get("prev_expires_at")
+    if prev_exp:
+        await repo.update_pantry_item(db, user_id, int(pid), expires_at=str(prev_exp))
+    else:
+        await repo.update_pantry_item(db, user_id, int(pid), clear_expires=True)
+
+
+async def _rollback_wellness_meal_times(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    prev_mt = str(payload.get("prev_meal_times") or "").strip()
+    if prev_mt:
+        await repo.upsert_wellness(db, user_id, meal_times=prev_mt)
+
+
+async def _rollback_user_activity_level(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    if "prev_activity_level" not in payload:
+        return
+    prev_act = str(payload.get("prev_activity_level") or "").strip().lower()
+    await repo.update_user_body(db, user_id, activity_level=prev_act)
+    user_row = await repo.get_user(db, user_id)
+    if user_row:
+        await context_builder.refresh_user_portrait_if_needed(db, dict(user_row), force=True)
+
+
+async def _rollback_user_pulse_slot(db, user_id: int, action: dict[str, Any], payload: dict[str, Any]) -> None:
+    if action.get("status") == "skipped":
+        return
+    slot_key = str(payload.get("slot_key") or "").strip().lower()
+    if not slot_key:
+        return
+    user_row = await repo.get_user(db, user_id)
+    if user_row:
+        await pulse_service.set_pulse_slot_enabled(db, dict(user_row), slot_key, True)
+
+
 async def _rollback_journal_entry(db, user_id: int, tid_int: int, payload: dict[str, Any]) -> None:
     await repo.delete_journal_entry(db, user_id, tid_int, hard=False)
     completed_task_id = payload.get("completed_task_id")
     if completed_task_id:
-        await repo.mark_day_plan_item_done(db, int(completed_task_id), done=False)
+        await repo.mark_day_plan_item_done(db, int(completed_task_id), done=False, user_id=int(user_id))
         await _rollback_karma_score(db, user_id, int(payload.get("karma_delta") or 2))
 
 
@@ -4135,6 +4929,10 @@ async def _rollback_workout_log(db, user_id: int, tid_int: int, payload: dict[st
 _ROLLBACK_NO_ID_HANDLERS: dict[str, Callable[..., Any]] = {
     "shopping_list_removed": _rollback_shopping_list_removed,
     "pantry_removed": _rollback_pantry_removed,
+    "pantry_expiry_updated": _rollback_pantry_expiry,
+    "wellness_meal_times": _rollback_wellness_meal_times,
+    "user_activity_level": _rollback_user_activity_level,
+    "user_pulse_slot": _rollback_user_pulse_slot,
     "day_plan_removed": _rollback_day_plan_removed,
     "custom_reminder_removed": _rollback_custom_reminder_removed,
     "user_wake_updated": _rollback_user_wake_updated,
@@ -4590,15 +5388,33 @@ async def retry_inbox_stt(
             reply_markup=retry_kb,
         )
 
+    prompt_hint = await _build_stt_prompt_hint(
+        db,
+        int(user["id"]),
+        local_date=str(row.get("local_date") or "") or None,
+        is_student=is_student_mode(user),
+    )
     if stt_fn is not None:
-        raw_res = await stt_fn(audio_bytes, filename="voice.ogg", mime_type="audio/ogg")
+        raw_res = await _invoke_stt_callable(
+            stt_fn,
+            audio_bytes,
+            filename="voice.ogg",
+            mime_type="audio/ogg",
+            prompt_hint=prompt_hint,
+        )
         stt_res = (
             raw_res
             if isinstance(raw_res, stt.STTResult)
             else stt.STTResult(ok=bool(raw_res), text=str(raw_res or "").strip())
         )
     else:
-        stt_res = await stt.transcribe_voice(audio_bytes, filename="voice.ogg", mime_type="audio/ogg")
+        stt_res = await _invoke_stt_callable(
+            stt.transcribe_voice,
+            audio_bytes,
+            filename="voice.ogg",
+            mime_type="audio/ogg",
+            prompt_hint=prompt_hint,
+        )
 
     if not stt_res.ok or not stt_res.text.strip():
         await repo.update_inbox_message(

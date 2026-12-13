@@ -75,11 +75,16 @@ async def _desk_auth(request: web.Request) -> tuple[bool, bytes, web.Response | 
 
 
 async def _desk_connection(request: web.Request):
-    path = request.app.get(DESK_DB_PATH_KEY)
+    cache = request.app.get(DESK_DB_PATH_KEY)
+    if isinstance(cache, dict):
+        path = cache.get("path")
+    else:
+        path = cache
     if path is None:
         rows = await request.app[DB_CONN_KEY].execute_fetchall("PRAGMA database_list")
         path = (rows[0]["file"] if rows else "") or ":memory:"
-        request.app[DESK_DB_PATH_KEY] = path
+        if isinstance(cache, dict):
+            cache["path"] = path
     if path == ":memory:":
         return request.app[DB_CONN_KEY], False
     return await connect(path), True
@@ -346,11 +351,16 @@ async def handle_health(request: web.Request) -> web.Response:
 
 
 async def _resolve_app_db_path(app: web.Application) -> str:
-    path = app.get(DESK_DB_PATH_KEY)
+    cache = app.get(DESK_DB_PATH_KEY)
+    if isinstance(cache, dict):
+        path = cache.get("path")
+    else:
+        path = cache
     if path is None:
         rows = await app[DB_CONN_KEY].execute_fetchall("PRAGMA database_list")
         path = (rows[0]["file"] if rows else "") or ":memory:"
-        app[DESK_DB_PATH_KEY] = path
+        if isinstance(cache, dict):
+            cache["path"] = path
     return str(path)
 
 
@@ -542,12 +552,27 @@ async def handle_mcp_get(request: web.Request) -> web.StreamResponse:
     if sid:
         headers["Mcp-Session-Id"] = sid
 
+    shutdown_state = request.app.get(MCP_SHUTTING_DOWN_KEY)
+
+    def _is_shutting_down() -> bool:
+        if isinstance(shutdown_state, asyncio.Event):
+            return shutdown_state.is_set()
+        if isinstance(shutdown_state, dict):
+            return bool(shutdown_state.get("flag"))
+        return bool(shutdown_state)
+
     stream = web.StreamResponse(status=200, headers=headers)
     await stream.prepare(request)
     try:
-        while not request.app.get(MCP_SHUTTING_DOWN_KEY, False):
+        while not _is_shutting_down():
             await stream.write(b": keepalive\n\n")
-            await asyncio.sleep(20)
+            if isinstance(shutdown_state, asyncio.Event):
+                try:
+                    await asyncio.wait_for(shutdown_state.wait(), timeout=20)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(20)
     except (asyncio.CancelledError, ConnectionResetError, Exception):
         pass
     return stream
@@ -572,11 +597,12 @@ def create_mcp_app(
     cfg = settings or get_mcp_settings()
     app = web.Application(middlewares=[cors_middleware])
     app[DB_CONN_KEY] = db_conn
-    app[DESK_DB_PATH_KEY] = None
+    app[DESK_DB_PATH_KEY] = {"path": None}  # type: ignore[assignment]
     app[DESK_SETTINGS_KEY] = get_desk_settings()
     app[MCP_SETTINGS_KEY] = cfg
     app[MCP_CSRF_KEY] = secrets.token_bytes(32)
-    app[MCP_SHUTTING_DOWN_KEY] = False
+    shutdown_event = asyncio.Event()
+    app[MCP_SHUTTING_DOWN_KEY] = shutdown_event  # type: ignore[assignment]
     app[MCP_TELEGRAM_BOT_KEY] = (
         telegram_bot
         if telegram_bot is not None
@@ -584,7 +610,7 @@ def create_mcp_app(
     )
 
     async def _on_shutdown(application: web.Application) -> None:
-        application[MCP_SHUTTING_DOWN_KEY] = True
+        shutdown_event.set()
 
     app.on_shutdown.append(_on_shutdown)
 

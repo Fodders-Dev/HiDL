@@ -31,14 +31,37 @@ _DEFAULT_CULTURE = ["выставки", "кино", "театр", "концер�
 _TZ_DEFAULT_CITIES: Dict[str, str] = {
     "Europe/Moscow": "Москва",
     "Europe/Kaliningrad": "Калининград",
+    "Europe/Volgograd": "Волгоград",
     "Europe/Samara": "Самара",
+    "Europe/Saratov": "Саратов",
+    "Europe/Ulyanovsk": "Ульяновск",
+    "Europe/Astrakhan": "Астрахань",
+    "Europe/Kirov": "Киров",
     "Asia/Yekaterinburg": "Екатеринбург",
     "Asia/Omsk": "Омск",
     "Asia/Novosibirsk": "Новосибирск",
+    "Asia/Barnaul": "Барнаул",
+    "Asia/Tomsk": "Томск",
+    "Asia/Novokuznetsk": "Новокузнецк",
     "Asia/Krasnoyarsk": "Красноярск",
     "Asia/Irkutsk": "Иркутск",
+    "Asia/Chita": "Чита",
     "Asia/Yakutsk": "Якутск",
     "Asia/Vladivostok": "Владивосток",
+    "Asia/Magadan": "Магадан",
+    "Asia/Sakhalin": "Южно-Сахалинск",
+    "Asia/Kamchatka": "Петропавловск-Камчатский",
+    "Asia/Anadyr": "Анадырь",
+    "Asia/Almaty": "Алматы",
+    "Asia/Qyzylorda": "Кызылорда",
+    "Asia/Tashkent": "Ташкент",
+    "Asia/Bishkek": "Бишкек",
+    "Asia/Baku": "Баку",
+    "Asia/Tbilisi": "Тбилиси",
+    "Asia/Yerevan": "Ереван",
+    "Europe/Minsk": "Минск",
+    "Europe/Chisinau": "Кишинёв",
+    "Europe/Kyiv": "Киев",
 }
 
 
@@ -53,6 +76,7 @@ def _profile_row_to_dict(row: Any) -> Dict[str, Any]:
     d["enabled"] = int(d.get("enabled") if d.get("enabled") is not None else 1)
     d["proactive_enabled"] = int(d.get("proactive_enabled") or 0)
     d["city"] = str(d.get("city") or "Москва").strip() or "Москва"
+    d["city_is_custom"] = int(d.get("city_is_custom") or 0)
     d["hobbies"] = _safe_json_list(d.get("hobbies_json"), _DEFAULT_HOBBIES)
     d["culture_interests"] = _safe_json_list(d.get("culture_interests_json"), _DEFAULT_CULTURE)
     pace = str(d.get("pace") or "balanced").strip().lower()
@@ -83,7 +107,28 @@ async def get_or_create_agent_profile(
     cur = await conn.execute("SELECT * FROM agent_profiles WHERE user_id = ?", (uid,))
     row = await cur.fetchone()
     if row:
-        return _profile_row_to_dict(row)
+        prof = _profile_row_to_dict(row)
+        if prof["city"] == "Москва" and prof["city_is_custom"] == 0:
+            tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
+            tz_row = await tz_cur.fetchone()
+            tz_name = str(tz_row["timezone"] or "") if tz_row else ""
+            if tz_name and tz_name != "Europe/Moscow":
+                mapped_city = default_city_for_timezone(tz_name)
+                if mapped_city != "Москва":
+                    await conn.execute(
+                        """
+                        UPDATE agent_profiles
+                        SET city = ?, updated_at = ?
+                        WHERE user_id = ? AND city = 'Москва' AND COALESCE(city_is_custom, 0) = 0
+                        """,
+                        (mapped_city, utc_now_str(), uid),
+                    )
+                    await conn.commit()
+                    cur = await conn.execute("SELECT * FROM agent_profiles WHERE user_id = ?", (uid,))
+                    row2 = await cur.fetchone()
+                    if row2:
+                        return _profile_row_to_dict(row2)
+        return prof
     now = utc_now_str()
     tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
     tz_row = await tz_cur.fetchone()
@@ -91,8 +136,8 @@ async def get_or_create_agent_profile(
     await conn.execute(
         """
         INSERT INTO agent_profiles
-        (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, schedule_style, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
-        VALUES (?, 1, 0, ?, ?, ?, 'balanced', 'timeline', 50, 20, '', '', '', ?, ?)
+        (user_id, enabled, proactive_enabled, city, city_is_custom, hobbies_json, culture_interests_json, pace, schedule_style, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
+        VALUES (?, 1, 0, ?, 0, ?, ?, 'balanced', 'timeline', 50, 20, '', '', '', ?, ?)
         """,
         (
             uid,
@@ -115,6 +160,7 @@ async def update_agent_profile(
     enabled: Optional[int] = None,
     proactive_enabled: Optional[int] = None,
     city: Optional[str] = None,
+    city_is_custom: Optional[int] = None,
     hobbies: Optional[List[str]] = None,
     culture_interests: Optional[List[str]] = None,
     pace: Optional[str] = None,
@@ -141,6 +187,19 @@ async def update_agent_profile(
         if clean_city:
             fields.append("city = ?")
             params.append(clean_city)
+            fields.append("city_is_custom = ?")
+            params.append(1 if city_is_custom is None else (1 if city_is_custom else 0))
+        else:
+            tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
+            tz_row = await tz_cur.fetchone()
+            tz_name = str(tz_row["timezone"] or "") if tz_row else ""
+            fields.append("city = ?")
+            params.append(default_city_for_timezone(tz_name))
+            fields.append("city_is_custom = ?")
+            params.append(0)
+    elif city_is_custom is not None:
+        fields.append("city_is_custom = ?")
+        params.append(1 if city_is_custom else 0)
     if hobbies is not None:
         clean_h = [str(x).strip()[:40] for x in hobbies if str(x or "").strip()][:10]
         fields.append("hobbies_json = ?")
@@ -180,6 +239,40 @@ async def update_agent_profile(
         )
         await conn.commit()
     return await get_or_create_agent_profile(conn, uid)
+
+
+async def sync_agent_city_for_timezone(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    timezone_name: str,
+) -> Optional[str]:
+    """Синхронизировать город агента с таймзоной, если город не был задан вручную."""
+    uid = int(user_id)
+    target_city = default_city_for_timezone(timezone_name)
+    cur = await conn.execute(
+        "SELECT city, COALESCE(city_is_custom, 0) AS city_is_custom FROM agent_profiles WHERE user_id = ?",
+        (uid,),
+    )
+    row = await cur.fetchone()
+    if not row:
+        return None
+    cur_city = str(row["city"] or "").strip()
+    is_custom = int(row["city_is_custom"] or 0)
+    if is_custom != 0 and cur_city != "" and cur_city != "Москва":
+        return None
+    if is_custom != 0 and cur_city == "Москва":
+        return None
+    if cur_city != target_city:
+        await conn.execute(
+            """
+            UPDATE agent_profiles
+            SET city = ?, city_is_custom = 0, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (target_city, utc_now_str(), uid),
+        )
+        await conn.commit()
+    return target_city
 
 
 async def list_proactive_agent_user_ids(conn: aiosqlite.Connection) -> List[int]:

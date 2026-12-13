@@ -11,6 +11,7 @@ from db import repositories as repo
 from db.database import init_db
 from handlers import kitchen as kitchen_handler
 from services import fitness_nutrition, kitchen_ai
+from utils.time import utc_now
 from utils.user import ensure_user
 
 
@@ -111,12 +112,14 @@ class RefactorM3KitchenNutritionTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(int(rec.get("time_minutes") or 999), 20)
 
     async def test_3_generate_meal_plan_and_optional_kwargs_equivalence(self) -> None:
-        now = datetime.datetime(2026, 12, 6, 10, 0, 0)
+        today_str = kitchen_ai.local_date_str(utc_now(), self.user.get("timezone") or "UTC")
+        today_d = datetime.date.fromisoformat(today_str)
+        now = datetime.datetime.combine(today_d, datetime.time(10, 0, 0))
         await repo.upsert_wellness(self.db, self.uid, meal_profile="vegan")
         pantry_seed = [
             ("Овсянка", 300, "g", None),
-            ("Банан", 2, "шт", "2026-12-07"),
-            ("Тофу", 350, "g", "2026-12-08"),
+            ("Банан", 2, "шт", (today_d + datetime.timedelta(days=1)).isoformat()),
+            ("Тофу", 350, "g", (today_d + datetime.timedelta(days=2)).isoformat()),
             ("Гречка", 500, "g", None),
             ("Помидоры", 4, "шт", None),
             ("Огурцы", 3, "шт", None),

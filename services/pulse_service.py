@@ -36,14 +36,39 @@ SLOT_TITLES: Dict[str, str] = {
 }
 
 SLOT_DEFAULT_REWARDS: Dict[str, int] = {
-    "wake": 4,
-    "breakfast": 3,
-    "lunch": 3,
-    "afternoon": 3,
-    "dinner": 3,
-    "winddown": 3,
+    "wake": 5,
+    "breakfast": 4,
+    "lunch": 4,
+    "afternoon": 4,
+    "dinner": 4,
+    "winddown": 4,
     "bedtime": 5,
 }
+
+IGNORE_PENALTY = -5
+SKIP_PENALTY = -2
+
+SLOT_MAX_AGE: Dict[str, datetime.timedelta] = {
+    "wake": datetime.timedelta(hours=4),
+    "breakfast": datetime.timedelta(hours=3, minutes=30),
+    "lunch": datetime.timedelta(hours=3, minutes=30),
+    "dinner": datetime.timedelta(hours=3, minutes=30),
+    "afternoon": datetime.timedelta(hours=4),
+    "winddown": datetime.timedelta(hours=3),
+    "bedtime": datetime.timedelta(hours=5),
+}
+DEFAULT_SLOT_MAX_AGE = datetime.timedelta(hours=6)
+
+SLOT_STEP_MINUTES: Dict[str, Tuple[int, int, int]] = {
+    "wake": (30, 40, 50),
+    "breakfast": (30, 35, 40),
+    "lunch": (30, 35, 40),
+    "dinner": (30, 35, 40),
+    "bedtime": (15, 20, 20),
+}
+DEFAULT_STEP_MINUTES: Tuple[int, int, int] = (20, 20, 20)
+
+SUGGEST_DISABLE_SLOTS = frozenset({"breakfast", "lunch", "dinner", "afternoon", "winddown"})
 
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
@@ -315,7 +340,12 @@ async def _gather_slot_context(
         unbought = [dict(r) for r in shop_rows if not r["is_bought"]]
         ctx["unbought_count"] = len(unbought)
     if slot_key in {"wake", "breakfast", "lunch", "dinner"}:
-        meal_rows = await repo.get_meal_plan_for_date(db, int(user["id"]), local_date)
+        from services import kitchen_ai
+
+        raw_meal_rows = await repo.get_meal_plan_for_date(db, int(user["id"]), local_date)
+        meal_rows = await kitchen_ai.filter_meal_plan_rows_for_user(
+            db, int(user["id"]), raw_meal_rows
+        )
         if slot_key == "wake":
             bfast = next(
                 (m for m in meal_rows if m.get("meal_slot") == "breakfast" and m.get("status") != "cooked"),
@@ -330,6 +360,21 @@ async def _gather_slot_context(
             )
             if meal:
                 ctx["planned_meal"] = meal
+    if slot_key in SUGGEST_DISABLE_SLOTS and slot_key not in get_disabled_pulse_slots(user):
+        try:
+            d_end = datetime.date.fromisoformat(local_date)
+            d_start = (d_end - datetime.timedelta(days=6)).isoformat()
+            recent_rows = await repo.list_pulse_checkins_range(db, int(user["id"]), d_start, local_date)
+            misses = sum(
+                1
+                for r in recent_rows
+                if str(r.get("slot_key") or "") == slot_key
+                and str(r.get("status") or "") in {"ignored", "skipped"}
+            )
+            if misses >= 3:
+                ctx["suggest_disable_slot"] = True
+        except Exception:
+            pass
     return ctx
 
 
@@ -560,7 +605,12 @@ def _build_pulse_slot_text(
     )
 
 
-def _build_pulse_slot_keyboard(cid: int, slot_key: str) -> InlineKeyboardMarkup:
+def _build_pulse_slot_keyboard(
+    cid: int,
+    slot_key: str,
+    *,
+    suggest_disable_slot: bool = False,
+) -> InlineKeyboardMarkup:
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
     if slot_key == "wake":
@@ -657,6 +707,16 @@ def _build_pulse_slot_keyboard(cid: int, slot_key: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"pulse:skip:{cid}"),
             ],
         ]
+    if suggest_disable_slot and slot_key in SUGGEST_DISABLE_SLOTS:
+        slot_title = SLOT_TITLES.get(slot_key, slot_key)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔕 Отключить «{slot_title}»",
+                    callback_data=f"pulse:slot_off:{slot_key}",
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -668,6 +728,7 @@ def build_pulse_message(
     is_snooze_reminder: bool = False,
     context: Optional[Dict[str, Any]] = None,
     user: Optional[Dict[str, Any]] = None,
+    suggest_disable_slot: bool = False,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Собрать текст и кнопки для чек-ина Пульса с учётом кармы и уровня эскалации."""
     cid = int(checkin["id"])
@@ -680,7 +741,8 @@ def build_pulse_message(
         context=context,
         user=user,
     )
-    kb = _build_pulse_slot_keyboard(cid, slot_key)
+    show_slot_off = bool(suggest_disable_slot or (context or {}).get("suggest_disable_slot"))
+    kb = _build_pulse_slot_keyboard(cid, slot_key, suggest_disable_slot=show_slot_off)
     return text, kb
 
 
@@ -809,6 +871,40 @@ async def set_pulse_slot_enabled(
     }
 
 
+async def _resolve_ignore_refund_delta(
+    db,
+    user: Dict[str, Any],
+    checkin: Dict[str, Any],
+    title: str,
+) -> int:
+    """Вычислить размер возврата штрафа по фактическому событию checkin_ignored в карме."""
+    if not is_karma_enabled(user):
+        return 0
+    uid = int(user["id"])
+    chk_date = str(checkin.get("local_date") or "").strip()
+    domain = str(checkin.get("domain") or "").strip()
+    slot_key = str(checkin.get("slot_key") or "").strip()
+    slot_title = SLOT_TITLES.get(slot_key, title)
+    events = await repo.list_karma_events(db, uid, limit=30)
+    ignored_events = [
+        ev for ev in events
+        if str(ev.get("event_type") or "") == "checkin_ignored"
+    ]
+    title_stem = str(slot_title or title or "").strip().lower()[:4]
+    for ev in ignored_events:
+        if chk_date and str(ev.get("local_date") or "") != chk_date:
+            continue
+        reason_l = str(ev.get("reason") or "").lower()
+        if (title_stem and title_stem in reason_l) or (domain and str(ev.get("domain") or "") == domain):
+            return abs(int(ev.get("delta") or 0))
+    for ev in ignored_events:
+        if chk_date and str(ev.get("local_date") or "") == chk_date:
+            return abs(int(ev.get("delta") or 0))
+    if ignored_events:
+        return abs(int(ignored_events[0].get("delta") or 0))
+    return abs(IGNORE_PENALTY)
+
+
 async def complete_checkin(
     db,
     user: Dict[str, Any],
@@ -827,7 +923,7 @@ async def complete_checkin(
 
     domain = str(checkin.get("domain") or "tasks")
     meta = _load_meta(checkin)
-    delta = SLOT_DEFAULT_REWARDS.get(slot_key, 3)
+    delta = SLOT_DEFAULT_REWARDS.get(slot_key, 4)
     title = meta.get("title") or SLOT_TITLES.get(slot_key, slot_key)
 
     changed, updated = await repo.transition_pulse_checkin(
@@ -841,13 +937,14 @@ async def complete_checkin(
     if not changed:
         current_chk = updated or checkin
         cur_status = str(current_chk.get("status") or "")
-        # 60-мин окно прощения: если пользователь закрыл слот вскоре после авто-игнора, засчитываем и возвращаем штраф.
+        # Окно прощения: 180 мин для подъёма, 60 мин для остальных слотов.
         if cur_status == "ignored":
             resolved_at = _parse_iso_utc(current_chk.get("resolved_at_utc"))
             current_meta = _load_meta(current_chk)
+            grace_window_sec = 180 * 60 if slot_key == "wake" else 3600
             within_grace = (
                 resolved_at is not None
-                and 0 <= (now - resolved_at).total_seconds() <= 3600
+                and 0 <= (now - resolved_at).total_seconds() <= grace_window_sec
                 and not current_meta.get("grace_refunded")
             )
             if within_grace:
@@ -872,7 +969,7 @@ async def complete_checkin(
                         await repo.update_sleep_ping(db, int(user["id"]), "morning", local_d)
                         await repo.sync_overdue_day_plan_items(db, int(user["id"]), local_d)
                         bf_grace = await _maybe_schedule_breakfast_after_wake(db, user, now)
-                    refund_delta = 10 if is_karma_enabled(user) else 0
+                    refund_delta = await _resolve_ignore_refund_delta(db, user, winning_grace, str(title))
                     karma_res = await karma_service.record_karma_event(
                         db,
                         user,
@@ -1243,7 +1340,7 @@ async def skip_checkin(
     checkin_id: int,
     now_utc: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
-    """Честный пропуск чек-ина (-4 кармы, мягче чем игнор)."""
+    """Честный пропуск чек-ина (-2 кармы, 0 долга, мягче чем игнор)."""
     now = _naive_utc(now_utc)
     checkin = await repo.get_pulse_checkin_by_id(db, checkin_id)
     if not checkin or int(checkin["user_id"]) != int(user["id"]):
@@ -1279,7 +1376,7 @@ async def skip_checkin(
             user,
             domain=domain,
             event_type="checkin_skip",
-            delta=-4,
+            delta=SKIP_PENALTY,
             reason=f"Пропущен чек-ин «{title}»",
             now_utc=now,
         )
@@ -1643,12 +1740,8 @@ async def _process_due_pulse_checkin(
     slot_key = str(checkin.get("slot_key") or "")
     chk_local_date = str(checkin.get("local_date") or "")
     sched_dt = _parse_iso_utc(checkin.get("scheduled_at_utc"))
-    if (
-        chk_local_date
-        and chk_local_date < local_date
-        and sched_dt is not None
-        and (now - sched_dt) > datetime.timedelta(hours=6)
-    ):
+    max_age = SLOT_MAX_AGE.get(slot_key, DEFAULT_SLOT_MAX_AGE)
+    if sched_dt is not None and (now - sched_dt) > max_age:
         changed, _ = await repo.transition_pulse_checkin(
             db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
             expected_fields=_transition_snapshot(checkin), status="skipped",
@@ -1758,7 +1851,7 @@ async def _process_due_pulse_checkin(
             user,
             domain=domain,
             event_type="checkin_ignored",
-            delta=-10,
+            delta=IGNORE_PENALTY,
             reason=f"Игнор чек-ина «{title}»",
             now_utc=now,
             local_date_override=eff_local_date,
@@ -1796,7 +1889,11 @@ async def _process_due_pulse_checkin(
         return 0
 
     new_ping_count = max(1, ping_count + 1)
-    step_min = 15 if (slot_key in {"wake", "bedtime"} and new_ping_count == 1) else 20
+    if slot_key == "breakfast" and meta_chk.get("gentle"):
+        step_min = 20
+    else:
+        steps = SLOT_STEP_MINUTES.get(slot_key, DEFAULT_STEP_MINUTES)
+        step_min = steps[min(len(steps) - 1, max(0, new_ping_count - 1))]
     next_due = now + datetime.timedelta(minutes=step_min)
     sent_chat_id = getattr(getattr(sent_msg, "chat", None), "id", None)
     sent_message_id = getattr(sent_msg, "message_id", None)

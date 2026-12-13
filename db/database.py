@@ -721,6 +721,7 @@ CREATE TABLE IF NOT EXISTS user_profile_memory (
     user_id INTEGER PRIMARY KEY,
     portrait_text TEXT NOT NULL DEFAULT '',
     patterns_json TEXT NOT NULL DEFAULT '[]',
+    dialog_history_json TEXT NOT NULL DEFAULT '[]',
     last_refreshed_at TEXT,
     events_seen_count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
@@ -888,6 +889,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     enabled INTEGER NOT NULL DEFAULT 1,
     proactive_enabled INTEGER NOT NULL DEFAULT 0,
     city TEXT NOT NULL DEFAULT 'Москва',
+    city_is_custom INTEGER NOT NULL DEFAULT 0,
     hobbies_json TEXT NOT NULL DEFAULT '["чтение","прогулка","музыка"]',
     culture_interests_json TEXT NOT NULL DEFAULT '["выставки","кино","театр","концерты","лекции"]',
     pace TEXT NOT NULL DEFAULT 'balanced',
@@ -1091,6 +1093,7 @@ CREATE INDEX IF NOT EXISTS idx_shopping_household_bought ON shopping_list(househ
 CREATE INDEX IF NOT EXISTS idx_shopping_user_scope_bought ON shopping_list(user_id, scope, is_bought);
 CREATE INDEX IF NOT EXISTS idx_inbox_messages_user_id ON inbox_messages(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_inbox_messages_chat_msg ON inbox_messages(chat_id, telegram_message_id);
+CREATE INDEX IF NOT EXISTS idx_inbox_messages_status_updated ON inbox_messages(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_inbox_actions_msg ON inbox_actions(inbox_message_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_actions_target ON inbox_actions(user_id, target_table, target_id);
 CREATE INDEX IF NOT EXISTS idx_journal_entries_user_type_date ON journal_entries(user_id, entry_type, entry_date DESC);
@@ -1326,9 +1329,17 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
         (
             "agent_profiles",
             (
+                ("city_is_custom", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_evening_review_date", "TEXT NOT NULL DEFAULT ''"),
                 ("last_weekly_review_week", "TEXT NOT NULL DEFAULT ''"),
                 ("schedule_style", "TEXT NOT NULL DEFAULT 'timeline'"),
+            ),
+            False,
+        ),
+        (
+            "user_profile_memory",
+            (
+                ("dialog_history_json", "TEXT NOT NULL DEFAULT '[]'"),
             ),
             False,
         ),
@@ -1358,6 +1369,35 @@ async def ensure_columns(conn: aiosqlite.Connection) -> None:
         if seen_tables.get(hh_tbl) is not None:
             if await _backfill_household_id(conn, hh_tbl):
                 changed = True
+
+    if seen_tables.get("agent_profiles") is not None and seen_tables.get("users") is not None:
+        from db.repos.day_agent_repo import default_city_for_timezone
+
+        ap_rows = await conn.execute_fetchall(
+            """
+            SELECT ap.user_id, u.timezone
+            FROM agent_profiles ap
+            JOIN users u ON u.id = ap.user_id
+            WHERE ap.city = 'Москва'
+              AND COALESCE(ap.city_is_custom, 0) = 0
+              AND COALESCE(u.timezone, '') != ''
+              AND u.timezone != 'Europe/Moscow'
+            """
+        )
+        if ap_rows:
+            now_iso = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
+            for r in ap_rows:
+                mapped_city = default_city_for_timezone(str(r["timezone"] or ""))
+                if mapped_city != "Москва":
+                    await conn.execute(
+                        """
+                        UPDATE agent_profiles
+                        SET city = ?, updated_at = ?
+                        WHERE user_id = ? AND city = 'Москва' AND COALESCE(city_is_custom, 0) = 0
+                        """,
+                        (mapped_city, now_iso, int(r["user_id"])),
+                    )
+                    changed = True
 
     if changed:
         await conn.commit()

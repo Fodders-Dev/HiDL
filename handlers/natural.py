@@ -51,6 +51,7 @@ async def natural_handler(message: types.Message, db, state: FSMContext) -> None
         commit_phrases = {
             "ок съел", "ок съела", "ок я съел", "ок я съела", "съел", "съела",
             "я съел", "я съела", "ок беру", "ок буду", "беру", "ем", "буду", "поел", "поела",
+            "да", "конечно", "именно", "ага", "ага да", "да конечно", "да именно", "да беру",
         }
         half_phrases = {
             "ок полпорции", "полпорции", "половину", "половина", "съем половину", "возьму половину",
@@ -131,51 +132,5 @@ async def natural_handler(message: types.Message, db, state: FSMContext) -> None
         )
         return
 
-    # Кладовка: короткий бытовой ввод вида "купила яблоки и бананы"
-    pantry_patterns = [r"купил[аи]?", r"взял[аи]?", r"принес(?:ла)?", r"добавь в кладовку", r"закупил[аи]?"]
-    _food_log_exclude = (
-        "напом", "устал", "придумал", "иде", "надо", "нужно", "?",
-        "съел", "выпил", "поел", "хочу", "думаю", "планирую",
-        "в кафе", "в кофейн", "в теремк", "кофе", "латте", "капучино",
-        "шаурм", "шаверм", "пицц", "бургер", "ккал", "на 100", "блин", "сырник",
-        "билет", "выходн", "отпуск", "кроссов", "куртк", "телефон", "ноутбук",
-        "книг", "подарок", "лекарств", "таблет", "подписк", "одежд", "обув",
-        "уже купил", "руб", "₽",
-    )
-    is_single_sentence = (
-        "\n" not in text_original
-        and len([p for p in re.split(r"[.!?;]+", text_original) if p.strip()]) <= 1
-        and not any(k in text for k in _food_log_exclude)
-        and not re.search(r"\bза\s+\d", text)
-    )
-    pantry_match = not student and is_single_sentence and any(re.search(p, text) for p in pantry_patterns)
-    if pantry_match:
-        # Извлекаем продукты из текста
-        cleaned = text
-        for pattern in pantry_patterns:
-            cleaned = re.sub(pattern, "", cleaned)
-        # Разделяем по " и ", ","
-        items = re.split(r",|\s+и\s+", cleaned)
-        items = [item.strip() for item in items if item.strip() and len(item.strip()) > 1]
-        
-        if items:
-            user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-            added = []
-            synced_removed = 0
-            for item_name in items:
-                clean_name = item_name.capitalize()
-                await repo.create_pantry_item(db, user["id"], clean_name, amount=1, unit="шт", expires_at=None, category="продукты")
-                if await repo.find_and_delete_shopping_item_by_name(db, user["id"], clean_name, scope="household"):
-                    synced_removed += 1
-                added.append(item_name)
-            items_str = ", ".join(added)
-            extra = f"\nИ вычеркнула из покупок: {synced_removed} поз." if synced_removed else ""
-            await message.answer(
-                f"Добавила в кладовку: {items_str}.{extra}\n"
-                f"Посмотреть всё можно в 🍽 Еда → 📦 Кладовка.",
-                reply_markup=main_menu_keyboard(profile),
-            )
-            return
-
-    # Все остальные свободные сообщения (включая траты) разбираем через единый голосовой/текстовый inbox
+    # Все остальные свободные сообщения (включая покупки в холодильник и траты) разбираем через единый inbox
     await handle_free_text_inbox(message, db)

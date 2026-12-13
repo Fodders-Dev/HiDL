@@ -173,6 +173,80 @@ async def update_inbox_message(
     await conn.commit()
 
 
+async def mark_inbox_message_failed(
+    conn: aiosqlite.Connection,
+    message_id: int,
+    error_text: str = "",
+    *,
+    user_id: Optional[int] = None,
+) -> None:
+    """Пометить входящее сообщение статусом 'failed' с текстом ошибки."""
+    now = utc_now_str()
+    err = str(error_text or "").strip()[:500]
+    where = "id = ? AND user_id = ?" if user_id is not None else "id = ?"
+    params: Tuple[Any, ...] = (
+        (int(message_id), int(user_id)) if user_id is not None else (int(message_id),)
+    )
+    if err:
+        await conn.execute(
+            f"UPDATE inbox_messages SET status = 'failed', llm_error = ?, updated_at = ? WHERE {where}",
+            (err, now, *params),
+        )
+    else:
+        await conn.execute(
+            f"UPDATE inbox_messages SET status = 'failed', updated_at = ? WHERE {where}",
+            (now, *params),
+        )
+    await conn.commit()
+
+
+async def recover_stuck_inbox_messages(
+    conn: aiosqlite.Connection,
+    *,
+    older_than_sec: int = 120,
+    limit: int = 20,
+    now_utc: Optional[datetime.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Найти и перевести в 'failed' зависшие inbox_messages в статусе 'received' старше older_than_sec."""
+    now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    if now_dt.tzinfo is not None:
+        now_dt = now_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    cutoff_iso = (now_dt - datetime.timedelta(seconds=max(1, int(older_than_sec)))).isoformat()
+    cur = await conn.execute(
+        """
+        SELECT * FROM inbox_messages
+        WHERE status = 'received'
+          AND COALESCE(NULLIF(updated_at, ''), created_at) <= ?
+        ORDER BY id ASC
+        LIMIT ?
+        """,
+        (cutoff_iso, max(1, int(limit))),
+    )
+    rows = rows_to_dicts(await cur.fetchall())
+    if not rows:
+        return []
+    now_iso = now_dt.isoformat()
+    ids = [int(r["id"]) for r in rows]
+    marks = ",".join("?" for _ in ids)
+    await conn.execute(
+        f"""
+        UPDATE inbox_messages
+        SET status = 'failed',
+            llm_error = CASE WHEN COALESCE(llm_error, '') = '' THEN 'recovered_stuck_received' ELSE llm_error END,
+            updated_at = ?
+        WHERE id IN ({marks}) AND status = 'received'
+        """,
+        (now_iso, *ids),
+    )
+    await conn.commit()
+    for r in rows:
+        r["status"] = "failed"
+        if not r.get("llm_error"):
+            r["llm_error"] = "recovered_stuck_received"
+        r["updated_at"] = now_iso
+    return rows
+
+
 async def list_inbox_messages(
     conn: aiosqlite.Connection, user_id: int, limit: int = 20
 ) -> List[Dict[str, Any]]:

@@ -6,6 +6,7 @@ import threading
 from aiogram.types import BotCommand
 
 from config import get_llm_settings, get_settings, get_stt_settings
+from db import repositories as repo
 from hidl.app import create_app
 from llm_client import close_shared_sessions
 from scheduler.reminder import ReminderScheduler
@@ -61,9 +62,24 @@ async def _register_bot_commands(bot) -> None:
         BotCommand(command="help", description="Справка и примеры"),
     ]
     try:
-        await bot.set_my_commands(commands)
+        await asyncio.wait_for(bot.set_my_commands(commands), timeout=15.0)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to set bot commands: %s", exc)
+
+
+async def _shutdown_default_executor_async(
+    loop: asyncio.AbstractEventLoop, timeout: float = 3.0
+) -> bool:
+    """Gracefully shut down asyncio default thread-pool executor without leaving lingering worker threads."""
+    executor = getattr(loop, "_default_executor", None)
+    if executor is None:
+        return False
+    try:
+        await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout)
+        return True
+    except Exception as exc:
+        logger.warning("Async default executor shutdown fallback (%s)", exc)
+        return _shutdown_default_executor(loop)
 
 
 def _shutdown_default_executor(loop: asyncio.AbstractEventLoop) -> bool:
@@ -94,6 +110,13 @@ async def main(*, exit_on_lingering: bool = True) -> None:
     _log_startup_summary()
     ctx = await create_app(test_mode=False)
 
+    try:
+        recovered = await repo.recover_stuck_inbox_messages(ctx.db_conn, older_than_sec=120)
+        if recovered:
+            logger.info("Recovered %d stuck inbox_messages on startup", len(recovered))
+    except Exception as exc:
+        logger.warning("Startup inbox recovery failed: %s", exc)
+
     scheduler = ReminderScheduler(ctx.bot, ctx.db_conn)
     scheduler.start()
     await _register_bot_commands(ctx.bot)
@@ -102,10 +125,7 @@ async def main(*, exit_on_lingering: bool = True) -> None:
         await ctx.dp.start_polling(ctx.bot)
     finally:
         logger.info("HiDL shutting down...")
-        try:
-            scheduler.scheduler.shutdown(wait=False)
-        except Exception as exc:
-            logger.warning("Scheduler shutdown failed: %s", exc)
+        await scheduler.stop()
         current = asyncio.current_task()
         pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
         for t in pending:
@@ -129,10 +149,15 @@ async def main(*, exit_on_lingering: bool = True) -> None:
             logger.warning("DB close failed: %s", exc)
         if getattr(ctx.db_conn, "is_alive", None) and ctx.db_conn.is_alive():
             try:
-                ctx.db_conn.stop()
+                fut = ctx.db_conn.stop()
+                if fut is not None:
+                    await asyncio.wait_for(fut, timeout=2.0)
             except Exception as exc:
                 logger.warning("aiosqlite stop failed: %s", exc)
-        _shutdown_default_executor(asyncio.get_running_loop())
+        db_thread = getattr(ctx.db_conn, "_thread", None)
+        if db_thread is not None and db_thread.is_alive():
+            db_thread.join(timeout=2.0)
+        await _shutdown_default_executor_async(asyncio.get_running_loop(), timeout=3.0)
         lingering = [
             t.name
             for t in threading.enumerate()

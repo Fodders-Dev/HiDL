@@ -39,7 +39,8 @@ async def _pantry_deduct_rows_for_meal(
     txt = (meal_text or "").strip()
     if not txt:
         return []
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, int(user["id"])))
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, int(user["id"]), local_today))
     matches = kitchen_ai.find_pantry_matches_for_meal_text(pantry, txt, limit=3)
     return [
         [
@@ -465,7 +466,10 @@ async def kbju_confirm_text(message: types.Message, state: FSMContext, db) -> No
         await message.answer("Ок, не записываю.")
         return
 
-    if low in {"да", "ок", "ok", "записывай", "запиши", "подтвердить", "сохранить", "+"}:
+    if low in {"да", "ок", "ok", "записывай", "запиши", "подтвердить", "сохранить", "+"} or (
+        not re.search(r"\d", raw)
+        and (fitness_nutrition.is_habitual_meal_reply(raw) or fitness_nutrition.is_lazy_accept_reply(raw))
+    ):
         data = await state.get_data()
         preview = data.get("meal_preview") or {}
         if not preview or not preview.get("ok"):
@@ -764,6 +768,20 @@ async def _apply_meal_refinement(
     if not meal_id:
         await state.clear()
         await message.answer("Запись не найдена, открой /kbju.")
+        return
+    if (
+        not image_bytes
+        and raw_text
+        and not re.search(r"\d", raw_text)
+        and (fitness_nutrition.is_habitual_meal_reply(raw_text) or fitness_nutrition.is_lazy_accept_reply(raw_text))
+    ):
+        await state.clear()
+        text, kb = await render_kbju_card(db, user)
+        await message.answer(
+            f"👌 Оставила привычную порцию <b>{_h(orig_title or 'Приём пищи')}</b> без изменений.\n\n{text}",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
         return
     combined = f"{orig_title} {raw_text}".strip() if (orig_title and raw_text) else (raw_text or orig_title)
     if len(raw_text.split()) >= 4 and not re.search(r"(?iu)^(?:на\s*100|\d)", raw_text.strip()):

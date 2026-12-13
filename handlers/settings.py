@@ -1107,6 +1107,7 @@ async def settings_timezone(message: types.Message, state: FSMContext, db) -> No
             return
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
     await repo.update_user_timezone(db, user["id"], tz)
+    await repo.sync_agent_city_for_timezone(db, int(user["id"]), tz)
     await state.clear()
     await message.answer(
         f"Часовой пояс обновлён на {tz}.", reply_markup=main_menu_keyboard(user)

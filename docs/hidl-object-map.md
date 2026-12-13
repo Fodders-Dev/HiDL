@@ -172,7 +172,7 @@ flowchart LR
 
 ## 4. Delete-First реестр (что унифицировать и удалить при следующих релизах)
 
-1. **`handlers/guides.py` + `handlers/menu.py` (`food:*`):** ~~`handlers/pantry.py`~~ снесён в Спринте 16; в Спринте 17 все живые кнопки `food:recipes`, `food:meal_plan`, `food:shoplist`, `food:pantry`, `food:expiring_recipes` делегированы из `handlers/menu.py` в `handlers/kitchen.py` (без перехода на заглушки `guides.py`). Ручные команды в `guides.py` пока сохранены для совместимости.
+1. **`handlers/guides.py` + `handlers/menu.py` (`food:*`) + `handlers/natural.py` (`pantry_patterns`):** ~~`handlers/pantry.py`~~ снесён в Спринте 16; в Спринте 17 все живые кнопки `food:recipes`, `food:meal_plan`, `food:shoplist`, `food:pantry`, `food:expiring_recipes` делегированы из `handlers/menu.py` в `handlers/kitchen.py`; в Спринте 26 `food:plate` переведён на `handlers/nutrition.py:render_kbju_card` (вызов `guides.plate` в `menu.py` удалён), а прямой обход `pantry_patterns` снесён из `handlers/natural.py` (все покупки и кладовка идут через `inbox_service`). Ручные команды в `guides.py` сохранены только для совместимости.
 2. ~~**`keyboards/common.py:settings_menu_keyboard()`**~~: удалена в Спринте 16; в `handlers/menu.py` `set:*` сохранён как прокси в `settings.py` / `wellness.py`.
 3. **Фокус-таймер:** единый вход `handlers/focus_cafe.py`; в Спринте 17 `move:focus` в `handlers/menu.py` делегирован напрямую в `focus_cafe.cafe_start`. Остаются legacy `/focus` в `handlers/wellness.py` для обратной совместимости.
 4. **Пауза и щадящий режим в 3 местах:** `handlers/pause.py`, `handlers/wellness.py` (`/gentle`, `/resume`), `handlers/settings.py`. Свести в единый модуль.
@@ -633,3 +633,24 @@ flowchart LR
 | **3. Empty / Offline** | Новый пользователь с пустой историей видит чистое приветствие итогов недели без выдуманных достижений; отключение слота в `/pulse` или фразой в чате мгновенно гасит невыполненный слот на сегодня. |
 | **4. Error / Concurrency** | Одновременная доставка 3 накопившихся сообщений (`day_plans` + `rollover` / `sync_overdue`) выполняется через `INSERT OR IGNORE` без `sqlite3.IntegrityError`; повторный возврат в grace-окне заблокирован флагом `grace_refunded`. |
 | **5. Edge cases** | Одноразовое «сегодня не буду обедать» не отключает слот навсегда, в отличие от «я не обедаю / в обед не ем»; `analytics_service` учитывает списания холодильника (`is_active=0`); у `weekly_digest_enabled=0` воскресная авто-рассылка молчит. |
+
+---
+
+## 19. Спринт 26 — Глубокий аудит прода, баланс Пульса/Кармы, Кухня и Интеллект (M1–M5)
+
+> **Статус:** **Реализовано (Спринт 26)** — `db/*`, `scheduler/reminder.py`, `main.py`, `services/*`, `handlers/{inbox,natural,day_agent,day_plan,stats,kitchen,nutrition,pulse,menu,settings}.py`, `utils/today.py`, `mcp_server/{app,tools}.py`.
+
+### OOUX, права (`CRUD × Роли`) и Delete-first
+1. **Delete-first:** удалён обход `pantry_patterns` в `handlers/natural.py` (все добавления продуктов идут через `inbox_service` с `upsert_pantry_item_with_meta` и Undo); удалён вызов `guides.plate` из `handlers/menu.py` (`food:plate` → `nutrition.render_kbju_card`); `more:menu` передаёт `user` в `more_menu_keyboard(user)`.
+2. **Инварианты данных и приватности:** `wellness_settings.meal_profile` (в т.ч. `'vegan'`) защищён от перезаписи миграциями/сидами/общим планом меню (`kitchen_ai` фильтрует несовместимые блюда партнёра); `cb_pulse_hygiene` передаёт `is_student=is_student_mode(user)`; `mark_day_plan_item_done` проверяет `user_id` в SQL и вызывается с `user_id` из `handlers/day_plan.py` и `mcp_server/tools.py`.
+3. **Честный Пульс и Карма:** `SLOT_MAX_AGE` закрывает протухшие слоты того же дня (`#10892`) без пингов и штрафов; окна еды `[30, 35, 40]` (`+105м`) и подъёма `[30, 40, 50]` (`+120м`, grace `180м`) устраняют ложные игноры (`#10884`, `#116`); игнор снижен до `-5` (`+1` долг), честный пропуск до `-2` (`+0` долг), выполнение `+4..+6`, возврат штрафа динамический (`abs(delta)`), а при `>= 3` пропусках за 7 дней появляется 1-тап кнопка `pulse:slot_off:<slot_key>`.
+
+### Матрица состояний (5 обязательных состояний)
+
+| Состояние | Ожидаемое поведение UI и данных |
+|---|---|
+| **1. Ideal** | Мульти-клаузные сообщения («Работа офис, сидячая. Не обедаю. Ужин в 20-00») обновляют `activity_level`, `disabled_pulse_slots` и `meal_times` (merge) без мусора в дневнике; `/today` показывает `🌱 Отпустить старые` при наличии >14д задач даже рядом со свежими висяками; смена таймзоны в `/settings` синхронизирует `agent_profiles.city`. |
+| **2. Loading / Retry** | Зависшие в `inbox_messages.status='received'` сообщения переводятся в `'failed'` и восстанавливаются; `retry_inbox_stt` и `capture_and_process_voice` используют единый `_build_stt_prompt_hint` с учётом холодильника и рецептов. |
+| **3. Empty / Offline** | Просроченные продукты (`expires_at < today`) не считаются свежими в рецептах и плане меню; прошлые `planned` слоты `meal_plans` архивируются в `'expired'`; все новые правила работают детерминированно без LLM. |
+| **4. Error / Idempotency** | `pulse:slot_off:<slot_key>` идемпотентно отключает слот на карточке Пульса или в клавиатуре `/week` in-place; `mcp_server/app.py` завершается через `asyncio.Event` без `DeprecationWarning`. |
+| **5. Edge cases** | Отбой после полуночи (`00:30`) планирует блоки до `00:30`; `anchors`-режим Агента дня сохраняет ноль навязчивых блоков еды по умолчанию; пользовательский `city_is_custom=1` не затирается при смене таймзоны. |

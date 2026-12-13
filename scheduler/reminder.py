@@ -1,9 +1,10 @@
+import asyncio
 import datetime
 import html as _html_mod
 import json
 import os
 import time
-from typing import Optional
+from typing import Any, Optional, Tuple
 from collections import defaultdict
 
 from aiogram import Bot
@@ -60,6 +61,14 @@ def _sleep_window_active(user: dict, now_utc: datetime.datetime) -> bool:
     return local_min >= start_min or local_min < end_min
 
 
+def _write_heartbeat_file(hb_dir: str, payload: dict) -> None:
+    hb_path = os.path.join(hb_dir, "bot_heartbeat.json")
+    tmp_path = f"{hb_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp_path, hb_path)
+
+
 class ReminderScheduler:
     """APS-based reminder scheduler for routine check-ins."""
 
@@ -68,7 +77,7 @@ class ReminderScheduler:
         self.conn = db_conn
         self.scheduler = AsyncIOScheduler(
             timezone="UTC",
-            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120},
+            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
         )
         self._db_file_path: Optional[str] = None
         self._day_plan_sent_today: set[tuple[int, str]] = set()
@@ -85,15 +94,11 @@ class ReminderScheduler:
         if not db_path or db_path == ":memory:" or db_path.startswith("file::memory:"):
             return
         hb_dir = os.path.dirname(db_path) or "."
-        hb_path = os.path.join(hb_dir, "bot_heartbeat.json")
-        tmp_path = f"{hb_path}.tmp"
         payload = {
             "ts": time.time(),
             "iso": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, hb_path)
+        await asyncio.to_thread(_write_heartbeat_file, hb_dir, payload)
 
     async def _tick_bot_heartbeat(self) -> None:
         try:
@@ -101,42 +106,134 @@ class ReminderScheduler:
         except Exception as exc:
             log_debug(f"[heartbeat] write failed: {exc}")
 
+    async def _run_job_guarded(
+        self,
+        job_name: str,
+        fn,
+        *args,
+        timeout_sec: float = 45.0,
+        **kwargs,
+    ) -> Any:
+        """Run a scheduled tick isolated with timeout and error handling."""
+        try:
+            return await asyncio.wait_for(fn(*args, **kwargs), timeout=timeout_sec)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            log_debug(f"[scheduler] job={job_name} timed out after {timeout_sec}s")
+            return None
+        except Exception as exc:
+            log_debug(f"[scheduler] job={job_name} failed: {exc}")
+            return None
+
+    async def _tick_inbox_recovery(self, now_utc: Optional[datetime.datetime] = None) -> int:
+        recovered = await repo.recover_stuck_inbox_messages(
+            self.conn, older_than_sec=120, now_utc=now_utc
+        )
+        if recovered:
+            log_debug(f"[inbox_recovery] recovered {len(recovered)} stuck 'received' messages")
+        return len(recovered)
+
+    async def _tick_regular_tasks_hygiene(self, now_utc: Optional[datetime.datetime] = None) -> int:
+        """Подтянуть зависшие (>30 дней) регулярные дела по дому к следующей актуальной дате."""
+        now = now_utc or utc_now()
+        approx_cutoff = (now.date() - datetime.timedelta(days=29)).isoformat()
+        pre = await self.conn.execute(
+            """
+            SELECT 1 FROM regular_tasks
+            WHERE (is_active IS NULL OR is_active = 1)
+              AND next_due_date IS NOT NULL
+              AND next_due_date != ''
+              AND next_due_date < ?
+            LIMIT 1
+            """,
+            (approx_cutoff,),
+        )
+        if not await pre.fetchone():
+            return 0
+        users = await repo.list_users(self.conn)
+        updated_total = 0
+        for user_row in users:
+            user = dict(user_row)
+            if is_student_mode(user) or not is_module_enabled(user, "home"):
+                continue
+            local_today = local_date_str(now, user.get("timezone") or "UTC")
+            updated_total += await repo.fast_forward_stale_regular_tasks(
+                self.conn,
+                int(user["id"]),
+                local_today,
+                max_overdue_days=30,
+                reset_to_frequency=True,
+            )
+        if updated_total:
+            log_debug(f"[regular_tasks_hygiene] fast-forwarded {updated_total} stale tasks")
+        return updated_total
+
     def start(self) -> None:
         base = datetime.datetime.now(datetime.timezone.utc)
         stagger = lambda sec: base + datetime.timedelta(seconds=sec)  # noqa: E731
         self.scheduler.add_job(
-            self._tick_bot_heartbeat,
+            self._run_job_guarded,
             "interval",
             seconds=60,
             id="bot_heartbeat_tick",
             next_run_time=base,
+            args=("bot_heartbeat_tick", self._tick_bot_heartbeat),
+            kwargs={"timeout_sec": 15.0},
         )
-        self.scheduler.add_job(self._tick_desk_outbox, "interval", seconds=20, id="desk_outbox_tick", next_run_time=stagger(3))
-        self.scheduler.add_job(self._tick, "interval", seconds=60, id="routine_tick", next_run_time=stagger(6))
-        self.scheduler.add_job(self._tick_wellness, "interval", seconds=60, id="wellness_tick", next_run_time=stagger(10))
-        self.scheduler.add_job(self._tick_bills, "cron", hour=9, minute=0, id="bills_ping")
-        self.scheduler.add_job(self._tick_weekly_finance, "cron", hour=9, minute=0, id="weekly_finance")
-        self.scheduler.add_job(self._reset_points_month, "cron", day=1, hour=0, minute=5, id="points_reset")
-        self.scheduler.add_job(self._tick_care, "cron", hour=9, minute=15, id="care_tick")
-        self.scheduler.add_job(self._tick_weight_prompt, "interval", minutes=30, id="weight_prompt", next_run_time=stagger(34))
-        self.scheduler.add_job(self._weekly_home_plan, "cron", day_of_week="sun", hour=10, minute=0, id="home_plan_weekly")
-        self.scheduler.add_job(self._tick_day_plan, "interval", minutes=5, id="day_plan_morning", next_run_time=stagger(14))
-        self.scheduler.add_job(self._tick_day_plan_evening, "interval", minutes=15, id="day_plan_evening", next_run_time=stagger(38))
-        self.scheduler.add_job(self._tick_meds, "interval", seconds=60, id="meds_tick", next_run_time=stagger(18))
-        self.scheduler.add_job(self._tick_affirmations, "interval", minutes=5, id="affirmations_tick", next_run_time=stagger(42))
-        self.scheduler.add_job(self._tick_focus, "interval", seconds=60, id="focus_tick", next_run_time=stagger(22))
-        self.scheduler.add_job(self._tick_sleep_mode, "interval", minutes=5, id="sleep_mode_tick", next_run_time=stagger(46))
-        self.scheduler.add_job(self._tick_daily_brief, "interval", minutes=5, id="daily_brief_tick", next_run_time=stagger(50))
-        self.scheduler.add_job(self._tick_pulse, "interval", seconds=60, id="pulse_tick", next_run_time=stagger(26))
-        self.scheduler.add_job(self._tick_calendar_sync, "interval", minutes=15, id="calendar_sync_tick", next_run_time=stagger(54))
-        self.scheduler.add_job(self._tick_calendar_alerts, "interval", seconds=60, id="calendar_alerts_tick", next_run_time=stagger(30))
-        self.scheduler.add_job(self._tick_pending_meals, "interval", minutes=2, id="pending_meals_autocommit", next_run_time=stagger(57))
-        self.scheduler.add_job(self._tick_nutrition_evening, "interval", minutes=15, id="nutrition_evening_checkin", next_run_time=stagger(40))
-        self.scheduler.add_job(self._tick_household_snoozes, "interval", seconds=60, id="household_snooze_tick", next_run_time=stagger(48))
-        self.scheduler.add_job(self._tick_life_vault_alerts, "interval", minutes=60, id="life_vault_alerts_tick", next_run_time=stagger(65))
-        self.scheduler.add_job(self._tick_day_agent, "interval", seconds=60, id="day_agent_tick", next_run_time=stagger(32))
-        self.scheduler.add_job(self._tick_weekly_review, "interval", minutes=30, id="weekly_review_tick", next_run_time=stagger(68))
+        self.scheduler.add_job(
+            self._run_job_guarded,
+            "interval",
+            minutes=2,
+            id="inbox_recovery_tick",
+            next_run_time=stagger(2),
+            args=("inbox_recovery_tick", self._tick_inbox_recovery),
+            kwargs={"timeout_sec": 20.0},
+        )
+        self.scheduler.add_job(
+            self._run_job_guarded,
+            "interval",
+            hours=6,
+            id="regular_tasks_hygiene_tick",
+            next_run_time=stagger(8),
+            args=("regular_tasks_hygiene_tick", self._tick_regular_tasks_hygiene),
+            kwargs={"timeout_sec": 30.0},
+        )
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=20, id="desk_outbox_tick", next_run_time=stagger(3), args=("desk_outbox_tick", self._tick_desk_outbox), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="routine_tick", next_run_time=stagger(6), args=("routine_tick", self._tick), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="wellness_tick", next_run_time=stagger(10), args=("wellness_tick", self._tick_wellness), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "cron", hour=9, minute=0, id="bills_ping", args=("bills_ping", self._tick_bills), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "cron", hour=9, minute=0, id="weekly_finance", args=("weekly_finance", self._tick_weekly_finance), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "cron", day=1, hour=0, minute=5, id="points_reset", args=("points_reset", self._reset_points_month), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "cron", hour=9, minute=15, id="care_tick", args=("care_tick", self._tick_care), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=30, id="weight_prompt", next_run_time=stagger(34), args=("weight_prompt", self._tick_weight_prompt), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "cron", day_of_week="sun", hour=10, minute=0, id="home_plan_weekly", args=("home_plan_weekly", self._weekly_home_plan), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=5, id="day_plan_morning", next_run_time=stagger(14), args=("day_plan_morning", self._tick_day_plan), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=15, id="day_plan_evening", next_run_time=stagger(38), args=("day_plan_evening", self._tick_day_plan_evening), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="meds_tick", next_run_time=stagger(18), args=("meds_tick", self._tick_meds), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=5, id="affirmations_tick", next_run_time=stagger(42), args=("affirmations_tick", self._tick_affirmations), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="focus_tick", next_run_time=stagger(22), args=("focus_tick", self._tick_focus), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=5, id="sleep_mode_tick", next_run_time=stagger(46), args=("sleep_mode_tick", self._tick_sleep_mode), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=5, id="daily_brief_tick", next_run_time=stagger(50), args=("daily_brief_tick", self._tick_daily_brief), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="pulse_tick", next_run_time=stagger(26), args=("pulse_tick", self._tick_pulse), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=15, id="calendar_sync_tick", next_run_time=stagger(54), args=("calendar_sync_tick", self._tick_calendar_sync), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="calendar_alerts_tick", next_run_time=stagger(30), args=("calendar_alerts_tick", self._tick_calendar_alerts), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=2, id="pending_meals_autocommit", next_run_time=stagger(57), args=("pending_meals_autocommit", self._tick_pending_meals), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=15, id="nutrition_evening_checkin", next_run_time=stagger(40), args=("nutrition_evening_checkin", self._tick_nutrition_evening), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="household_snooze_tick", next_run_time=stagger(48), args=("household_snooze_tick", self._tick_household_snoozes), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=60, id="life_vault_alerts_tick", next_run_time=stagger(65), args=("life_vault_alerts_tick", self._tick_life_vault_alerts), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", seconds=60, id="day_agent_tick", next_run_time=stagger(32), args=("day_agent_tick", self._tick_day_agent), kwargs={"timeout_sec": 45.0})
+        self.scheduler.add_job(self._run_job_guarded, "interval", minutes=30, id="weekly_review_tick", next_run_time=stagger(68), args=("weekly_review_tick", self._tick_weekly_review), kwargs={"timeout_sec": 45.0})
         self.scheduler.start()
+
+    async def stop(self, timeout: float = 3.0) -> None:
+        """Gracefully stop APScheduler without blocking indefinitely."""
+        try:
+            if getattr(self.scheduler, "running", False):
+                self.scheduler.shutdown(wait=False)
+        except Exception as exc:
+            log_debug(f"[scheduler] shutdown failed: {exc}")
+        await asyncio.sleep(0)
 
     @staticmethod
     def _legacy_pings_active(user: dict) -> bool:
@@ -1253,23 +1350,31 @@ class ReminderScheduler:
                 sent_count += 1
         return sent_count
 
-    async def _weekly_home_plan(self) -> None:
+    async def _weekly_home_plan(self, now_utc: Optional[datetime.datetime] = None) -> None:
         """По воскресеньям присылать план по дому на неделю."""
-        now_utc = utc_now()
+        now = now_utc or utc_now()
         users = await repo.list_users(self.conn)
         for user in users:
             user = dict(user)
             if is_student_mode(user):
                 continue
-            today = local_date_str(now_utc, user["timezone"])
+            today = local_date_str(now, user["timezone"])
             if user.get("pause_until") and today <= (user.get("pause_until") or ""):
                 continue
             if user.get("quiet_mode"):
                 continue
             tzinfo = tzinfo_from_string(user["timezone"])
-            local_dt = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo)
+            local_dt = now.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo)
             if local_dt.weekday() != 6:
                 continue
+            if is_module_enabled(user, "home"):
+                await repo.fast_forward_stale_regular_tasks(
+                    self.conn,
+                    int(user["id"]),
+                    today,
+                    max_overdue_days=30,
+                    reset_to_frequency=True,
+                )
             await repo.ensure_regular_tasks(self.conn, user["id"], today)
             tasks = await repo.list_regular_tasks(self.conn, user["id"], due_only=False)
             ideas = [

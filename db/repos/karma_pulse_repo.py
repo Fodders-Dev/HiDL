@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import json
+import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
 
-from db.repos.common import _haystack_matches_query, _normalize_task_tokens, utc_now_str
+from db.repos.common import _haystack_matches_query, _normalize_task_tokens, _safe_json_list, utc_now_str
 from db.repos.day_plan_repo import list_day_plan_items
 from utils.rows import row_to_dict, rows_to_dicts
 
@@ -40,6 +43,8 @@ _PULSE_CHECKIN_FIELDS = {
     "meta_json",
     "updated_at",
 }
+
+_ROLLOVER_LOCKS: weakref.WeakValueDictionary[Tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 async def get_or_create_karma_state(
@@ -321,87 +326,94 @@ async def rollover_unfinished_day_plan_items(
     conn: aiosqlite.Connection, user_id: int, from_date: str, to_date: str
 ) -> int:
     """Перенести незавершённые дела дня с from_date на to_date без дублей."""
-    src_cur = await conn.execute(
-        """
-        SELECT dpi.id, dpi.title, dpi.category, dpi.is_important
-        FROM day_plans dp
-        JOIN day_plan_items dpi ON dpi.plan_id = dp.id
-        WHERE dp.user_id = ? AND dp.plan_date = ? AND COALESCE(dpi.done, 0) = 0
-        ORDER BY dpi.is_important DESC, dpi.id ASC
-        """,
-        (user_id, from_date),
-    )
-    src_rows = rows_to_dicts(await src_cur.fetchall())
-    if not src_rows:
-        return 0
+    uid = int(user_id)
+    loop = asyncio.get_running_loop()
+    lock_key = (id(loop), uid)
+    lock = _ROLLOVER_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ROLLOVER_LOCKS[lock_key] = lock
 
-    now = utc_now_str()
-    await conn.execute(
-        """
-        INSERT OR IGNORE INTO day_plans (user_id, plan_date, created_at, updated_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        (user_id, to_date, now, now),
-    )
-    plan_cur = await conn.execute(
-        "SELECT id FROM day_plans WHERE user_id = ? AND plan_date = ?",
-        (user_id, to_date),
-    )
-    plan_row = await plan_cur.fetchone()
-    target_plan_id = int(plan_row["id"])
-    await conn.execute(
-        "UPDATE day_plans SET updated_at = ? WHERE id = ?",
-        (now, target_plan_id),
-    )
+    async with lock:
+        src_cur = await conn.execute(
+            """
+            SELECT dpi.id, dpi.title, dpi.category, dpi.is_important
+            FROM day_plans dp
+            JOIN day_plan_items dpi ON dpi.plan_id = dp.id
+            WHERE dp.user_id = ? AND dp.plan_date = ? AND COALESCE(dpi.done, 0) = 0
+            ORDER BY dpi.is_important DESC, dpi.id ASC
+            """,
+            (uid, from_date),
+        )
+        src_rows = rows_to_dicts(await src_cur.fetchall())
+        if not src_rows:
+            return 0
 
-    existing_cur = await conn.execute(
-        """
-        SELECT dpi.title
-        FROM day_plans dp
-        JOIN day_plan_items dpi ON dpi.plan_id = dp.id
-        WHERE dp.user_id = ? AND dp.plan_date = ?
-        """,
-        (user_id, to_date),
-    )
-    existing_titles = {
-        str(r["title"] or "").strip().lower() for r in await existing_cur.fetchall()
-    }
-
-    moved_ids: list[int] = []
-    inserted = 0
-    for item in src_rows:
-        title = str(item.get("title") or "").strip()
-        norm = title.lower()
-        moved_ids.append(int(item["id"]))
-        if not title or norm in existing_titles:
-            continue
-        existing_titles.add(norm)
+        now = utc_now_str()
         await conn.execute(
             """
-            INSERT INTO day_plan_items
-            (plan_id, user_id, title, category, is_important, done, synced_to_today, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+            INSERT OR IGNORE INTO day_plans (user_id, plan_date, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
             """,
-            (
-                target_plan_id,
-                user_id,
-                title,
-                item.get("category") or "misc",
-                1 if item.get("is_important") else 0,
-                now,
-                now,
-            ),
+            (uid, to_date, now, now),
         )
-        inserted += 1
-
-    if moved_ids:
-        placeholders = ",".join("?" for _ in moved_ids)
+        plan_cur = await conn.execute(
+            "SELECT id FROM day_plans WHERE user_id = ? AND plan_date = ?",
+            (uid, to_date),
+        )
+        plan_row = await plan_cur.fetchone()
+        target_plan_id = int(plan_row["id"])
         await conn.execute(
-            f"DELETE FROM day_plan_items WHERE user_id = ? AND id IN ({placeholders})",
-            (user_id, *moved_ids),
+            "UPDATE day_plans SET updated_at = ? WHERE id = ?",
+            (now, target_plan_id),
         )
-    await conn.commit()
-    return inserted
+
+        existing_cur = await conn.execute(
+            """
+            SELECT dpi.title
+            FROM day_plans dp
+            JOIN day_plan_items dpi ON dpi.plan_id = dp.id
+            WHERE dp.user_id = ? AND dp.plan_date = ?
+            """,
+            (uid, to_date),
+        )
+        existing_titles = {
+            str(r["title"] or "").strip().lower() for r in await existing_cur.fetchall()
+        }
+
+        inserted = 0
+        for item in src_rows:
+            del_cur = await conn.execute(
+                "DELETE FROM day_plan_items WHERE id = ? AND user_id = ? AND COALESCE(done, 0) = 0",
+                (int(item["id"]), uid),
+            )
+            if int(del_cur.rowcount or 0) != 1:
+                continue
+            title = str(item.get("title") or "").strip()
+            norm = title.lower()
+            if not title or norm in existing_titles:
+                continue
+            existing_titles.add(norm)
+            await conn.execute(
+                """
+                INSERT INTO day_plan_items
+                (plan_id, user_id, title, category, is_important, done, synced_to_today, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+                """,
+                (
+                    target_plan_id,
+                    uid,
+                    title,
+                    item.get("category") or "misc",
+                    1 if item.get("is_important") else 0,
+                    now,
+                    now,
+                ),
+            )
+            inserted += 1
+
+        await conn.commit()
+        return inserted
 
 
 async def sync_overdue_day_plan_items(
@@ -413,9 +425,10 @@ async def sync_overdue_day_plan_items(
 ) -> int:
     """Автоматически подтянуть незакрытые дела за последние N дней в актуальный день target_date."""
     try:
+        capped_lookback = max(1, min(14, int(lookback_days)))
         min_date = (
             datetime.date.fromisoformat(str(target_date))
-            - datetime.timedelta(days=max(1, int(lookback_days)))
+            - datetime.timedelta(days=capped_lookback)
         ).isoformat()
     except Exception:
         return 0
@@ -509,8 +522,8 @@ async def get_or_create_profile_memory(
     await conn.execute(
         """
         INSERT OR IGNORE INTO user_profile_memory
-        (user_id, portrait_text, patterns_json, last_refreshed_at, events_seen_count, updated_at)
-        VALUES (?, '', '[]', NULL, 0, ?)
+        (user_id, portrait_text, patterns_json, dialog_history_json, last_refreshed_at, events_seen_count, updated_at)
+        VALUES (?, '', '[]', '[]', NULL, 0, ?)
         """,
         (user_id, now),
     )
@@ -524,6 +537,7 @@ async def get_or_create_profile_memory(
         "user_id": user_id,
         "portrait_text": "",
         "patterns_json": "[]",
+        "dialog_history_json": "[]",
         "last_refreshed_at": None,
         "events_seen_count": 0,
     }
@@ -567,6 +581,145 @@ async def count_karma_events(conn: aiosqlite.Connection, user_id: int) -> int:
     )
     row = await cur.fetchone()
     return int(row["cnt"] or 0) if row else 0
+
+
+def _parse_dialog_ts(raw_ts: Any) -> Optional[datetime.datetime]:
+    if isinstance(raw_ts, datetime.datetime):
+        if raw_ts.tzinfo is not None:
+            return raw_ts.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return raw_ts
+    if not raw_ts:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
+def _normalize_dialog_turns(
+    turns: List[Dict[str, Any]],
+    *,
+    max_turns: int = 8,
+    default_ts: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    fallback_ts = default_ts or utc_now_str()
+    normalized: List[Dict[str, Any]] = []
+    for item in turns:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "user").strip() or "user"
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        raw_ts = item.get("ts")
+        if isinstance(raw_ts, datetime.datetime):
+            ts_dt = _parse_dialog_ts(raw_ts)
+            ts_str = ts_dt.isoformat() if ts_dt else fallback_ts
+        elif raw_ts:
+            ts_str = str(raw_ts).strip()
+        else:
+            ts_str = fallback_ts
+        meta = item.get("meta")
+        normalized.append(
+            {
+                "role": role,
+                "text": text[:1200],
+                "ts": ts_str,
+                "meta": dict(meta) if isinstance(meta, dict) else {},
+            }
+        )
+    limit = max(1, int(max_turns))
+    return normalized[-limit:]
+
+
+async def get_dialog_history(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    *,
+    max_age_sec: Optional[int] = None,
+    now_utc: Optional[datetime.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Прочитать сохранённую краткосрочную историю диалога пользователя из user_profile_memory."""
+    cur = await conn.execute(
+        "SELECT dialog_history_json FROM user_profile_memory WHERE user_id = ?",
+        (int(user_id),),
+    )
+    row = await cur.fetchone()
+    if not row:
+        return []
+    raw = row["dialog_history_json"]
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        parsed = []
+    if not isinstance(parsed, list):
+        return []
+    turns = _normalize_dialog_turns(parsed, max_turns=max(len(parsed), 1))
+    if max_age_sec is None:
+        return turns
+    now_naive = _parse_dialog_ts(now_utc) or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    ttl = max(1, int(max_age_sec))
+    fresh: List[Dict[str, Any]] = []
+    for t in turns:
+        dt = _parse_dialog_ts(t.get("ts"))
+        if dt is None:
+            continue
+        if (now_naive - dt).total_seconds() <= ttl:
+            fresh.append(t)
+    return fresh
+
+
+async def save_dialog_history(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    turns: List[Dict[str, Any]],
+    *,
+    max_turns: int = 8,
+) -> List[Dict[str, Any]]:
+    """Перезаписать историю диалога пользователя в user_profile_memory."""
+    uid = int(user_id)
+    await get_or_create_profile_memory(conn, uid)
+    now = utc_now_str()
+    normalized = _normalize_dialog_turns(turns, max_turns=max_turns, default_ts=now)
+    await conn.execute(
+        """
+        UPDATE user_profile_memory
+        SET dialog_history_json = ?, updated_at = ?
+        WHERE user_id = ?
+        """,
+        (json.dumps(normalized, ensure_ascii=False), now, uid),
+    )
+    await conn.commit()
+    return normalized
+
+
+async def append_dialog_turns(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    turns: List[Dict[str, Any]],
+    *,
+    max_turns: int = 8,
+    max_age_sec: Optional[int] = None,
+    now_utc: Optional[datetime.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Добавить реплики в историю диалога пользователя и сохранить последние max_turns."""
+    existing = await get_dialog_history(
+        conn,
+        user_id,
+        max_age_sec=max_age_sec,
+        now_utc=now_utc,
+    )
+    now_dt = _parse_dialog_ts(now_utc) or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    new_turns = _normalize_dialog_turns(
+        turns,
+        max_turns=max(len(turns), 1),
+        default_ts=now_dt.isoformat(),
+    )
+    combined = existing + new_turns
+    return await save_dialog_history(conn, user_id, combined, max_turns=max_turns)
 
 
 async def list_karma_events_since(

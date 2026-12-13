@@ -966,7 +966,8 @@ async def inbox_callbacks(callback: types.CallbackQuery, state: FSMContext, db) 
 
     if action == "retry_stt" and len(parts) > 2:
         inbox_id = int(parts[2])
-        outcome = await inbox_service.retry_inbox_stt(db, callback.message.bot, user, inbox_id)
+        bot_inst = getattr(callback, "bot", None) or getattr(callback.message, "bot", None)
+        outcome = await inbox_service.retry_inbox_stt(db, bot_inst, user, inbox_id)
         await safe_edit(callback.message, outcome.reply_text, reply_markup=outcome.reply_markup)
         await callback.answer()
         return

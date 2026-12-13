@@ -70,6 +70,7 @@ async def _transcribe_openai_compatible(
     filename: str,
     language: str,
     timeout_sec: float,
+    prompt_hint: str = "",
 ) -> STTResult:
     url = _resolve_transcriptions_url(route.base_url)
     form = aiohttp.FormData()
@@ -79,6 +80,9 @@ async def _transcribe_openai_compatible(
     form.add_field("response_format", "json")
     if language:
         form.add_field("language", language)
+    clean_hint = str(prompt_hint or "").strip()[:220]
+    if clean_hint:
+        form.add_field("prompt", clean_hint)
 
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     request_options = {"proxy": route.proxy_url} if route.proxy_url else {}
@@ -128,22 +132,36 @@ async def _transcribe_qwen(
     filename: str,
     mime_type: str,
     timeout_sec: float,
+    prompt_hint: str = "",
 ) -> STTResult:
     effective_mime = mime_type or ("audio/mp4" if filename.endswith(".mp4") else "audio/ogg")
     b64 = base64.b64encode(audio_bytes).decode("ascii")
+    clean_hint = str(prompt_hint or "").strip()[:220]
+    messages: list[dict] = []
+    if clean_hint:
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "Расшифруй голосовое сообщение максимально точно по-русски. "
+                    f"Словарь продуктов, блюд и задач пользователя: {clean_hint}"
+                ),
+            }
+        )
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": f"data:{effective_mime};base64,{b64}"},
+                }
+            ],
+        }
+    )
     body = {
         "model": route.model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "input_audio",
-                        "input_audio": {"data": f"data:{effective_mime};base64,{b64}"},
-                    }
-                ],
-            }
-        ],
+        "messages": messages,
         "stream": False,
     }
     url = f"{route.base_url.rstrip('/')}/chat/completions"
@@ -202,6 +220,7 @@ async def transcribe_voice(
     *,
     filename: str = "voice.ogg",
     mime_type: str = "audio/ogg",
+    prompt_hint: str = "",
 ) -> STTResult:
     """Transcribe audio bytes via configured STT providers with runtime fallback."""
     if not audio_bytes:
@@ -220,6 +239,7 @@ async def transcribe_voice(
                 filename=filename,
                 mime_type=mime_type,
                 timeout_sec=settings.timeout_sec,
+                prompt_hint=prompt_hint,
             )
         else:
             res = await _transcribe_openai_compatible(
@@ -228,6 +248,7 @@ async def transcribe_voice(
                 filename=filename,
                 language=settings.language,
                 timeout_sec=settings.timeout_sec,
+                prompt_hint=prompt_hint,
             )
         if res.ok and res.text:
             if idx > 0:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from llm_client import LLMClient, client as default_llm_client
 from utils.time import format_date_display, parse_hhmm, tzinfo_from_string
@@ -27,7 +27,10 @@ VALID_KINDS = {
     "done",
     "pantry_add",
     "pantry_remove",
+    "pantry_expiry",
     "pulse_log",
+    "pulse_slot_toggle",
+    "profile_update",
     "rollover_tasks",
     "shift_bedtime",
     "shift_wake",
@@ -241,7 +244,12 @@ _RELATIVE_DATE_MARKER_RE = re.compile(
 
 _SECONDARY_SPLIT_RE = re.compile(
     r",\s*(?=(?:а\s+ещё|и\s+ещё|ещё|дома|надо|нужно|напомн\w*|сегодня|вчера|кстати|"
-    r"купить|докупить|закончил\w*|кончил\w*|придумал\w*|потратил\w*)\b)",
+    r"купить|докупить|закончил\w*|кончил\w*|придумал\w*|потратил\w*|"
+    r"(?:завтрак|обед|ужин)(?:\s+(?:теперь|обычно|будет|у\s+меня|переношу|сдвигаю))?\s*(?:[:—–-]\s*)?(?:(?:в|на|к)\s*)?\d|"
+    r"в\s+обед\s+не\s+ем|вечером\s+не\s+ем|не\s+(?:завтракаю|обедаю|ужинаю)|"
+    r"работа(?:ю)?\s+(?:в\s+офис|офис|из\s+дома)|из\s+дома\s+работаю|дома\s+работаю|"
+    r"сидяч(?:ая|ий|ее)\s+(?:работа|образ\s+жизни)|(?:на\s+)?удаленк\w*|(?:на\s+)?удалёнк\w*|"
+    r"много\s+(?:хожу|гуляю)|регулярно\s+тренируюсь)\b)",
     re.IGNORECASE,
 )
 
@@ -284,6 +292,11 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
 - "shopping_remove": убрать товар из списка покупок ("гречка нашлась, убери из покупок" -> title="Гречка").
 - "pantry_add": купленный или имеющийся дома продукт в холодильник ("купил тофу" -> title="Тофу"). Не используй для будущих покупок ("надо купить") или трат с суммой. Если пользователь назвал и штуки/банки/пачки, и вес или объём («4 штуки хурмы, 1 кг 150 г», «2 банки соуса по 260 г», «2 пачки по 500 г») — ВСЕГДА указывай суммарный вес/объём в г/кг/мл/л (1150 г, 520 г, 1 кг), а не штуки/банки.
 - "pantry_remove": явная просьба убрать/вычеркнуть/выкинуть продукт из холодильника ("убери молоко из холодильника" -> title="Молоко"). Для съеденных блюд используй meal_log!
+- "pantry_expiry": обновление срока годности продукта в холодильнике ("лаваш сделан 23.11, трое суток", "молоко годен до 15.12"). В title укажи название продукта, в date_hint — дату производства или окончания срока.
+- "pulse_slot_toggle": постоянное отключение слота питания в Пульсе ("не обедаю", "в обед не ем", "не завтракаю", "не ужинаю"). В category укажи "breakfast"|"lunch"|"dinner".
+- "profile_update": обновление настроек времени еды или активности пользователя (НЕ сохраняй в "diary"!):
+  - для времени приёма пищи ("ужин в 20-00", "завтрак в 09:00", "обед в 13:30") -> category="meal_time:dinner"|"meal_time:breakfast"|"meal_time:lunch", time_hint="HH:MM".
+  - для образа жизни/активности ("работа офис, сидячая", "сидячий образ жизни", "много хожу") -> category="activity_level:sedentary"|"activity_level:light"|"activity_level:moderate"|"activity_level:active".
 - "recipe_add": пользователь просит сохранить/записать рецепт блюда ("запиши рецепт: ...", текст с ингредиентами и шагами приготовления). НЕ сохраняй рецепты в "diary"!
 - "meal_log": пользователь сообщает, что КОНКРЕТНО съел, выпил или поел на приём пищи ("поел суп", "съел овсянку с бананом", "выпил капучино на овсяном в Surf Coffee", "на обед был борщ", "пообедал борщом", "позавтракал сырниками"). В title укажи полное описание еды с граммами/местом.
 - "weight_log": замеры веса или умных весов ("взвесился 84.8, жир 22.1, мышцы 61").
@@ -317,7 +330,7 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
   "query_term": "",
   "items": [
     {
-      "kind": "task|reminder|calendar_event|shopping|shopping_remove|pantry_add|pantry_remove|recipe_add|meal_log|weight_log|workout_log|pulse_log|rollover_tasks|shift_bedtime|shift_wake|task_delete|reminder_delete|expense|diary|idea|done",
+      "kind": "task|reminder|calendar_event|shopping|shopping_remove|pantry_add|pantry_remove|pantry_expiry|pulse_slot_toggle|profile_update|recipe_add|meal_log|weight_log|workout_log|pulse_log|rollover_tasks|shift_bedtime|shift_wake|task_delete|reminder_delete|expense|diary|idea|done",
       "title": "...",
       "source_quote": "...",
       "model_note": "",
@@ -928,8 +941,11 @@ _PULSE_LOG_RULES = (
 _PANTRY_LOCATION_STRIP_RE = re.compile(
     r"(?iu)\b(?:в\s+холодильник\w*|из\s+холодильник\w*|из\s+кладовк\w*|дома|сегодня|уже)\b"
 )
+_PANTRY_PER_PACK_STRIP_RE = re.compile(
+    r"(?iu)\bпо\s+\d+(?:[.,]\d+)?\s*(?:кг|килограмм\w*|г|гр|грамм\w*|мл|миллилитр\w*|л|литр\w*)\b"
+)
 _COMMA_OR_AND_SPLIT_RE = re.compile(r",|\s+и\s+")
-_HHMM_EXTRACT_RE = re.compile(r"(\d{1,2})\s*[:.]\s*(\d{2})")
+_HHMM_EXTRACT_RE = re.compile(r"(\d{1,2})\s*[:.-]\s*(\d{2})")
 _IDEA_PREFIX_1_RE = re.compile(r"(?iu)^(?:а\s+)?(?:ещё\s+)?(?:придумал[аи]?\s+)")
 _IDEA_PREFIX_2_RE = re.compile(r"(?iu)^(?:а\s+)?(?:ещё\s+)?иде[яю]\b(?:\s*[:\-–—]\s*|\s+)(?=\S)")
 _IDEA_PREFIX_3_RE = re.compile(r"(?iu)^(?:хочу\s+когда-?нибудь\s+|когда-?нибудь\s+хочу\s+|когда-?нибудь\s+)")
@@ -958,14 +974,571 @@ _REMINDER_TITLE_STRIP_RES = (
 )
 
 
-def _split_pantry_products(tail: str) -> list[str]:
+def _split_pantry_products_with_qty(tail: str) -> list[tuple[str, float, str]]:
     clean = _PANTRY_LOCATION_STRIP_RE.sub(" ", tail or "")
     parts = _COMMA_OR_AND_SPLIT_RE.split(clean)
-    out: list[str] = []
+    out: list[tuple[str, float, str]] = []
     for p in parts:
-        cand = _capitalize_first(_nominative_shopping_phrase(p.strip()))
+        raw_p = p.strip()
+        if not raw_p:
+            continue
+        qty, unit = _extract_shopping_qty_unit(raw_p)
+        stripped = _PANTRY_PER_PACK_STRIP_RE.sub(" ", raw_p)
+        stripped = _SHOPPING_QTY_STRIP_RE.sub(" ", stripped)
+        cand = _capitalize_first(_nominative_shopping_phrase(stripped.strip()))
         if cand and len(cand) >= 2 and cand.lower() not in {"все", "всё", "это"}:
-            out.append(cand)
+            out.append((cand, qty, unit))
+    return out
+
+
+def _split_pantry_products(tail: str) -> list[str]:
+    return [name for name, _, _ in _split_pantry_products_with_qty(tail)]
+
+
+# --- Phonetic / edit-distance vocab normalization ---
+
+_CYR_TOKEN_RE = re.compile(r"[а-яёa-z]{3,}", re.IGNORECASE)
+
+_PHONETIC_PAIRS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"м", "н"}),
+        frozenset({"п", "б"}),
+        frozenset({"т", "д"}),
+        frozenset({"к", "г"}),
+        frozenset({"ф", "в"}),
+        frozenset({"с", "з"}),
+        frozenset({"ш", "ж"}),
+        frozenset({"о", "а"}),
+        frozenset({"е", "и"}),
+        frozenset({"и", "я"}),
+        frozenset({"е", "я"}),
+        frozenset({"ц", "с"}),
+        frozenset({"щ", "ш"}),
+    }
+)
+
+_FOOD_PREP_BEFORE_RE = re.compile(
+    r"(?iu)(?:^|\s)(?:из|с|со|без|для|добавил\w*|поел\w*|съел\w*|плов\w*|суп\w*|салат\w*|каш\w*)\s+$"
+)
+
+_VOCAB_NORM_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "что", "как", "где", "когда", "почему", "зачем", "кто", "куда", "откуда",
+        "это", "этот", "эта", "эти", "того", "тому", "тем", "все", "всё", "вся", "всех",
+        "или", "для", "про", "без", "при", "под", "над", "перед", "после", "через", "между",
+        "меня", "тебя", "себя", "него", "нее", "них", "нам", "вам", "мне", "тебе", "себе",
+        "мой", "моя", "мое", "мои", "твой", "наш", "ваш", "свой", "сам", "сама", "сами", "там",
+        "быть", "было", "была", "были", "будет", "буду", "есть", "нет", "нету", "надо", "нужно",
+        "можно", "хочу", "могу", "поел", "поела", "съел", "съела", "выпил", "выпила",
+        "пообедал", "пообедала", "поужинал", "поужинала", "позавтракал", "позавтракала",
+        "перекусил", "перекусила", "купил", "купила", "взял", "взяла", "сделал", "сделала",
+        "пришел", "пришла", "пришли", "дождь", "дождя", "дождем", "дождём",
+        "завтрак", "обед", "ужин", "перекус", "еда", "блюдо", "порция", "грамм", "грамма", "литр",
+        "сегодня", "вчера", "завтра", "утром", "днем", "вечером", "ночью", "сейчас", "уже", "еще",
+        "очень", "просто", "только", "много", "мало", "больше", "меньше", "примерно", "около",
+        "вода", "воды", "воду", "хлеб", "хлеба", "мясо", "мяса", "мясом", "рыба", "рыбы", "рыбой",
+        "сыр", "сыра", "сыром", "рис", "риса", "рисом", "суп", "супа", "супом", "чай", "чая", "кофе",
+        "плов", "плова", "пловом", "каша", "каши", "кашу", "кашей", "салат", "салата", "салатом",
+        "молоко", "молока", "молоком", "масло", "масла", "маслом", "сахар", "соль", "соли", "солью",
+        "яйцо", "яйца", "мука", "творог", "сметана", "сметаны", "сметаной", "йогурт",
+        "гречка", "гречки", "гречкой", "овсянка", "овсянки", "овсянкой", "паста", "макароны",
+        "курица", "курицы", "курицей", "индейка", "говядина", "тофу", "лаваш", "лаваша",
+        "банан", "банана", "яблоко", "яблока", "картошка", "картофель", "морковь", "лук", "лука",
+        "чеснок", "огурец", "огурцы", "помидор", "помидоры", "томат", "перец", "капуста",
+        "офис", "работа", "сидячая", "сидячий", "дома", "домой", "хорошо", "ладно", "спасибо",
+        "привет", "пока", "давай", "конечно", "именно", "выбираю", "беру",
+        "сделан", "сделана", "годен", "годна", "суток", "день", "дня", "дней", "неделя", "недели",
+        "написано", "сказано", "значит",
+    }
+)
+
+
+def _phonetic_edit_distance(a: str, b: str) -> float:
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0.0
+    if abs(la - lb) > 2:
+        return float(abs(la - lb) + 1)
+    prev = [float(j) for j in range(lb + 1)]
+    for i in range(1, la + 1):
+        curr = [float(i)] + [0.0] * lb
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cb = b[j - 1]
+            if ca == cb:
+                sub_cost = 0.0
+            elif frozenset({ca, cb}) in _PHONETIC_PAIRS:
+                sub_cost = 0.65
+            else:
+                sub_cost = 1.0
+            curr[j] = min(
+                prev[j] + 1.0,
+                curr[j - 1] + 1.0,
+                prev[j - 1] + sub_cost,
+            )
+        prev = curr
+    return prev[lb]
+
+
+def _build_vocab_inflections(vocab_names: Sequence[str]) -> dict[str, set[str]]:
+    forms_by_base: dict[str, set[str]] = {}
+    for raw_name in vocab_names:
+        norm = str(raw_name or "").strip().lower().replace("ё", "е")
+        for w in _CYR_TOKEN_RE.findall(norm):
+            if len(w) < 3 or w in _VOCAB_NORM_STOPWORDS:
+                continue
+            forms = forms_by_base.setdefault(w, set())
+            forms.add(w)
+            if w.endswith(("а", "я")):
+                stem = w[:-1]
+                for suf in ("а", "ы", "е", "у", "ой", "ою", "и", "я", "ю", "ей"):
+                    forms.add(stem + suf)
+            elif w.endswith(("о", "е", "ь")):
+                stem = w[:-1]
+                for suf in ("о", "а", "у", "ом", "ем", "е", "ь", "и", "ью", "ей"):
+                    forms.add(stem + suf)
+            else:
+                for suf in ("", "а", "у", "ом", "ем", "е", "ы", "и", "ов", "ев", "ам", "ами", "ах"):
+                    forms.add(w + suf)
+    return forms_by_base
+
+
+def normalize_text_with_vocab(
+    text: str,
+    vocab_names: Sequence[str],
+) -> tuple[str, list[tuple[str, str]]]:
+    """Исправить фонетические STT-опечатки (например, «мута» -> «нута») по словарю продуктов/рецептов."""
+    raw = str(text or "")
+    if not raw or not vocab_names:
+        return raw, []
+    forms_by_base = _build_vocab_inflections(vocab_names)
+    if not forms_by_base:
+        return raw, []
+
+    all_exact_forms: set[str] = set()
+    for fset in forms_by_base.values():
+        all_exact_forms.update(fset)
+
+    replacements: list[tuple[str, str]] = []
+
+    def _replace_match(m: re.Match[str]) -> str:
+        orig = m.group(0)
+        low = orig.lower().replace("ё", "е")
+        if len(low) < 4 or low in _VOCAB_NORM_STOPWORDS or low in all_exact_forms:
+            return orig
+        if len(low) == 4:
+            prefix = raw[: m.start()].lower().replace("ё", "е")
+            if not _FOOD_PREP_BEFORE_RE.search(prefix):
+                return orig
+        best_cand = ""
+        best_dist = 99.0
+        max_allowed = 0.75 if len(low) == 4 else 1.05
+        for fset in forms_by_base.values():
+            for cand in fset:
+                if len(low) == 4:
+                    if len(cand) != 4:
+                        continue
+                else:
+                    if len(cand) < 5 or abs(len(low) - len(cand)) > 1:
+                        continue
+                d = _phonetic_edit_distance(low, cand)
+                if d <= max_allowed and d < best_dist:
+                    best_dist = d
+                    best_cand = cand
+        if not best_cand:
+            return orig
+        replacement = best_cand.capitalize() if orig[0].isupper() else best_cand
+        replacements.append((orig, replacement))
+        return replacement
+
+    normalized = _CYR_TOKEN_RE.sub(_replace_match, raw)
+    return normalized, replacements
+
+
+# --- NL Fridge Expiry (pantry_expiry) ---
+
+_EXPIRY_PROD_MARKER_RE = re.compile(
+    r"(?iu)\b(?:сделан[оаы]?|изготовлен[оаы]?|произведен[оаы]?|выпечен[оаы]?|"
+    r"упакован[оаы]?|дат[аы]\s+(?:изготовления|производства|выработки))\b"
+)
+_EXPIRY_UNTIL_MARKER_RE = re.compile(
+    r"(?iu)\b(?:год(?:ен|на|но|ны)|срок(?:\s+годности)?|использовать|употребить)\s+до\b"
+)
+_EXPIRY_SHELF_LIFE_HEADER_RE = re.compile(
+    r"(?iu)\b(?:срок(?:\s+годности)?|год(?:ен|на|но|ны)|хранить(?:ся)?)\b"
+)
+_EXPIRY_DURATION_RE = re.compile(
+    r"(?iu)\b(\d+(?:[.,]\d+)?|один|одна|одни|одних|одну|два|две|двое|двух|"
+    r"три|трое|тр[её]х|четыре|четверо|четыр[её]х|пять|пяти|шесть|шести|"
+    r"семь|семи|восемь|девять|десять|двенадцать|четырнадцать|полтора|полторы|пар[ау])\s*"
+    r"(сут(?:ок|ки|ках)?|дн(?:ей|я|ь)?|день|недел(?:я|и|ь|ю)?|месяц(?:а|ев)?|час(?:а|ов)?)\b"
+)
+_EXPIRY_DM_FLEX_RE = re.compile(r"\b(\d{1,2})\s*[.,/]\s*(\d{1,2})(?:\s*[.,/]\s*(\d{2,4}))?\b")
+_EXPIRY_STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _EXPIRY_PROD_MARKER_RE,
+    _EXPIRY_UNTIL_MARKER_RE,
+    _EXPIRY_SHELF_LIFE_HEADER_RE,
+    _EXPIRY_DURATION_RE,
+    _RU_MONTH_DATE_RE,
+    _EXPIRY_DM_FLEX_RE,
+    re.compile(r"(?iu)\b(?:написано|указано|там|то\s+есть|в\s+холодильник\w*|срок|годности|годность|до|от|на|в|с|по|и|строгодец|вчера|сегодня|позавчера)\b"),
+)
+_EXPIRY_NON_ACTION_GUARD_RE = re.compile(
+    r"(?iu)(?:\bнапомн\w*|\bв\s+календар\w*|\bпотратил\w*|\bсъел[аи]?\b|\bпоел[аи]?\b|\bкупил[аи]?\b)"
+)
+
+_RU_NUM_WORDS: dict[str, float] = {
+    "один": 1, "одна": 1, "одни": 1, "одних": 1, "одну": 1,
+    "два": 2, "две": 2, "двое": 2, "двух": 2, "пара": 2, "пару": 2,
+    "три": 3, "трое": 3, "трех": 3, "трёх": 3,
+    "четыре": 4, "четверо": 4, "четырех": 4, "четырёх": 4,
+    "пять": 5, "пяти": 5,
+    "шесть": 6, "шести": 6,
+    "семь": 7, "семи": 7,
+    "восемь": 8,
+    "девять": 9,
+    "десять": 10,
+    "двенадцать": 12,
+    "четырнадцать": 14,
+    "полтора": 1.5, "полторы": 1.5,
+}
+
+
+def _extract_shelf_life_days(raw: str) -> Optional[int]:
+    m = _EXPIRY_DURATION_RE.search(raw or "")
+    if not m:
+        return None
+    num_raw = m.group(1).strip().lower().replace(",", ".")
+    unit_raw = m.group(2).strip().lower().replace("ё", "е")
+    if num_raw in _RU_NUM_WORDS:
+        val = _RU_NUM_WORDS[num_raw]
+    else:
+        try:
+            val = float(num_raw)
+        except ValueError:
+            return None
+    if val <= 0:
+        return None
+    if unit_raw.startswith("недел"):
+        return max(1, int(round(val * 7)))
+    if unit_raw.startswith("месяц"):
+        return max(1, int(round(val * 30)))
+    if unit_raw.startswith("час"):
+        return max(1, int(round(val / 24.0)))
+    return max(1, int(round(val)))
+
+
+def _parse_flex_date(raw: str, local_today: datetime.date, *, is_production: bool) -> Optional[datetime.date]:
+    txt = (raw or "").lower()
+    if is_production:
+        if "позавчера" in txt:
+            return local_today - datetime.timedelta(days=2)
+        if "вчера" in txt:
+            return local_today - datetime.timedelta(days=1)
+        if "сегодня" in txt:
+            return local_today
+    m_dm = _EXPIRY_DM_FLEX_RE.search(txt)
+    if m_dm:
+        dd, mm = int(m_dm.group(1)), int(m_dm.group(2))
+        yy_raw = m_dm.group(3)
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            if yy_raw:
+                yy = int(yy_raw)
+                if yy < 100:
+                    yy += 2000
+                try:
+                    return datetime.date(yy, mm, dd)
+                except ValueError:
+                    pass
+            else:
+                try:
+                    cand = datetime.date(local_today.year, mm, dd)
+                except ValueError:
+                    cand = None
+                if cand is not None:
+                    if is_production:
+                        if cand > local_today + datetime.timedelta(days=60):
+                            try:
+                                cand = datetime.date(local_today.year - 1, mm, dd)
+                            except ValueError:
+                                pass
+                    else:
+                        if cand < local_today - datetime.timedelta(days=180):
+                            try:
+                                cand = datetime.date(local_today.year + 1, mm, dd)
+                            except ValueError:
+                                pass
+                    return cand
+
+    m_ru = _RU_MONTH_DATE_RE.search(txt)
+    if m_ru:
+        dd = int(m_ru.group(1))
+        m_word = m_ru.group(2).lower().replace("ё", "е")
+        yy = int(m_ru.group(3)) if m_ru.group(3) else None
+        mm = next((val for stem, val in _RU_MONTHS.items() if m_word.startswith(stem)), None)
+        if mm and 1 <= dd <= 31:
+            if yy is not None:
+                try:
+                    return datetime.date(yy, mm, dd)
+                except ValueError:
+                    return None
+            try:
+                cand = datetime.date(local_today.year, mm, dd)
+            except ValueError:
+                return None
+            if is_production and cand > local_today + datetime.timedelta(days=60):
+                try:
+                    cand = datetime.date(local_today.year - 1, mm, dd)
+                except ValueError:
+                    pass
+            elif not is_production and cand < local_today - datetime.timedelta(days=180):
+                try:
+                    cand = datetime.date(local_today.year + 1, mm, dd)
+                except ValueError:
+                    pass
+            return cand
+    return None
+
+
+def _clean_expiry_product_title(raw: str) -> str:
+    txt = str(raw or "").strip()
+    for pat in _EXPIRY_STRIP_PATTERNS:
+        txt = pat.sub(" ", txt)
+    txt = _MULTISPACE_RE.sub(" ", txt).strip(" ,.;:!?\"'«»-…")
+    return _capitalize_first(_nominative_shopping_phrase(txt)) if txt else ""
+
+
+def _extract_pantry_expiry(
+    raw: str,
+    now_utc: datetime.datetime,
+    tz_str: str,
+) -> Optional[ParsedInboxItem]:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    has_prod = bool(_EXPIRY_PROD_MARKER_RE.search(txt))
+    has_until = bool(_EXPIRY_UNTIL_MARKER_RE.search(txt))
+    has_header = bool(_EXPIRY_SHELF_LIFE_HEADER_RE.search(txt))
+    shelf_days = _extract_shelf_life_days(txt)
+
+    if not (has_prod or has_until or (has_header and shelf_days is not None)):
+        return None
+    if _EXPIRY_NON_ACTION_GUARD_RE.search(txt) and not (has_prod or has_until):
+        return None
+
+    local_today = _to_local_now(now_utc, tz_str).date()
+    expires_date: Optional[datetime.date] = None
+
+    if has_prod and shelf_days is not None:
+        m_prod = _EXPIRY_PROD_MARKER_RE.search(txt)
+        tail_for_date = txt[m_prod.start() :] if m_prod else txt
+        prod_date = _parse_flex_date(tail_for_date, local_today, is_production=True) or _parse_flex_date(
+            txt, local_today, is_production=True
+        )
+        if prod_date is not None:
+            expires_date = prod_date + datetime.timedelta(days=shelf_days)
+    elif has_until:
+        m_until = _EXPIRY_UNTIL_MARKER_RE.search(txt)
+        tail_for_date = txt[m_until.end() :] if m_until else txt
+        expires_date = _parse_flex_date(tail_for_date, local_today, is_production=False) or _parse_flex_date(
+            txt, local_today, is_production=False
+        )
+    elif has_header and shelf_days is not None:
+        expires_date = local_today + datetime.timedelta(days=shelf_days)
+
+    if expires_date is None:
+        return None
+
+    prod_title = _clean_expiry_product_title(txt)
+    if not prod_title:
+        return None
+    return ParsedInboxItem(
+        kind="pantry_expiry",
+        title=prod_title,
+        source_quote=txt,
+        schedule=ResolvedSchedule(
+            resolved_date=expires_date.isoformat(),
+            resolved_time=None,
+            is_ambiguous=False,
+        ),
+    )
+
+
+# --- Lifestyle profile_update & pulse_slot_toggle ---
+
+_MEAL_TIME_SLOT_RE = re.compile(
+    r"(?iu)\b(завтрак|обед|ужин)\b(?:\s+(?:теперь|обычно|будет|у\s+меня|переношу|сдвигаю))?"
+    r"\s*(?:[:—–-]\s*)?"
+    r"(?:(?:в|на|к)\s*(\d{1,2}\s*[:.-]\s*\d{2}|\d{1,2}(?:\s*(?:час\w*\s*)?(?:утра|дня|вечера|ночи))?)"
+    r"|(\d{1,2}\s*[:-]\s*\d{2}))\b"
+)
+_MEAL_TIME_EXCLUDE_RE = re.compile(
+    r"(?iu)(?:\b(?:съел|поел|выпил|был[аои]?|позавтракал|пообедал|поужинал|готовил|приготовил|"
+    r"напомн\w*|календар\w*|встреч\w*|купить|покупк\w*)\b)"
+)
+_MEAL_SLOT_RU_TO_EN: dict[str, tuple[str, str]] = {
+    "завтрак": ("breakfast", "Завтрак"),
+    "обед": ("lunch", "Обед"),
+    "ужин": ("dinner", "Ужин"),
+}
+
+_ACTIVITY_STATUS_EXCLUDE_RE = re.compile(
+    r"(?iu)(?:\bсейчас\b|\bустал[аи]?\b|\bболит\b|\bнапомн\w*\b|\bзадач\w*\b)"
+)
+_ACTIVITY_LEVEL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "sedentary",
+        "малоподвижный (офис)",
+        re.compile(
+            r"(?iu)(?:\bработа\b.*\b(?:офис\w*|сидяч\w*|из\s+дома|удален\w*|удалён\w*|за\s+комп\w*)\b|"
+            r"\bсидяч(?:ая|ий|ее)\s+(?:работа|образ\s+жизни)\b|\bработа\s+офис\b|"
+            r"\bработа(?:ю)?\s+из\s+дома\b|\bиз\s+дома\s+работаю\b|\bдома\s+работаю\b|"
+            r"\b(?:на\s+)?удаленк\w*\b|\b(?:на\s+)?удалёнк\w*\b|"
+            r"\bудаленн(?:ая|ый|о)\s+работ\w*\b|\bудалённ(?:ая|ый|о)\s+работ\w*\b|"
+            r"\bофисная\s+работа\b|\bмалоподвижн\w*\b|\bмало\s+двигаюсь\b)"
+        ),
+    ),
+    (
+        "active",
+        "высокая активность",
+        re.compile(
+            r"(?iu)(?:\bвысок(?:ая|ой)\s+активност\w*\b|\bтренируюсь\s+(?:каждый\s+день|5|6|7)\b|"
+            r"\bфизическая\s+работа\b)"
+        ),
+    ),
+    (
+        "moderate",
+        "средняя активность",
+        re.compile(
+            r"(?iu)(?:\bсредн(?:яя|ей)\s+активност\w*\b|\bтренируюсь\s+[234]\s*раз\w*\b|"
+            r"\bрегулярно\s+тренируюсь\b|\bхожу\s+в\s+зал\b)"
+        ),
+    ),
+    (
+        "light",
+        "лёгкая активность",
+        re.compile(
+            r"(?iu)(?:\bмного\s+хожу\b|\bхожу\s+пешком\b|\bл[её]гк(?:ая|ой)\s+активност\w*\b|\bмного\s+гуляю\b)"
+        ),
+    ),
+)
+
+_SLOT_DISABLE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "breakfast",
+        "Завтрак",
+        re.compile(
+            r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+(?:завтракаю|ем\s+по\s+утрам|ем\s+утром)\b|"
+            r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?завтрак\w*\b)"
+        ),
+    ),
+    (
+        "lunch",
+        "Обед",
+        re.compile(
+            r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+обедаю\b|\bв\s+обед\s+не\s+ем\b|\bбез\s+обеда\b|"
+            r"\bтолько\s+завтрак\s+и\s+ужин\b|"
+            r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?обед\w*\b)"
+        ),
+    ),
+    (
+        "dinner",
+        "Ужин",
+        re.compile(
+            r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+ужинаю\b|\bвечером\s+не\s+ем\b|"
+            r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?ужин\w*\b)"
+        ),
+    ),
+)
+_ONE_OFF_SLOT_SKIP_RE = re.compile(
+    r"(?iu)\b(?:сегодня|щас|сейчас|пропускаю|пропущу|не\s+буду|не\s+стал[аи]?|не\s+успел[аи]?)\b"
+)
+_EXPLICIT_SLOT_DISABLE_RE = re.compile(
+    r"(?iu)\b(?:отключи|убери|не\s+напоминай|обычно|вообще|только\s+завтрак\s+и\s+ужин)\b"
+)
+
+
+def _normalize_flexible_hhmm(raw_time: str) -> Optional[str]:
+    txt = str(raw_time or "").strip().lower()
+    if not txt:
+        return None
+    m_hm = _HHMM_EXTRACT_RE.search(txt)
+    if m_hm:
+        hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    m_q = _TIME_QUALIFIER_RE.search(txt)
+    if m_q:
+        hh = int(m_q.group(1))
+        qual = m_q.group(2)
+        if qual == "дня" and 1 <= hh <= 5:
+            hh += 12
+        elif qual == "вечера" and 1 <= hh <= 11:
+            hh += 12
+        elif qual == "ночи" and hh == 12:
+            hh = 0
+        if 0 <= hh <= 23:
+            return f"{hh:02d}:00"
+    m_only = _TIME_STANDALONE_HOUR_RE.match(txt)
+    if m_only:
+        hh = int(m_only.group(1))
+        if 0 <= hh <= 23:
+            return f"{hh:02d}:00"
+    return None
+
+
+def _extract_profile_update_item(clause: str) -> Optional[ParsedInboxItem]:
+    raw = str(clause or "").strip()
+    if not raw:
+        return None
+    if not _MEAL_TIME_EXCLUDE_RE.search(raw):
+        m_mt = _MEAL_TIME_SLOT_RE.search(raw)
+        if m_mt:
+            slot_ru_raw = m_mt.group(1).lower()
+            slot_info = _MEAL_SLOT_RU_TO_EN.get(slot_ru_raw)
+            hhmm = _normalize_flexible_hhmm(m_mt.group(2) or m_mt.group(3) or "")
+            if slot_info and hhmm:
+                slot_en, slot_ru = slot_info
+                return ParsedInboxItem(
+                    kind="profile_update",
+                    title=f"{slot_ru} в {hhmm}",
+                    source_quote=raw,
+                    category=f"meal_time:{slot_en}",
+                    schedule=ResolvedSchedule(
+                        resolved_date=None,
+                        resolved_time=hhmm,
+                        is_ambiguous=False,
+                    ),
+                )
+    if not _ACTIVITY_STATUS_EXCLUDE_RE.search(raw):
+        for level_key, level_ru, pat in _ACTIVITY_LEVEL_PATTERNS:
+            if pat.search(raw):
+                return ParsedInboxItem(
+                    kind="profile_update",
+                    title=f"Активность: {level_ru}",
+                    source_quote=raw,
+                    category=f"activity_level:{level_key}",
+                )
+    return None
+
+
+def _extract_pulse_slot_toggle_items(clause: str) -> list[ParsedInboxItem]:
+    clean = str(clause or "").strip().replace("ё", "е")
+    if not clean:
+        return []
+    if _ONE_OFF_SLOT_SKIP_RE.search(clean) and not _EXPLICIT_SLOT_DISABLE_RE.search(clean):
+        return []
+    out: list[ParsedInboxItem] = []
+    for slot_key, slot_ru, pat in _SLOT_DISABLE_RULES:
+        if pat.search(clean):
+            out.append(
+                ParsedInboxItem(
+                    kind="pulse_slot_toggle",
+                    title=f"Отключить слот «{slot_ru}»",
+                    source_quote=clause,
+                    category=slot_key,
+                )
+            )
     return out
 
 
@@ -1094,7 +1667,7 @@ _CAL_EVENT_STRIP_RES = (
     re.compile(r"(?iu)\bна\s+(?:полтора\s+часа|полчаса|(?:один\s+)?час|\d+(?:[.,]\d+)?\s*(?:час\w*|ч|мин\w*|м))\b"),
     re.compile(r"(?iu)\b\d{1,2}\.\d{1,2}(?:\.\d{4})?\b"),
 )
-_PRIMARY_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?!\d)|[!?\n;]+")
+_PRIMARY_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<!\d)|(?<=:\d{2}))\.(?!\d)|[!?\n;]+")
 
 
 def _extract_time_range(raw: str) -> Optional[tuple[str, str, int]]:
@@ -1164,7 +1737,19 @@ def _split_clauses(raw_text: str) -> list[str]:
 
 
 def _guardrail_kind_override(item: ParsedInboxItem, quote: str, kind: str) -> str:
-    """Переопределить ложные задачи/напоминания в идеи или дневник."""
+    """Переопределить ложные задачи/напоминания/дневник в идеи, профиль или срок годности."""
+    if kind in {"diary", "task", "query"}:
+        prof_hit = _extract_profile_update_item(quote)
+        if prof_hit is not None:
+            item.category = prof_hit.category
+            item.schedule = prof_hit.schedule
+            item.title = prof_hit.title
+            return "profile_update"
+        slot_hits = _extract_pulse_slot_toggle_items(quote)
+        if slot_hits:
+            item.category = slot_hits[0].category
+            item.title = slot_hits[0].title
+            return "pulse_slot_toggle"
     if (
         kind not in {"shopping_remove", "expense"}
         and (
@@ -1323,6 +1908,42 @@ def _guardrail_single_item(
             item.title = _clean_calendar_event_title(raw_t, schedule.resolved_time)
     elif kind in {"pantry_add", "pantry_remove"}:
         item.title = _capitalize_first(_nominative_shopping_phrase(item.title or quote))
+    elif kind == "pantry_expiry":
+        exp_hit = _extract_pantry_expiry(quote, now_utc, tz_str)
+        if exp_hit is not None:
+            if not item.title or item.title == quote:
+                item.title = exp_hit.title
+            else:
+                item.title = _capitalize_first(_nominative_shopping_phrase(item.title))
+            item.schedule = exp_hit.schedule
+        else:
+            if date_hint:
+                sched = resolve_temporal_expression(
+                    date_hint=date_hint,
+                    time_hint="",
+                    raw_fragment=quote,
+                    now_utc=now_utc,
+                    tz_str=tz_str,
+                )
+                item.schedule = sched
+            item.title = _clean_expiry_product_title(item.title or quote) or _capitalize_first(item.title or quote)
+    elif kind == "profile_update":
+        prof_hit = _extract_profile_update_item(quote)
+        if prof_hit is not None:
+            if not item.category:
+                item.category = prof_hit.category
+            if item.schedule is None:
+                item.schedule = prof_hit.schedule
+            item.title = prof_hit.title
+        elif item.category.startswith("meal_time:") and not (item.schedule and item.schedule.resolved_time):
+            hhmm = _normalize_flexible_hhmm(time_hint) or _normalize_flexible_hhmm(quote)
+            if hhmm:
+                item.schedule = ResolvedSchedule(resolved_date=None, resolved_time=hhmm, is_ambiguous=False)
+    elif kind == "pulse_slot_toggle":
+        slot_hits = _extract_pulse_slot_toggle_items(quote)
+        if slot_hits and item.category not in {"breakfast", "lunch", "dinner"}:
+            item.category = slot_hits[0].category
+            item.title = slot_hits[0].title
     elif kind == "pulse_log":
         kind = _guardrail_pulse_log_item(item, quote)
     elif kind in {"shift_bedtime", "shift_wake"}:
@@ -1464,6 +2085,13 @@ def _classify_control_clause(
             )
         ]
 
+    slot_toggles = _extract_pulse_slot_toggle_items(clause)
+    if slot_toggles:
+        return [
+            _apply_guardrails(it, now_utc=now_utc, tz_str=tz_str)
+            for it in slot_toggles
+        ]
+
     if not _PULSE_NEG_RE.search(clause):
         # Сначала проверяем сложную фразу (напр. «проснулся и позавтракал») без конкретных блюд
         if not _MEAL_LOG_EXPLICIT_RE.search(clause):
@@ -1511,6 +2139,14 @@ def _classify_single_clause(
     ctrl_items = _classify_control_clause(clause, now_utc, tz_str)
     if ctrl_items is not None:
         return ctrl_items
+
+    prof_item = _extract_profile_update_item(clause)
+    if prof_item is not None:
+        return [_apply_guardrails(prof_item, now_utc=now_utc, tz_str=tz_str)]
+
+    exp_item = _extract_pantry_expiry(clause, now_utc, tz_str)
+    if exp_item is not None:
+        return [_apply_guardrails(exp_item, now_utc=now_utc, tz_str=tz_str)]
 
     if _CALENDAR_EVENT_TRIGGER_RE.search(clause) or (
         _IMPLICIT_APPT_DATE_RE.search(clause)
@@ -1602,17 +2238,21 @@ def _classify_single_clause(
         item = ParsedInboxItem(kind="meal_log", title=_capitalize_first(clause), source_quote=clause)
     elif (m_pa := _PANTRY_ADD_RE.search(clause)) is not None:
         tail_pa = next((g for g in m_pa.groups() if g), "")
-        products = _split_pantry_products(tail_pa)
-        if products:
+        products_qty = _split_pantry_products_with_qty(tail_pa)
+        if products_qty:
             return [
                 _apply_guardrails(
                     ParsedInboxItem(
-                        kind="pantry_add", title=prod, source_quote=clause, quantity=1.0, unit="шт"
+                        kind="pantry_add",
+                        title=prod,
+                        source_quote=clause,
+                        quantity=qty,
+                        unit=unit,
                     ),
                     now_utc=now_utc,
                     tz_str=tz_str,
                 )
-                for prod in products
+                for prod, qty, unit in products_qty
             ]
         item = ParsedInboxItem(kind="diary", title=_capitalize_first(clause), source_quote=clause)
     elif _DONE_TRIGGER_RE.search(clause) and not _DIARY_FEELING_RE.search(clause):
@@ -1634,17 +2274,30 @@ def _classify_single_clause(
     return [_apply_guardrails(item, now_utc=now_utc, tz_str=tz_str)]
 
 
+_FULL_EXPIRY_MIXED_ACTION_RE = re.compile(
+    r"(?iu)(?:\bнапомн\w*|\bв\s+календар\w*|\bпотратил\w*|\bкупил[аи]?\b|\bзадач\w*\b)"
+)
+
+
 def parse_inbox_fallback(
     raw_text: str,
     now_utc: datetime.datetime,
     tz_str: str,
 ) -> list[ParsedInboxItem]:
     """Детерминированный разбор смешанного сообщения без обращения к LLM."""
-    clauses = _split_clauses(raw_text)
+    raw_clean = (raw_text or "").strip()
+    if raw_clean and not _FULL_EXPIRY_MIXED_ACTION_RE.search(raw_clean):
+        if _EXPIRY_PROD_MARKER_RE.search(raw_clean) or _EXPIRY_UNTIL_MARKER_RE.search(raw_clean):
+            full_exp = _extract_pantry_expiry(raw_clean, now_utc, tz_str)
+            if full_exp is not None:
+                return [_apply_guardrails(full_exp, now_utc=now_utc, tz_str=tz_str)]
+
+    clauses = _split_clauses(raw_clean)
     if not clauses:
         return []
 
     # Склеиваем короткий заголовок смены планов ("планы у меня сменились") со следующей клаузой ("пиво не берем")
+    # а также дату производства ("лаваш сделан 23, 11") со следующей клаузой срока ("3 дня")
     merged_clauses: list[str] = []
     idx = 0
     while idx < len(clauses):
@@ -1653,6 +2306,16 @@ def parse_inbox_fallback(
             idx + 1 < len(clauses)
             and _PLAN_CHANGE_HEAD_RE.search(cur_c)
             and not _extract_task_delete_query(cur_c)
+        ):
+            merged_clauses.append(f"{cur_c}, {clauses[idx + 1]}")
+            idx += 2
+            continue
+        if (
+            idx + 1 < len(clauses)
+            and _EXPIRY_PROD_MARKER_RE.search(cur_c)
+            and _extract_shelf_life_days(cur_c) is None
+            and _extract_shelf_life_days(clauses[idx + 1]) is not None
+            and not _FULL_EXPIRY_MIXED_ACTION_RE.search(clauses[idx + 1])
         ):
             merged_clauses.append(f"{cur_c}, {clauses[idx + 1]}")
             idx += 2
@@ -1689,11 +2352,15 @@ _CHAT_REPLY_BY_PHRASE = {
     "спасибо большое": "Пожалуйста! Всегда рада помочь.",
     "огромное спасибо": "Пожалуйста! Всегда рада помочь.",
     "большое спасибо": "Пожалуйста! Всегда рада помочь.",
+    "спасибо за совет": "Пожалуйста! Если появятся ещё вопросы — пиши.",
     "ок": "Хорошо! Буду на связи.",
     "окей": "Хорошо! Буду на связи.",
     "оки": "Хорошо! Буду на связи.",
     "ага": "Ага, я на связи!",
     "угу": "Угу, я рядом!",
+    "да": "Поняла! Если нужно что-то записать или подсказать — напиши.",
+    "конечно": "Хорошо! Я на связи.",
+    "именно": "Поняла! Если нужно что-то уточнить или добавить — пиши.",
     "понял": "Хорошо! Если что-то ещё вспомнишь — пиши.",
     "поняла": "Хорошо! Если что-то ещё вспомнишь — пиши.",
     "хорошо": "Хорошо! Буду на связи.",
@@ -1877,14 +2544,126 @@ def _format_recent_context(recent_context: Optional[list[dict[str, Any]]]) -> st
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+_GRATITUDE_NORMS: frozenset[str] = frozenset(
+    {
+        "спасибо",
+        "спс",
+        "благодарю",
+        "спасибо большое",
+        "огромное спасибо",
+        "большое спасибо",
+        "спасибо за совет",
+    }
+)
+_AFFIRMATIVE_FOLLOWUP_NORMS: frozenset[str] = frozenset(
+    {
+        "да",
+        "конечно",
+        "именно",
+        "ага",
+        "ага да",
+        "да конечно",
+        "да именно",
+        "угу",
+        "беру",
+        "ок",
+        "окей",
+        "оки",
+        "хорошо",
+        "ладно",
+        "давай",
+        "согласен",
+        "согласна",
+        "подтверждаю",
+        "точно",
+        "верно",
+        "абсолютно",
+        "однозначно",
+    }
+)
+_CHOICE_FOLLOWUP_RE = re.compile(
+    r"(?iu)^(?:выбираю|беру|возьму|остановлюсь\s+на)\b(?:\s+.+)?$"
+)
+_NEGATIVE_FOLLOWUP_NORMS: frozenset[str] = frozenset(
+    {
+        "нет",
+        "не",
+        "неа",
+        "нету",
+        "не надо",
+        "не нужно",
+        "не стоит",
+        "не хочу",
+        "нет спасибо",
+        "спасибо нет",
+        "пока нет",
+        "не сейчас",
+    }
+)
+_OPEN_QUESTION_QT_SET: frozenset[str] = frozenset(
+    {"food", "advice", "meal_check", "recipe_view", "agent", "wardrobe", "culture", "vault"}
+)
+
+
+def _normalize_chat_phrase(raw: str) -> str:
+    norm = _NON_WORD_SPACE_RE.sub(" ", str(raw or "").lower().replace("ё", "е")).strip()
+    return _MULTISPACE_RE.sub(" ", norm)
+
+
+def _is_gratitude_chat(clean_text: str) -> bool:
+    norm = _normalize_chat_phrase(clean_text)
+    if not norm:
+        return False
+    return norm in _GRATITUDE_NORMS or norm.startswith("спасибо ") or norm.startswith("благодарю ")
+
+
+def _is_affirmative_or_choice_followup(clean_text: str) -> bool:
+    raw = str(clean_text or "").strip()
+    if not raw or len(raw) > 80:
+        return False
+    norm = _normalize_chat_phrase(raw)
+    if norm in _AFFIRMATIVE_FOLLOWUP_NORMS:
+        return True
+    return bool(_CHOICE_FOLLOWUP_RE.match(raw))
+
+
+def _is_negative_followup(clean_text: str) -> bool:
+    raw = str(clean_text or "").strip()
+    if not raw or len(raw) > 60:
+        return False
+    norm = _normalize_chat_phrase(raw)
+    return norm in _NEGATIVE_FOLLOWUP_NORMS
+
+
+def _has_open_assistant_context(
+    recent_context: Optional[list[dict[str, Any]]],
+) -> tuple[bool, str]:
+    if not recent_context:
+        return False, ""
+    for turn in reversed(recent_context):
+        if turn.get("role") != "assistant":
+            continue
+        meta = turn.get("meta") if isinstance(turn.get("meta"), dict) else {}
+        qt = str(meta.get("query_type") or "").strip().lower()
+        txt = str(turn.get("text") or "").strip()
+        if qt in _OPEN_QUESTION_QT_SET:
+            return True, qt
+        if meta.get("open_question") or "?" in txt:
+            eff_qt = qt if qt in VALID_QUERY_TYPES and qt != "none" else "advice"
+            return True, eff_qt
+        return False, ""
+    return False, ""
+
+
 def _match_deterministic_chat(clean_text: str) -> Optional[InboxParseResult]:
     """Быстрый разбор коротких приветствий и благодарностей без записи в дневник."""
     raw = (clean_text or "").strip()
     if not raw or len(raw) > 45:
         return None
-    norm = _NON_WORD_SPACE_RE.sub(" ", raw.lower()).strip()
-    norm = _MULTISPACE_RE.sub(" ", norm)
+    norm = _normalize_chat_phrase(raw)
     reply = _CHAT_REPLY_BY_PHRASE.get(norm)
+    if reply is None and _is_gratitude_chat(raw):
+        reply = "Пожалуйста! Если понадобится помощь — просто напиши или надиктуй."
     if reply is None:
         return None
     return InboxParseResult(
@@ -1901,15 +2680,58 @@ def _try_deterministic_intent(
     recent_context: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[InboxParseResult]:
     """Детерминированный роутинг приветствий, продолжений диалога и прямых вопросов."""
-    chat_res = _match_deterministic_chat(clean_text)
-    if chat_res is not None:
-        return chat_res
-
     raw = (clean_text or "").strip()
     if not raw:
         return None
 
+    if _is_gratitude_chat(raw):
+        chat_res = _match_deterministic_chat(raw)
+        if chat_res is not None:
+            return chat_res
+
     prev_qt = _latest_assistant_query_type(recent_context)
+    has_open_ctx, open_qt = _has_open_assistant_context(recent_context)
+    stripped_punct = _TRAILING_PUNCT_RE.sub("", raw).strip()
+    if prev_qt and _MORE_FOLLOWUP_RE.fullmatch(stripped_punct):
+        return InboxParseResult(
+            items=[],
+            used_llm=False,
+            intent="query",
+            query_type=prev_qt,
+            query_term="more",
+        )
+    if prev_qt == "food" and _FOOD_FILTER_FOLLOWUP_RE.fullmatch(stripped_punct):
+        return InboxParseResult(
+            items=[],
+            used_llm=False,
+            intent="query",
+            query_type="food",
+            query_term=stripped_punct,
+        )
+
+    if has_open_ctx and _is_affirmative_or_choice_followup(raw):
+        eff_qt = open_qt if open_qt in VALID_QUERY_TYPES and open_qt != "none" else "advice"
+        return InboxParseResult(
+            items=[],
+            used_llm=False,
+            intent="query",
+            query_type=eff_qt,
+            query_term=raw,
+        )
+
+    if has_open_ctx and _is_negative_followup(raw):
+        return InboxParseResult(
+            items=[],
+            used_llm=False,
+            intent="chat",
+            reply_text="Хорошо, не буду! Если понадобится что-то другое — напиши.",
+            query_type="none",
+        )
+
+    chat_res = _match_deterministic_chat(raw)
+    if chat_res is not None:
+        return chat_res
+
     is_food_query = bool(_QUERY_FOOD_RE.search(raw))
     is_cooking_q = bool(_COOKING_QUESTION_RE.search(raw))
     if not is_food_query and (
@@ -1928,24 +2750,6 @@ def _try_deterministic_intent(
 
     if len(_split_clauses(raw)) > 1:
         return None
-
-    stripped_punct = _TRAILING_PUNCT_RE.sub("", raw).strip()
-    if prev_qt and _MORE_FOLLOWUP_RE.fullmatch(stripped_punct):
-        return InboxParseResult(
-            items=[],
-            used_llm=False,
-            intent="query",
-            query_type=prev_qt,
-            query_term="more",
-        )
-    if prev_qt == "food" and _FOOD_FILTER_FOLLOWUP_RE.fullmatch(stripped_punct):
-        return InboxParseResult(
-            items=[],
-            used_llm=False,
-            intent="query",
-            query_type="food",
-            query_term=stripped_punct,
-        )
 
     if _QUERY_CULTURE_RE.search(raw):
         return InboxParseResult(items=[], used_llm=False, intent="query", query_type="culture")
@@ -2042,6 +2846,10 @@ _KIND_ALIASES = {
     "холодильник": "pantry_add",
     "кладовка": "pantry_add",
     "убрать из холодильника": "pantry_remove",
+    "срок годности": "pantry_expiry",
+    "профиль": "profile_update",
+    "активность": "profile_update",
+    "слот пульса": "pulse_slot_toggle",
     "рецепт": "recipe_add",
     "recipe": "recipe_add",
     "съел": "meal_log",
@@ -2265,6 +3073,31 @@ def validate_and_normalize_llm_items(
     return _dedupe_items(out)
 
 
+def _filter_already_applied_items(
+    items: list[ParsedInboxItem],
+    already_applied: Optional[Sequence[str]],
+) -> list[ParsedInboxItem]:
+    if not already_applied:
+        return items
+    applied_slots: set[str] = set()
+    for token in already_applied:
+        t = str(token or "").strip().lower()
+        if t.startswith("pulse_slot:") and "=" in t:
+            slot = t.split("pulse_slot:", 1)[1].split("=", 1)[0].strip()
+            if slot:
+                applied_slots.add(slot)
+    if not applied_slots:
+        return items
+    filtered: list[ParsedInboxItem] = []
+    for it in items:
+        if it.kind == "pulse_slot_toggle" and str(it.category or "").strip().lower() in applied_slots:
+            continue
+        if it.kind == "diary" and _extract_pulse_slot_toggle_items(it.source_quote or it.title):
+            continue
+        filtered.append(it)
+    return filtered
+
+
 async def analyze_inbox_text(
     raw_text: str,
     now_utc: datetime.datetime,
@@ -2272,16 +3105,22 @@ async def analyze_inbox_text(
     llm_client_instance: Optional[LLMClient] = None,
     recent_context: Optional[list[dict[str, Any]]] = None,
     user_context_block: str = "",
+    already_applied: Optional[Sequence[str]] = None,
+    food_vocab: Optional[Sequence[str]] = None,
 ) -> InboxParseResult:
     """Разобрать сообщение через настроенную LLM с отказоустойчивым fallback."""
     clean_text = (raw_text or "").strip()
     if not clean_text:
         return InboxParseResult(items=[], used_llm=False)
 
-    # Короткие приветствия и контекстные «А ещё?» обрабатываем мгновенно и без мусора в дневнике.
-    chat_hit = _match_deterministic_chat(clean_text)
-    if chat_hit is not None:
-        return chat_hit
+    if food_vocab:
+        clean_text, _ = normalize_text_with_vocab(clean_text, food_vocab)
+
+    # Благодарности и явные контекстные «А ещё?» обрабатываем мгновенно.
+    if _is_gratitude_chat(clean_text):
+        chat_hit = _match_deterministic_chat(clean_text)
+        if chat_hit is not None:
+            return chat_hit
 
     stripped_punct = _TRAILING_PUNCT_RE.sub("", clean_text).strip()
     prev_qt = _latest_assistant_query_type(recent_context)
@@ -2302,6 +3141,21 @@ async def analyze_inbox_text(
             query_term=stripped_punct,
         )
 
+    has_open_ctx, open_qt = _has_open_assistant_context(recent_context)
+    is_aff_or_choice = _is_affirmative_or_choice_followup(clean_text)
+    if has_open_ctx and _is_negative_followup(clean_text):
+        return InboxParseResult(
+            items=[],
+            used_llm=False,
+            intent="chat",
+            reply_text="Хорошо, не буду! Если понадобится что-то другое — напиши.",
+            query_type="none",
+        )
+    if not (has_open_ctx and is_aff_or_choice):
+        chat_hit = _match_deterministic_chat(clean_text)
+        if chat_hit is not None:
+            return chat_hit
+
     client = llm_client_instance or default_llm_client
     if client.is_configured():
         local_now = _to_local_now(now_utc, tz_str)
@@ -2311,6 +3165,11 @@ async def analyze_inbox_text(
             parts.append(user_context_block.strip())
         if ctx_block:
             parts.append(ctx_block)
+        if already_applied:
+            parts.append(
+                "Уже применено автоматически (не дублируй и НЕ сохраняй в diary): "
+                + ", ".join(str(x) for x in already_applied)
+            )
         parts.append(f"Сообщение:\n{clean_text}")
         user_prompt = "\n\n".join(parts)
         res = await client.complete_json(_INBOX_SYSTEM_PROMPT, user_prompt, temperature=0.1)
@@ -2325,8 +3184,22 @@ async def analyze_inbox_text(
                 now_utc=now_utc,
                 tz_str=tz_str,
             )
+            items = _filter_already_applied_items(items, already_applied)
             if query_type != "none" and intent == "capture" and not items:
                 intent = "query"
+            if (
+                has_open_ctx
+                and is_aff_or_choice
+                and (not items or all(it.kind == "diary" for it in items))
+            ):
+                if reply:
+                    intent = "chat"
+                    items = []
+                else:
+                    intent = "query"
+                    query_type = open_qt if open_qt in VALID_QUERY_TYPES and open_qt != "none" else "advice"
+                    query_term = clean_text
+                    items = []
             if (
                 query_type == "food"
                 and not _QUERY_FOOD_RE.search(clean_text)
@@ -2367,10 +3240,13 @@ async def analyze_inbox_text(
             llm_error = res.error or "llm_failed"
 
         offline = parse_inbox_offline(clean_text, now_utc, tz_str, recent_context=recent_context)
+        offline.items = _filter_already_applied_items(offline.items, already_applied)
         offline.llm_provider = res.provider
         offline.llm_model = res.model
         offline.llm_raw_json = res.text
         offline.llm_error = llm_error
         return offline
 
-    return parse_inbox_offline(clean_text, now_utc, tz_str, recent_context=recent_context)
+    offline = parse_inbox_offline(clean_text, now_utc, tz_str, recent_context=recent_context)
+    offline.items = _filter_already_applied_items(offline.items, already_applied)
+    return offline

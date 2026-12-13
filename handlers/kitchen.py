@@ -491,7 +491,9 @@ async def build_kitchen_home_payload(db, user: dict) -> Tuple[str, InlineKeyboar
         local_hour = 12
     slot = kitchen_ai.infer_meal_slot(local_hour)
 
+    await repo.archive_stale_meal_plans(db, int(user["id"]), local_date)
     planned_rows = rows_to_dicts(await repo.list_meal_plans_range(db, int(user["id"]), local_date, local_date))
+    planned_rows = await kitchen_ai.filter_meal_plan_rows_for_user(db, int(user["id"]), planned_rows)
     uncooked = [r for r in planned_rows if r.get("status") != "cooked" and r.get("recipe_id")]
     pick = next((r for r in uncooked if r.get("meal_slot") == slot), uncooked[0] if uncooked else None)
 
@@ -1140,11 +1142,12 @@ def _render_recipe_card_payload(
     adapted_id: Optional[str] = None,
     substitutions: Optional[List[Dict[str, Any]]] = None,
     viewer_user_id: Optional[int] = None,
+    local_today: Optional[str] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Сформировать текст и клавиатуру карточки рецепта (обычного или адаптированного под холодильник)."""
     rid = str(recipe.get("adapted_from_id") or recipe.get("id") or "")
     eff_servings = max(1, servings)
-    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=eff_servings)
+    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=eff_servings, local_today=local_today)
     text = _format_recipe_card_text(
         recipe,
         pantry,
@@ -1180,14 +1183,23 @@ async def view_recipe(callback: types.CallbackQuery, db):
         await callback.answer("Рецепт не найден", show_alert=True)
         return
 
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
     from services import inbox_service
 
     inbox_service.record_active_recipe_context(
-        int(user["id"]), recipe, kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings)
+        int(user["id"]),
+        recipe,
+        kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings, local_today=local_today),
     )
     text, kb = _render_recipe_card_payload(
-        recipe, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+        recipe,
+        pantry,
+        servings=servings,
+        category=category,
+        page=page,
+        viewer_user_id=int(user["id"]),
+        local_today=local_today,
     )
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
@@ -1340,9 +1352,10 @@ async def user_recipe_edit_cancel_cb(callback: types.CallbackQuery, state: FSMCo
         await safe_edit(callback.message, "Отменила.", reply_markup=None)
         await _safe_answer_callback(callback, "Отменено")
         return
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
     text, kb = _render_recipe_card_payload(
-        rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+        rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"]), local_today=local_today
     )
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     await _safe_answer_callback(callback, "Отменено")
@@ -1368,9 +1381,10 @@ async def user_recipe_edit_input_msg(message: types.Message, state: FSMContext, 
         await state.clear()
         rec = await kitchen_ai.get_recipe_for_user(db, user["id"], rid)
         if rec:
-            pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+            local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+            pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
             text, kb = _render_recipe_card_payload(
-                rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+                rec, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"]), local_today=local_today
             )
             await message.answer(text, reply_markup=kb, parse_mode="HTML")
         else:
@@ -1438,9 +1452,10 @@ async def user_recipe_edit_input_msg(message: types.Message, state: FSMContext, 
     if not updated:
         await message.answer("Не удалось обновить рецепт (возможно, нет прав автора).", reply_markup=kitchen_main_keyboard())
         return
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
     card_text, card_kb = _render_recipe_card_payload(
-        updated, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+        updated, pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"]), local_today=local_today
     )
     await message.answer(f"✅ Рецепт обновлён!\n\n{card_text}", reply_markup=card_kb, parse_mode="HTML")
 
@@ -1539,9 +1554,10 @@ async def adapt_recipe_cb(callback: types.CallbackQuery, db):
         return
 
     if res.get("already_complete"):
-        pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+        local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+        pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
         text, kb = _render_recipe_card_payload(
-            res["orig_recipe"], pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"])
+            res["orig_recipe"], pantry, servings=servings, category=category, page=page, viewer_user_id=int(user["id"]), local_today=local_today
         )
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         return
@@ -1600,13 +1616,16 @@ async def adapt_apply_cb(callback: types.CallbackQuery, db):
         await callback.answer("Адаптация устарела, подбери ещё раз в рецепте.", show_alert=True)
         return
 
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
     from services import inbox_service
 
     inbox_service.record_active_recipe_context(
         int(user["id"]),
         stored["adapted_recipe"],
-        kitchen_ai.match_recipe_to_pantry(stored["adapted_recipe"], pantry, servings=servings),
+        kitchen_ai.match_recipe_to_pantry(
+            stored["adapted_recipe"], pantry, servings=servings, local_today=local_today
+        ),
     )
     text, kb = _render_recipe_card_payload(
         stored["adapted_recipe"],
@@ -1616,6 +1635,7 @@ async def adapt_apply_cb(callback: types.CallbackQuery, db):
         page=page,
         adapted_id=aid,
         substitutions=stored.get("substitutions") or [],
+        local_today=local_today,
     )
     await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
     await callback.answer("Рецепт адаптирован под холодильник ✅")
@@ -1821,8 +1841,9 @@ async def add_recipe_missing_to_shop(callback: types.CallbackQuery, db):
         await callback.answer("Рецепт не найден", show_alert=True)
         return
 
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user["id"]))
-    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings)
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user["id"], local_today))
+    match = kitchen_ai.match_recipe_to_pantry(recipe, pantry, servings=servings, local_today=local_today)
     res = await kitchen_ai.add_missing_ingredients_to_shopping(db, user["id"], match["missing"], scope="household")
     added = res["added"]
     if added:
@@ -2120,7 +2141,8 @@ async def cook_check_ingredients(callback: types.CallbackQuery, state: FSMContex
         await callback.answer("Рецепт не найден", show_alert=True)
         return
     
-    pantry_rows = await repo.list_pantry_items(db, user["id"])
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    pantry_rows = await repo.list_active_fresh_pantry_items(db, user["id"], local_today)
     pantry = rows_to_dicts(pantry_rows)
     
     base = int(recipe.get("base_servings") or 1) or 1
@@ -2383,7 +2405,9 @@ async def _handle_mealplan_edit(
     end_date: str,
     days: int,
 ) -> None:
+    await repo.archive_stale_meal_plans(db, int(user["id"]), start_date)
     plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+    plan_rows = await kitchen_ai.filter_meal_plan_rows_for_user(db, int(user["id"]), plan_rows)
     planned = [r for r in plan_rows if r.get("status") != "cooked"]
     if not planned:
         await safe_edit(
@@ -2467,7 +2491,8 @@ async def _handle_mealplan_shop(
     days: int,
 ) -> Dict[str, Any]:
     plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
-    missing = await kitchen_ai.compute_meal_plan_missing_shopping(db, user, plan_rows)
+    plan_rows = await kitchen_ai.filter_meal_plan_rows_for_user(db, int(user["id"]), plan_rows)
+    missing = await kitchen_ai.compute_meal_plan_missing_shopping(db, user, plan_rows, local_today=start_date)
     res = await kitchen_ai.add_missing_ingredients_to_shopping(db, user["id"], missing, scope="household")
     added_cnt = len(res["added"])
     await _safe_answer_callback(
@@ -2489,6 +2514,7 @@ async def _handle_mealplan_export(
     include_active: bool,
 ) -> None:
     plan_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+    plan_rows = await kitchen_ai.filter_meal_plan_rows_for_user(db, int(user["id"]), plan_rows)
     if not plan_rows:
         plan_data = await kitchen_ai.get_meal_plan_view(db, user, days=days, auto_generate=True)
         plan_rows = list(plan_data.get("items") or [])
@@ -2593,6 +2619,7 @@ async def mealplan_callbacks(callback: types.CallbackQuery, db):
         )
     elif action == "gen":
         cur_rows = await repo.list_meal_plans_range(db, user["id"], start_date, end_date)
+        cur_rows = await kitchen_ai.filter_meal_plan_rows_for_user(db, int(user["id"]), cur_rows)
         excl = [str(r.get("recipe_id") or "") for r in cur_rows if r.get("recipe_id")]
         plan_data = await kitchen_ai.generate_meal_plan(db, user, days=days, exclude_ids=excl)
     elif action == "days":

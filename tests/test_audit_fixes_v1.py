@@ -368,7 +368,7 @@ class AuditFixesV1TestCase(unittest.IsolatedAsyncioTestCase):
         )
         ev_rows = [dict(r) for r in await repo.list_karma_events(self.db, self.uid, limit=5)]
         self.assertEqual(ev_rows[0]["local_date"], "2026-11-30")
-        self.assertEqual(ev_rows[0]["delta"], -10)
+        self.assertEqual(ev_rows[0]["delta"], -5)
         self.assertFalse(any("Отбой" in m["text"] and "пропущен" in m["text"] for m in bot.sent_messages))
 
         # 2) Anti-death-spiral cap: 2 ignored slots on 2026-11-30 -> 3rd goes to skipped without penalty
@@ -389,7 +389,7 @@ class AuditFixesV1TestCase(unittest.IsolatedAsyncioTestCase):
         after_d = await repo.get_pulse_checkin_by_id(self.db, d_chk["id"])
         self.assertEqual(after_d["status"], "skipped")
         state_now = await repo.get_or_create_karma_state(self.db, self.uid)
-        self.assertEqual(state_now["score"], 60)
+        self.assertEqual(state_now["score"], 65)
 
         # 3) Recovery bonus when score < 35 (+3 extra points, -2 debt)
         await repo.update_karma_state(self.db, self.uid, score=0, food_debt=8)
@@ -401,8 +401,8 @@ class AuditFixesV1TestCase(unittest.IsolatedAsyncioTestCase):
         c_res = await pulse_service.complete_checkin(
             self.db, await self._user(), w_chk["id"], now_utc=datetime.datetime(2026, 12, 1, 9, 40)
         )
-        self.assertEqual(c_res["karma"]["delta"], 6)
-        self.assertEqual(c_res["karma"]["score_after"], 6)
+        self.assertEqual(c_res["karma"]["delta"], 7)
+        self.assertEqual(c_res["karma"]["score_after"], 7)
         self.assertEqual(c_res["karma"]["state"]["food_debt"], 6)
 
         # 4) Wake deferred during busy calendar event
@@ -489,7 +489,7 @@ class AuditFixesV1TestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_10_scheduler_outbox_precheck_and_telemetry_privacy(self) -> None:
         sched = ReminderScheduler(_DummyBot(), self.db)
-        self.assertEqual(sched.scheduler._job_defaults.get("misfire_grace_time"), 120)
+        self.assertEqual(sched.scheduler._job_defaults.get("misfire_grace_time"), 300)
         with patch("db.database.independent_connection", side_effect=AssertionError("Must not open writer")):
             self.assertEqual(await sched._tick_desk_outbox(), 0)
 

@@ -250,6 +250,7 @@ _NUTRITION_DB: Dict[str, Tuple[float, float, float, float]] = {
     # Готовые блюда и напитки (средние ориентиры на 100 г / 100 мл)
     "суп": (58, 2.6, 2.0, 6.8),
     "борщ": (62, 2.6, 2.4, 7.2),
+    "плов": (165, 5.5, 5.0, 24.0),
     "салат": (98, 3.0, 6.5, 6.8),
     "пицца": (255, 10.5, 10.0, 30.0),
     "бургер": (260, 12.0, 13.0, 24.0),
@@ -301,6 +302,7 @@ _PIECE_WEIGHTS_G: Dict[str, float] = {
     "чеснок": 5.0,
     "суп": 320.0,
     "борщ": 320.0,
+    "плов": 250.0,
     "салат": 220.0,
     "пицца": 250.0,
     "бургер": 220.0,
@@ -365,7 +367,11 @@ _VAGUE_FILLING_RE = re.compile(r"(?iu)\bс(?:о)?\s+[а-яёa-z]{3,}")
 _VAGUE_COFFEE_BUN_RE = re.compile(r"(?iu)\bкофе\s+с\s+булоч")
 _VAGUE_COUNT_RE = re.compile(r"(?iu)\b(?:\d+\s*(?:шт|куск|блин|ролл|сырник)|два|две|три|пол)\b")
 _VAGUE_PANCAKE_RE = re.compile(r"(?iu)\b(?:блин[аы]|сырник[аи])\b")
-_VAGUE_CAFE_FOOD_RE = re.compile(r"(?iu)(?:съел|выпил|блин|бургер|суп|паст|овсян|греч)")
+_VAGUE_CAFE_FOOD_RE = re.compile(
+    r"(?iu)(?:съел|выпил|блин|бургер|суп|паст|овсян|греч|плов|нут|фасол|чечевиц|тофу|рис\b|"
+    r"творог|яичниц|омлет|каш[ауе]|котлет|рыб[ауы]|куриц|индейк|карто|макарон|спагетти|"
+    r"хумус|авокадо|банан|яблок|йогурт|сыр\b)"
+)
 _LABEL_TITLE_PREFIX_RE = re.compile(
     r"(?iu)^(?:этикетка|упаковка|съел[аи]?|доел[аи]?|выпил[аи]?|пью|ем)\s*[:,-]?\s*"
 )
@@ -390,13 +396,17 @@ _DRINK_PREFIX_RE = re.compile(
     r"(?iu)^(?:я\s+|только\s+что\s+|ещ[её]\s+)*"
     r"(?:запивал[аи]?\s+(?:это|всё|все)?|выпил[аи]?|попил[аи]?|пью|съел[аи]?)\s*"
 )
-_MEAL_PARTS_SPLIT_RE = re.compile(r"[,;\n]+|\s+\+\s+|\s+и\s+")
+_MEAL_PARTS_SPLIT_RE = re.compile(r"[,;\n]+|\.\s+|\s+\+\s+|\s+и\s+")
+_UNIT_DOT_NUM_RE = re.compile(r"(?iu)\b(кг|kg|г|гр|g|мл|ml|л|l|шт)\.\s*(\d)")
 _PROTEIN_INLINE_RE = re.compile(r"(?:б|белк[а-я]*|p)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
 _FAT_INLINE_RE = re.compile(r"(?:ж|жир[а-я]*|f)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
 _CARBS_INLINE_RE = re.compile(r"(?:у|углев[а-я]*|c)\s*[:=]?\s*(\d+(?:[.,]\d+)?)")
 _DIGITS_TAIL_RE = re.compile(r"\d+.*$")
 _PART_QTY_UNIT_RE = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|мл|ml|л|l|шт|стакан\w*|круж\w*|порц\w*)?"
+)
+_PART_QTY_UNIT_PRE_RE = re.compile(
+    r"(?iu)\b(кг|kg|г|гр|g|мл|ml|л|l|шт)\b\.?\s*(\d+(?:[.,]\d+)?)"
 )
 _SLOT_BREAKFAST_RE = re.compile(r"\b(?:breakfast|завтрак|позавтракал\w*|с\s+утра)\b")
 _SLOT_LUNCH_RE = re.compile(r"\b(?:lunch|обед|пообедал\w*)\b")
@@ -999,6 +1009,12 @@ _NON_CLARIFICATION_RE = re.compile(
     r"\bболею\b|\bвыходной\b|\bудал\w*\b|\bотмен\w*\b|\bподъ[её]м\w*\b)"
 )
 
+_HABITUAL_MEAL_RE = re.compile(
+    r"(?iu)(?:\b(?:как\s+всегда|как\s+обычно|как\s+вчера|вс[её]\s+как\s+обычно|"
+    r"я\s+так\s+всегда\s+ем|так\s+всегда\s+ем|всегда\s+так\s+ем|"
+    r"обычн\w+\s+порц\w*|стандартн\w+\s+порц\w*|мо[яю]\s+обычн\w+\s+порц\w*|по\s+умолчанию)\b)"
+)
+
 _VAGUE_MEAL_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"(?iu)\b(?:блин[аы]?|сырник[аи]?)\b"),
@@ -1027,6 +1043,17 @@ _VAGUE_MEAL_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def is_habitual_meal_reply(text: str) -> bool:
+    """Проверить, отвечает ли пользователь в духе 'я так всегда ем / обычная порция / как всегда'."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) > 140 or raw.endswith("?"):
+        return False
+    if _NON_CLARIFICATION_RE.search(raw):
+        return False
+    low = raw.casefold().replace("ё", "е")
+    return bool(_HABITUAL_MEAL_RE.search(low))
+
+
 def is_lazy_accept_reply(text: str) -> bool:
     """Проверить, отвечает ли пользователь в духе 'хз / похуй / запиши примерно'."""
     raw = str(text or "").strip().casefold().replace("ё", "е")
@@ -1041,6 +1068,13 @@ def is_lazy_accept_reply(text: str) -> bool:
         for tok in ("похуй", "пофиг", "на глаз", "примерно", "сам прикинь", "сама прикинь", "не знаю", "забей")
     ) and not _NON_CLARIFICATION_RE.search(norm):
         return True
+    if (
+        is_habitual_meal_reply(raw)
+        and not _CLAR_QTY_RE.search(raw)
+        and not _PER_100_MARKER_RE.search(raw)
+        and not _CLAR_DISH_DETAIL_RE.search(raw)
+    ):
+        return True
     return False
 
 
@@ -1054,10 +1088,11 @@ def is_meal_cancel_reply(text: str) -> bool:
     return norm in _MEAL_CANCEL_EXACT
 
 
-def looks_like_meal_clarification(text: str) -> bool:
-    """Отличить уточнение по прошлой еде (граммы, начинка, этикетка) от новой отдельной команды."""
+def looks_like_meal_clarification(text: str, *, pending_raw_text: str = "") -> bool:
+    """Отличить уточнение по прошлой еде (граммы, начинка, этикетка, привычная порция) от новой отдельной команды."""
+    _ = pending_raw_text
     raw = str(text or "").strip()
-    if not raw or len(raw) > 180:
+    if not raw:
         return False
     if is_meal_cancel_reply(raw):
         return False
@@ -1066,15 +1101,23 @@ def looks_like_meal_clarification(text: str) -> bool:
     if raw.endswith("?"):
         return False
     low = raw.casefold().replace("ё", "е")
-    if is_lazy_accept_reply(low):
+    has_qty_or_detail = bool(
+        _PER_100_MARKER_RE.search(low)
+        or _CLAR_QTY_RE.search(low)
+        or _CLAR_DISH_DETAIL_RE.search(low)
+    )
+    max_len = 320 if has_qty_or_detail else 180
+    if len(raw) > max_len:
+        return False
+    if is_lazy_accept_reply(low) or is_habitual_meal_reply(low):
         return True
     if _MEAL_SLOT_HEAD_RE.search(low):
         return False
     if _MEAL_ACTION_VERB_RE.search(low):
         return False
-    if _PER_100_MARKER_RE.search(low) or _CLAR_QTY_RE.search(low):
+    if has_qty_or_detail:
         return True
-    if _CLAR_MOD_HEAD_RE.search(low) or _CLAR_DISH_DETAIL_RE.search(low):
+    if _CLAR_MOD_HEAD_RE.search(low):
         return True
     return len(low.split()) <= 5 and not _CLAR_NON_FOOD_VERB_RE.search(low)
 
@@ -1087,11 +1130,13 @@ def _detect_vague_meal(clean_text: str) -> Optional[str]:
         return None
     if _PER_100_MARKER_RE.search(low) or _VAGUE_EXPLICIT_QTY_RE.search(low):
         return None
-    if is_lazy_accept_reply(low) or any(w in low for w in ("примерно", "на глаз", "около ")):
+    if is_lazy_accept_reply(low) or is_habitual_meal_reply(low) or any(w in low for w in ("примерно", "на глаз", "около ")):
         return None
     # Если уже есть уточнение начинки ("с ветчиной и сыром", "со сметаной", "с курицей") и размер/число или бренд с конкретным блюдом
     has_filling = bool(_VAGUE_FILLING_RE.search(low)) and not _VAGUE_COFFEE_BUN_RE.search(low)
     has_count = bool(_VAGUE_COUNT_RE.search(low))
+    matched_nkey = _match_nutrition_key(low)
+    has_concrete_dish_key = matched_nkey is not None and matched_nkey not in {"кофе", "чай", "вода", "кола", "лимонад"}
     for pat, question in _VAGUE_MEAL_PATTERNS:
         if pat.search(low):
             if pat.pattern.find("блин") >= 0 and (has_filling and (has_count or not _VAGUE_PANCAKE_RE.search(low))):
@@ -1100,7 +1145,7 @@ def _detect_vague_meal(clean_text: str) -> Optional[str]:
                 return None
             if pat.pattern.find("пицц") >= 0 and (has_filling and (has_count or "цел" not in low)):
                 return None
-            if pat.pattern.find("в\\s+кафе") >= 0 and (has_filling or _VAGUE_CAFE_FOOD_RE.search(low)):
+            if pat.pattern.find("в\\s+кафе") >= 0 and (has_filling or has_concrete_dish_key or _VAGUE_CAFE_FOOD_RE.search(low)):
                 continue
             return question
     return None
@@ -1402,7 +1447,8 @@ def _parse_meal_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[st
             "carbs_g": round(c, 1),
         }
 
-    parts = [p.strip() for p in _MEAL_PARTS_SPLIT_RE.split(text) if p.strip()]
+    work_text = _UNIT_DOT_NUM_RE.sub(r"\1 \2", text)
+    parts = [p.strip() for p in _MEAL_PARTS_SPLIT_RE.split(work_text) if p.strip()]
     total_k, total_p, total_f, total_c = 0.0, 0.0, 0.0, 0.0
     matched_any = False
     for part in parts:
@@ -1410,10 +1456,19 @@ def _parse_meal_offline(raw_text: str, title_hint: str = "") -> Optional[Dict[st
         if key is None:
             continue
         qty_m = _PART_QTY_UNIT_RE.search(part.lower())
-        qty = float(qty_m.group(1).replace(",", ".")) if qty_m and qty_m.group(1) else 1.0
-        unit = (qty_m.group(2) or "шт") if qty_m else "шт"
-        if qty_m and qty >= 15 and not qty_m.group(2):
-            unit = "г"
+        pre_m = _PART_QTY_UNIT_PRE_RE.search(part.lower())
+        if qty_m and qty_m.group(2):
+            qty = float(qty_m.group(1).replace(",", "."))
+            unit = qty_m.group(2)
+        elif pre_m:
+            unit = pre_m.group(1)
+            qty = float(pre_m.group(2).replace(",", "."))
+        elif qty_m and qty_m.group(1):
+            qty = float(qty_m.group(1).replace(",", "."))
+            unit = "г" if qty >= 15 else "шт"
+        else:
+            qty = 1.0
+            unit = "шт"
         grams = _ingredient_grams(part, qty, unit)
         k100, p100, f100, c100 = _NUTRITION_DB[key]
         matched_any = True
@@ -1590,6 +1645,159 @@ async def _try_fast_zero_or_label_meal(
     return None
 
 
+_RU_CASE_SUFFIXES = (
+    "иями", "ями", "ами", "ого", "ему", "ыми", "ими",
+    "ой", "ей", "ий", "ый", "ом", "ем", "ам", "ям", "ах", "ях",
+    "ую", "юю", "ая", "яя", "ою", "ею", "ов", "ев",
+    "а", "я", "у", "ю", "е", "о", "ы", "и",
+)
+_PHONETIC_WORD_RE = re.compile(r"[a-zа-яё]+", re.IGNORECASE)
+_VOCAB_MODIFIER_SKIP = {
+    "консервированный", "консервированная", "консервированное", "консервированные",
+    "свежий", "свежая", "свежее", "свежие", "молодой", "молодая", "молодые",
+    "белый", "белая", "белое", "белые", "красный", "красная", "красное", "красные",
+    "черный", "черная", "черное", "черные", "зеленый", "зеленая", "зеленое",
+    "классический", "классическая", "классическое", "мини", "сухой", "сухая", "сухое",
+    "вареный", "вареная", "жареный", "жареная", "тушеный", "тушеная",
+    "лайт", "light", "без", "сахара", "вкусвилл", "самокат", "перекресток",
+    "шеф", "green", "meat", "nemoloko", "напиток", "филе", "фарш", "паста",
+}
+_PHONETIC_STOPWORDS = {
+    "один", "одна", "одно", "одну", "два", "две", "три", "четыре", "пять", "шесть",
+    "семь", "восемь", "девять", "десять", "пара", "пару", "половина", "половину",
+    "грамм", "грамма", "граммов", "килограмм", "литр", "литра", "литров", "штук", "штуки",
+    "порция", "порции", "порцию", "ложка", "ложки", "ложек", "стакан", "стакана", "кусок", "куска",
+    "завтрак", "обед", "ужин", "перекус", "полдник",
+    "позавтракал", "позавтракала", "пообедал", "пообедала", "поужинал", "поужинала",
+    "перекусил", "перекусила", "закусил", "закусила", "съел", "съела", "поел", "поела",
+    "выпил", "выпила", "доел", "доела", "запил", "запила", "запивал", "запивала",
+    "вчера", "позавчера", "сегодня", "утром", "днем", "вечером", "ночью",
+    "всегда", "обычно", "обычная", "обычное", "обычный", "обычную", "стандартная",
+    "примерно", "около", "почти", "более", "менее", "очень", "много", "мало",
+    "дома", "кафе", "ресторане", "столовой", "работе",
+    "пловом", "плов", "супом", "кашей", "салатом", "бульоном", "соусом", "гарниром",
+    "маслом", "сахаром", "молоком", "сливками", "сметаной", "сыром", "хлебом", "хлеба", "сыров",
+    "мясом", "рыбой", "курицей", "яйцом", "яйцами", "овощами", "фруктами", "водой", "чаем", "кофе",
+    "если", "когда", "потом", "после", "перед", "меня", "тебя", "себя", "него", "нее",
+    "было", "будет", "были", "есть", "нету", "можно", "нужно", "надо", "хочу", "буду",
+    "стал", "стала", "словом", "делом", "разом", "такой", "такая", "такое", "такую",
+    "этот", "этого", "этой", "этим", "этих", "который", "которая", "которые", "которого",
+    "вкусный", "вкусная", "вкусное", "горячий", "холодный", "целый", "целая",
+    "большой", "большая", "маленький", "маленькая", "средний", "средняя",
+    "сладкий", "соленый", "острый", "самокат", "вкусвилл", "перекресток", "яндекс", "теремок", "теремке",
+}
+
+
+def _split_ru_case_stem(word: str) -> Tuple[str, str]:
+    w = str(word or "").casefold().replace("ё", "е")
+    for suf in _RU_CASE_SUFFIXES:
+        if w.endswith(suf) and (len(w) - len(suf)) >= 3:
+            return w[: -len(suf)], suf
+    return w, ""
+
+
+def _bounded_edit_distance(a: str, b: str, *, max_dist: int = 2) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        row_min = i
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            val = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            cur.append(val)
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = cur
+    return prev[-1]
+
+
+def _normalize_meal_text_with_vocab(
+    text: str,
+    *,
+    pantry_names: Optional[List[str]] = None,
+    recipe_names: Optional[List[str]] = None,
+) -> Tuple[str, List[Tuple[str, str]]]:
+    """Исправить вероятные фонетические опечатки STT (например, 'мута' -> 'нута') по словарю холодильника и рецептов."""
+    raw = str(text or "")
+    terms = [str(x or "").strip() for x in (list(pantry_names or []) + list(recipe_names or [])) if str(x or "").strip()]
+    if not raw or not terms:
+        return raw, []
+
+    vocab: List[Tuple[str, str]] = []
+    seen_stems: set[str] = set()
+    for term in terms:
+        low_term = term.casefold().replace("ё", "е")
+        for tok in _PHONETIC_WORD_RE.findall(low_term):
+            if len(tok) < 3 or tok in _VOCAB_MODIFIER_SKIP or tok in _PHONETIC_STOPWORDS:
+                continue
+            stem, _ = _split_ru_case_stem(tok)
+            if len(stem) >= 3 and stem not in seen_stems:
+                seen_stems.add(stem)
+                vocab.append((tok, stem))
+    if not vocab:
+        return raw, []
+
+    fixes: List[Tuple[str, str]] = []
+    out_parts: List[str] = []
+    last_idx = 0
+    for m in _PHONETIC_WORD_RE.finditer(raw):
+        orig_tok = m.group(0)
+        low_tok = orig_tok.casefold().replace("ё", "е")
+        out_parts.append(raw[last_idx : m.start()])
+        last_idx = m.end()
+
+        if len(low_tok) < 4 or low_tok in _PHONETIC_STOPWORDS or _match_nutrition_key(low_tok) is not None:
+            out_parts.append(orig_tok)
+            continue
+
+        tok_stem, tok_suf = _split_ru_case_stem(low_tok)
+        if tok_stem in seen_stems or _match_nutrition_key(tok_stem) is not None:
+            out_parts.append(orig_tok)
+            continue
+
+        best_rep: Optional[str] = None
+        best_dist = 99
+        for vt, vt_stem in vocab:
+            if tok_stem == vt_stem or low_tok == vt:
+                best_rep = None
+                break
+            max_d = 1 if max(len(tok_stem), len(vt_stem)) <= 6 else 2
+            d_stem = _bounded_edit_distance(tok_stem, vt_stem, max_dist=max_d)
+            d_full = _bounded_edit_distance(low_tok, vt, max_dist=max_d)
+            d = min(d_stem, d_full)
+            if d > max_d:
+                continue
+            if len(set(tok_stem) & set(vt_stem)) < 2:
+                continue
+            if d < best_dist:
+                best_dist = d
+                if d_full <= d_stem and not tok_suf:
+                    best_rep = vt
+                elif vt.endswith(tok_suf) and tok_suf:
+                    best_rep = vt_stem + tok_suf
+                elif tok_suf and len(vt_stem) <= 5:
+                    best_rep = vt_stem + tok_suf
+                else:
+                    best_rep = vt_stem + tok_suf if tok_suf else vt
+
+        if best_rep and best_rep != low_tok:
+            rep = best_rep[:1].upper() + best_rep[1:] if orig_tok[:1].isupper() else best_rep
+            fixes.append((orig_tok, rep))
+            out_parts.append(rep)
+        else:
+            out_parts.append(orig_tok)
+
+    out_parts.append(raw[last_idx:])
+    return "".join(out_parts), fixes
+
+
 async def _resolve_meal_with_llm_or_web(
     *,
     clean_text: str,
@@ -1600,6 +1808,9 @@ async def _resolve_meal_with_llm_or_web(
     allow_clarification: bool,
     allow_web_lookup: bool,
     web_lookup_fn: Optional[nutrition_web.SearchFn],
+    pantry_names: Optional[List[str]] = None,
+    recipe_names: Optional[List[str]] = None,
+    phonetic_fixes: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     allow_net_now = bool(
         allow_web_lookup
@@ -1647,8 +1858,8 @@ async def _resolve_meal_with_llm_or_web(
 
     if client.is_configured():
         llm_prompt = f"Оцени КБЖУ съеденного:\n{clean_text}"
+        ctx_lines: List[str] = []
         if db is not None and user_id is not None:
-            ctx_lines: List[str] = []
             try:
                 wellness = await repo.get_wellness(db, int(user_id)) or {}
                 meal_profile = str(wellness.get("meal_profile") or "").strip().lower()
@@ -1679,8 +1890,17 @@ async def _resolve_meal_with_llm_or_web(
                             )
             except Exception:
                 pass
-            if ctx_lines:
-                llm_prompt += "\n\nКонтекст:\n" + "\n".join(ctx_lines)
+        if pantry_names:
+            ctx_lines.append("Продукты в холодильнике пользователя: " + ", ".join(pantry_names[:20]))
+        if recipe_names:
+            ctx_lines.append("Личные рецепты пользователя: " + ", ".join(recipe_names[:12]))
+        if phonetic_fixes:
+            ctx_lines.append(
+                "Учтены вероятные опечатки STT по словарю кухни: "
+                + ", ".join(f"{src} -> {dst}" for src, dst in phonetic_fixes)
+            )
+        if ctx_lines:
+            llm_prompt += "\n\nКонтекст:\n" + "\n".join(ctx_lines)
 
         res = await client.complete_json(
             _MEAL_PARSE_PROMPT, llm_prompt, temperature=0.1, max_tokens=550
@@ -1721,6 +1941,8 @@ async def parse_meal_input(
     web_lookup_fn: Optional[nutrition_web.SearchFn] = None,
     title_hint: str = "",
     meal_slot_hint: str = "",
+    pantry_names: Optional[List[str]] = None,
+    recipe_names: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Распознать приём пищи (КБЖУ) по фото тарелки/этикетки, тексту, этикетке или меню в сети."""
     client = llm_client_instance or default_llm_client
@@ -1741,9 +1963,46 @@ async def parse_meal_input(
     if not clean_text:
         return {"ok": False, "error": "empty_input"}
 
+    eff_pantry_names = list(pantry_names) if pantry_names is not None else []
+    eff_recipe_names = list(recipe_names) if recipe_names is not None else []
+    if db is not None and user_id is not None:
+        if pantry_names is None:
+            try:
+                p_rows = await repo.list_active_fresh_pantry_items(db, int(user_id))
+                eff_pantry_names = [
+                    str(dict(r).get("name") or "").strip()
+                    for r in p_rows
+                    if dict(r).get("name")
+                ][:30]
+            except Exception:
+                eff_pantry_names = []
+        if recipe_names is None:
+            try:
+                r_rows = await repo.list_user_recipes(db, int(user_id), limit=20)
+                eff_recipe_names = [
+                    str(r.get("title") or "").strip()
+                    for r in r_rows
+                    if r.get("title")
+                ][:20]
+            except Exception:
+                eff_recipe_names = []
+
+    norm_text, phonetic_fixes = _normalize_meal_text_with_vocab(
+        clean_text,
+        pantry_names=eff_pantry_names,
+        recipe_names=eff_recipe_names,
+    )
+    eff_title_hint = title_hint
+    if title_hint and (eff_pantry_names or eff_recipe_names):
+        eff_title_hint, _ = _normalize_meal_text_with_vocab(
+            title_hint,
+            pantry_names=eff_pantry_names,
+            recipe_names=eff_recipe_names,
+        )
+
     fast_hit = await _try_fast_zero_or_label_meal(
-        clean_text=clean_text,
-        title_hint=title_hint,
+        clean_text=norm_text,
+        title_hint=eff_title_hint,
         inferred_slot=inferred_slot,
         db=db,
         user_id=user_id,
@@ -1752,7 +2011,7 @@ async def parse_meal_input(
         return fast_hit
 
     resolved, vague_q = await _resolve_meal_with_llm_or_web(
-        clean_text=clean_text,
+        clean_text=norm_text,
         inferred_slot=inferred_slot,
         client=client,
         db=db,
@@ -1760,14 +2019,20 @@ async def parse_meal_input(
         allow_clarification=allow_clarification,
         allow_web_lookup=allow_web_lookup,
         web_lookup_fn=web_lookup_fn,
+        pantry_names=eff_pantry_names,
+        recipe_names=eff_recipe_names,
+        phonetic_fixes=phonetic_fixes,
     )
     if resolved is not None:
+        if phonetic_fixes:
+            resolved["normalized_text"] = norm_text
+            resolved["phonetic_fixes"] = phonetic_fixes
         return resolved
 
-    offline = _parse_meal_offline(clean_text, title_hint=title_hint)
+    offline = _parse_meal_offline(norm_text, title_hint=eff_title_hint)
     if not offline:
         return {"ok": False, "error": "no_meal_found"}
-    return {
+    out = {
         "ok": True,
         "used_llm": False,
         "needs_clarification": bool(vague_q),
@@ -1775,6 +2040,10 @@ async def parse_meal_input(
         **offline,
         "meal_slot": inferred_slot,
     }
+    if phonetic_fixes:
+        out["normalized_text"] = norm_text
+        out["phonetic_fixes"] = phonetic_fixes
+    return out
 
 
 def _mins_until_sleep_for_user(user: Dict[str, Any], now: datetime.datetime) -> int:
@@ -1951,7 +2220,8 @@ async def evaluate_meal_check(
     else:
         verdict = "over"
 
-    pantry_rows = await repo.list_pantry_items(db, int(user["id"]))
+    local_today = local_date_str(now, str(user.get("timezone") or "UTC"))
+    pantry_rows = await repo.list_active_fresh_pantry_items(db, int(user["id"]), local_today)
     pantry_names = [str(dict(r).get("name") or "") for r in pantry_rows if dict(r).get("name")][:10]
     half_kcal = max(10, int(round(d_kcal * 0.5)))
 

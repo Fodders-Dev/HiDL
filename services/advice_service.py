@@ -6,14 +6,60 @@ import datetime
 import html
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from llm_client import LLMClient, client as default_llm_client
-from services import coach_knowledge, context_builder
+from services import coach_knowledge, context_builder, pulse_service
+from utils.profile import TOGGLEABLE_PULSE_SLOTS, get_disabled_pulse_slots, is_module_enabled, is_student_mode
+from utils.rows import rows_to_dicts
+from utils.time import local_date_str, utc_now
 
 ADVICE_PATH = Path(__file__).resolve().parents[1] / "data" / "knowledge" / "situational_advice.json"
 _CACHE: List[Dict[str, Any]] = []
+
+_BUILTIN_PROACTIVE_CARDS: List[Dict[str, Any]] = [
+    {
+        "id": "expired_pantry_1",
+        "situation": "expired_pantry",
+        "title": "Ревизия просрочки в холодильнике",
+        "advice": (
+            "В холодильнике накопились продукты с истёкшим сроком — они сбивают подбор блюд и создают фоновый беспорядок."
+        ),
+        "micro_step": "Открой Холодильник → «🧹 Просрочка» и за 1 минуту убери всё, что уже испортилось.",
+        "tone_variants": {
+            "warm": "Продукты портятся у всех — спокойно освободим полку за минуту без чувства вины.",
+            "firm": "Хватит держать просрочку в холодильнике: проверь сроки и выкинь испорченное прямо сейчас.",
+        },
+    },
+    {
+        "id": "stale_meal_plan_1",
+        "situation": "stale_meal_plan",
+        "title": "Пора обновить меню на дни",
+        "advice": (
+            "Прошлое меню уже осталось позади — когда нет свежего плана на пару дней вперёд, вечером труднее выбрать еду без лишних трат."
+        ),
+        "micro_step": "Нажми «🍽 Меню на 3 дня» и собери простой план из свежих продуктов дома.",
+        "tone_variants": {
+            "warm": "Пара минут на простое меню на 2–3 дня вперёд сразу снимет вечерний вопрос «что поесть».",
+            "firm": "Старое меню уже неактуально. Обнови план на ближайшие 3 дня, чтобы не срываться на случайные доставки.",
+        },
+    },
+    {
+        "id": "ignored_pulse_slot_1",
+        "situation": "ignored_pulse_slot",
+        "title": "Слот Пульса не попадает в твой график",
+        "advice": (
+            "Один из слотов Пульса стабильно пропускается в последние дни — похоже, он не подходит под твой ритм и только создаёт лишний шум."
+        ),
+        "micro_step": "Отключи неподходящий слот в «🌙 Сон → ⚙️ Слоты дня» или напиши мне в чат (например: «не обедаю»).",
+        "tone_variants": {
+            "warm": "Пульс должен помогать, а не дёргать впустую — смело отключи слот, который тебе не нужен.",
+            "firm": "Не копи пустые пропуски: либо перенеси время слота под себя, либо отключи его прямо сейчас.",
+        },
+    },
+]
 
 
 def load_situational_advice() -> List[Dict[str, Any]]:
@@ -28,6 +74,92 @@ def load_situational_advice() -> List[Dict[str, Any]]:
     except Exception:
         _CACHE = []
     return _CACHE
+
+
+def _count_expired_pantry(snapshot: Dict[str, Any]) -> int:
+    if snapshot.get("expired_pantry_count") is not None:
+        try:
+            return max(0, int(snapshot.get("expired_pantry_count") or 0))
+        except Exception:
+            pass
+    explicit_items = snapshot.get("expired_pantry_items")
+    if isinstance(explicit_items, list):
+        return len(explicit_items)
+    local_date = str(snapshot.get("local_date") or "").strip()[:10]
+    if not local_date:
+        return 0
+    cnt = 0
+    for item in snapshot.get("pantry_items") or []:
+        exp = str(item.get("expires_at") or "").strip()[:10]
+        if exp and len(exp) == 10 and exp < local_date:
+            cnt += 1
+    return cnt
+
+
+def _has_stale_meal_plan(snapshot: Dict[str, Any]) -> bool:
+    if snapshot.get("stale_meal_plan"):
+        return True
+    if snapshot.get("meal_plan_today"):
+        return False
+    local_date = str(snapshot.get("local_date") or "").strip()[:10]
+    if not local_date:
+        return False
+    latest = str(
+        snapshot.get("latest_meal_plan_date") or snapshot.get("last_meal_plan_date") or ""
+    ).strip()[:10]
+    if latest and len(latest) == 10 and latest < local_date:
+        return True
+    plans = snapshot.get("meal_plans")
+    if isinstance(plans, list) and plans:
+        dates = [
+            str(m.get("plan_date") or "").strip()[:10]
+            for m in plans
+            if isinstance(m, dict)
+            and m.get("plan_date")
+            and str(m.get("status") or "planned") in {"planned", "expired"}
+        ]
+        if dates and max(dates) < local_date:
+            return True
+    return False
+
+
+def _extract_ignored_pulse_slot(snapshot: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    student = bool(snapshot.get("student_mode"))
+    food_slots = {"breakfast", "lunch", "dinner"}
+
+    def _allowed(sk: str) -> bool:
+        k = str(sk or "").strip().lower()
+        if not k or k not in TOGGLEABLE_PULSE_SLOTS:
+            return False
+        if student and k in food_slots:
+            return False
+        return True
+
+    direct = str(snapshot.get("most_ignored_slot") or "").strip().lower()
+    if _allowed(direct):
+        cnt = int(snapshot.get("most_ignored_count") or 3)
+        if cnt >= 3:
+            return direct, cnt
+
+    for key in ("ignored_pulse_slots", "repeated_ignored_slots", "pulse_slot_misses"):
+        val = snapshot.get(key)
+        if isinstance(val, dict):
+            best_slot = None
+            best_cnt = 0
+            for sk, raw_cnt in val.items():
+                if not _allowed(str(sk)):
+                    continue
+                c = int(raw_cnt or 0)
+                if c >= 3 and c > best_cnt:
+                    best_slot = str(sk).strip().lower()
+                    best_cnt = c
+            if best_slot:
+                return best_slot, best_cnt
+        elif isinstance(val, (list, tuple, set)):
+            for sk in val:
+                if _allowed(str(sk)):
+                    return str(sk).strip().lower(), 3
+    return None
 
 
 def detect_situations(snapshot: Dict[str, Any], user_text: str = "") -> List[str]:
@@ -45,6 +177,10 @@ def detect_situations(snapshot: Dict[str, Any], user_text: str = "") -> List[str
         add("sleep_debt")
     if any(k in txt for k in ("проснуть", "не могу встать", "будильник", "сонный")):
         add("cant_wake_up")
+    if any(k in txt for k in ("просроч", "испортил", "тухл", "ревизи")):
+        add("expired_pantry")
+    if any(k in txt for k in ("старое меню", "обновить меню", "меню устарел")):
+        add("stale_meal_plan")
     if any(k in txt for k in ("не ел", "голод", "хочу есть", "поесть", "завтрак", "обед", "ужин")):
         add("skipped_meal")
     if any(k in txt for k in ("готовить", "готовка", "нечего есть", "холодильник пуст")):
@@ -71,6 +207,11 @@ def detect_situations(snapshot: Dict[str, Any], user_text: str = "") -> List[str
     patterns = set(snapshot.get("patterns") or [])
     pantry_count = len(snapshot.get("pantry_items") or [])
     pending_count = len(snapshot.get("pending_tasks") or [])
+    student = bool(snapshot.get("student_mode"))
+    mod_kitchen = bool(snapshot.get("mod_kitchen", True))
+    expired_count = _count_expired_pantry(snapshot) if (not student and mod_kitchen) else 0
+    stale_menu = _has_stale_meal_plan(snapshot) if (not student and mod_kitchen) else False
+    ignored_slot_info = _extract_ignored_pulse_slot(snapshot)
 
     if mins_to_sleep <= 0 or hour >= 23 or hour < 4 or snapshot.get("sleep_confirmed"):
         add("late_night")
@@ -84,7 +225,7 @@ def detect_situations(snapshot: Dict[str, Any], user_text: str = "") -> List[str
         add("morning_start")
     if (hour >= 14 and slot_st.get("lunch") not in {"done"}) or int(state.get("food_debt") or 0) >= 2:
         add("skipped_meal")
-    if pantry_count <= 1:
+    if pantry_count <= 1 and expired_count == 0:
         add("empty_fridge")
     if pending_count >= 4:
         add("overwhelmed_tasks")
@@ -93,7 +234,13 @@ def detect_situations(snapshot: Dict[str, Any], user_text: str = "") -> List[str
         add("low_karma")
     elif score < 50:
         add("low_karma")
-    elif score >= 80:
+    if expired_count > 3:
+        add("expired_pantry")
+    if stale_menu:
+        add("stale_meal_plan")
+    if ignored_slot_info is not None:
+        add("ignored_pulse_slot")
+    if score >= 80:
         add("high_streak")
     if 14 <= hour <= 17:
         add("afternoon_slump")
@@ -119,7 +266,7 @@ def pick_situational_advice(
     exclude_ids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """Подобрать карточку совета под приоритетную ситуацию и текущий режим кармы."""
-    cards = load_situational_advice()
+    cards = [*load_situational_advice(), *_BUILTIN_PROACTIVE_CARDS]
     if not cards:
         return {
             "id": "fallback",
@@ -146,10 +293,100 @@ def pick_situational_advice(
         chosen = fresh[0] if fresh else cards[0]
 
     out = dict(chosen)
+    if out.get("situation") == "expired_pantry":
+        exp_cnt = _count_expired_pantry(snapshot)
+        if exp_cnt > 0:
+            out["advice"] = (
+                f"В холодильнике уже {exp_cnt} поз. с истёкшим сроком — они сбивают подбор блюд и меню. "
+                "Лучше спокойно разобрать их сейчас за минуту."
+            )
+    elif out.get("situation") == "ignored_pulse_slot":
+        slot_info = _extract_ignored_pulse_slot(snapshot)
+        if slot_info is not None:
+            sk, miss_cnt = slot_info
+            slot_title = pulse_service.SLOT_TITLES.get(sk, sk)
+            out["title"] = f"Слот «{slot_title}» часто пропускается"
+            out["advice"] = (
+                f"За последние 7 дней слот «{slot_title}» пропущен {miss_cnt} раз — "
+                "похоже, он не подходит под твой график и только создаёт лишний шум."
+            )
+            out["micro_step"] = (
+                f"Отключи слот «{slot_title}» в «🌙 Сон → ⚙️ Слоты дня» или напиши мне в чат."
+            )
+
     variants = out.get("tone_variants") or {}
     out["selected_tone_text"] = str(variants.get(tone_key) or variants.get("warm") or "")
     out["tone_variant_key"] = tone_key
     return out
+
+
+async def _enrich_snapshot_proactive_signals(
+    db,
+    user: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> None:
+    """Дополнить снимок дня сигналами просрочки холодильника, старого меню и пропусков Пульса."""
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = now_utc or utc_now()
+    local_today = str(snapshot.get("local_date") or local_date_str(now, tz))
+    student = bool(snapshot.get("student_mode") or is_student_mode(user))
+    mod_kitchen = bool(snapshot.get("mod_kitchen", is_module_enabled(user, "kitchen")))
+
+    if "expired_pantry_count" not in snapshot:
+        snapshot["expired_pantry_count"] = _count_expired_pantry(snapshot) if (not student and mod_kitchen) else 0
+
+    if not student and mod_kitchen and "latest_meal_plan_date" not in snapshot and not snapshot.get("meal_plan_today"):
+        try:
+            cur_mp = await db.execute(
+                """
+                SELECT MAX(plan_date) AS max_d
+                FROM meal_plans
+                WHERE user_id = ? AND status IN ('planned', 'expired')
+                """,
+                (uid,),
+            )
+            row_mp = await cur_mp.fetchone()
+            max_d = str(row_mp["max_d"] or "").strip()[:10] if row_mp else ""
+            if max_d:
+                snapshot["latest_meal_plan_date"] = max_d
+        except Exception:
+            pass
+
+    if "ignored_pulse_slots" not in snapshot and "most_ignored_slot" not in snapshot:
+        try:
+            d_today = datetime.date.fromisoformat(local_today)
+            since_7d = (d_today - datetime.timedelta(days=6)).isoformat()
+            cur_chk = await db.execute(
+                """
+                SELECT slot_key, status
+                FROM pulse_checkins
+                WHERE user_id = ? AND local_date >= ? AND local_date <= ?
+                """,
+                (uid, since_7d, local_today),
+            )
+            chk_rows = rows_to_dicts(await cur_chk.fetchall())
+            disabled = get_disabled_pulse_slots(user)
+            food_slots = {"breakfast", "lunch", "dinner"}
+            miss_counts: Counter[str] = Counter()
+            for r in chk_rows:
+                sk = str(r.get("slot_key") or "").strip().lower()
+                if not sk or sk not in TOGGLEABLE_PULSE_SLOTS or sk in disabled:
+                    continue
+                if student and sk in food_slots:
+                    continue
+                if str(r.get("status") or "") in {"ignored", "skipped"}:
+                    miss_counts[sk] += 1
+            repeated = {sk: cnt for sk, cnt in miss_counts.items() if cnt >= 3}
+            snapshot["ignored_pulse_slots"] = repeated
+            if repeated:
+                top_slot, top_cnt = max(repeated.items(), key=lambda pair: pair[1])
+                snapshot["most_ignored_slot"] = top_slot
+                snapshot["most_ignored_count"] = top_cnt
+        except Exception:
+            pass
 
 
 def format_advice_card_html(snapshot: Dict[str, Any], card: Dict[str, Any]) -> str:
@@ -202,6 +439,7 @@ async def build_situational_advice_reply(
 ) -> Tuple[str, Dict[str, Any]]:
     """Сформировать живой ситуативный совет (LLM с контекстом дня или чёткая карточка)."""
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now_utc)
+    await _enrich_snapshot_proactive_signals(db, user, snapshot, now_utc=now_utc)
     card = pick_situational_advice(snapshot, user_text, exclude_ids=exclude_ids)
 
     clean_req = (user_text or "").strip()
@@ -215,6 +453,26 @@ async def build_situational_advice_reply(
     client = llm_client_instance or default_llm_client
     if is_rich_user_question and client.is_configured():
         ctx_block = context_builder.format_context_for_llm(snapshot)
+        proactive_notes: List[str] = []
+        exp_cnt = int(snapshot.get("expired_pantry_count") or 0)
+        if exp_cnt > 3:
+            proactive_notes.append(f"В холодильнике накопилась просрочка: {exp_cnt} поз.")
+        if _has_stale_meal_plan(snapshot):
+            proactive_notes.append(
+                f"Последнее запланированное меню устарело ({snapshot.get('latest_meal_plan_date')})."
+            )
+        slot_info = _extract_ignored_pulse_slot(snapshot)
+        if slot_info is not None:
+            sk, miss_cnt = slot_info
+            slot_title = pulse_service.SLOT_TITLES.get(sk, sk)
+            proactive_notes.append(
+                f"Слот Пульса «{slot_title}» пропущен {miss_cnt} раз за 7 дней (можно предложить отключить)."
+            )
+        proactive_block = (
+            "Дополнительные сигналы среды:\n- " + "\n- ".join(proactive_notes) + "\n\n"
+            if proactive_notes
+            else ""
+        )
         principles = coach_knowledge.select_coach_principles(snapshot, clean_req, limit=2)
         coach_block = coach_knowledge.format_coach_knowledge_for_llm(principles)
         sys_prompt = (
@@ -236,6 +494,7 @@ async def build_situational_advice_reply(
         hist_block = ("Недавний диалог:\n" + "\n".join(hist_lines) + "\n\n") if hist_lines else ""
         usr_prompt = (
             f"{ctx_block}\n\n"
+            + proactive_block
             + (f"{coach_block}\n\n" if coach_block else "")
             + hist_block
             + (f"Сообщение, на которое отвечает пользователь:\n{reply_ctx_clean}\n\n" if reply_ctx_clean else "")

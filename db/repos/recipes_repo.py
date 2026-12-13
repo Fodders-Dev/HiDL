@@ -83,6 +83,47 @@ async def upsert_meal_plan_slot(
     return _decode_meal_plan_row(row) if row else {}
 
 
+async def archive_stale_meal_plans(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    before_date: str,
+    *,
+    household_id: Optional[int] = None,
+) -> int:
+    """Перевести просроченные незакрытые слоты меню (plan_date < before_date) в status='expired'."""
+    eff_before = str(before_date or "").strip()[:10]
+    if not eff_before:
+        return 0
+    now = utc_now_str()
+    eff_hid = int(household_id) if household_id is not None else await get_or_create_household(conn, user_id)
+    house = await get_household(conn, eff_hid)
+    share_plan = bool((house or {}).get("settings", {}).get("share_meal_plan", True))
+    if share_plan or household_id is not None:
+        cur = await conn.execute(
+            """
+            UPDATE meal_plans
+            SET status = 'expired', updated_at = ?
+            WHERE (household_id = ? OR user_id = ?)
+              AND plan_date < ?
+              AND status = 'planned'
+            """,
+            (now, eff_hid, int(user_id), eff_before),
+        )
+    else:
+        cur = await conn.execute(
+            """
+            UPDATE meal_plans
+            SET status = 'expired', updated_at = ?
+            WHERE user_id = ?
+              AND plan_date < ?
+              AND status = 'planned'
+            """,
+            (now, int(user_id), eff_before),
+        )
+    await conn.commit()
+    return int(cur.rowcount or 0)
+
+
 async def list_meal_plans_range(
     conn: aiosqlite.Connection,
     user_id: int,
@@ -96,26 +137,42 @@ async def list_meal_plans_range(
     if share_plan:
         cur = await conn.execute(
             """
-            SELECT * FROM meal_plans
-            WHERE (household_id = ? OR user_id = ?) AND plan_date >= ? AND plan_date <= ?
-            ORDER BY updated_at ASC, id ASC
+            SELECT mp.*, COALESCE(NULLIF(TRIM(ws.meal_profile), ''), 'omnivore') AS owner_meal_profile
+            FROM meal_plans mp
+            LEFT JOIN wellness_settings ws ON ws.user_id = mp.user_id
+            WHERE (mp.household_id = ? OR mp.user_id = ?)
+              AND mp.plan_date >= ? AND mp.plan_date <= ?
+              AND mp.status != 'expired'
+            ORDER BY mp.updated_at ASC, mp.id ASC
             """,
             (hid, user_id, start_date, end_date),
         )
     else:
         cur = await conn.execute(
             """
-            SELECT * FROM meal_plans
-            WHERE user_id = ? AND plan_date >= ? AND plan_date <= ?
-            ORDER BY updated_at ASC, id ASC
+            SELECT mp.*, COALESCE(NULLIF(TRIM(ws.meal_profile), ''), 'omnivore') AS owner_meal_profile
+            FROM meal_plans mp
+            LEFT JOIN wellness_settings ws ON ws.user_id = mp.user_id
+            WHERE mp.user_id = ?
+              AND mp.plan_date >= ? AND mp.plan_date <= ?
+              AND mp.status != 'expired'
+            ORDER BY mp.updated_at ASC, mp.id ASC
             """,
             (user_id, start_date, end_date),
         )
     by_slot: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    req_uid = int(user_id)
     for r in await cur.fetchall():
         d = _decode_meal_plan_row(r)
         key = (str(d.get("plan_date") or ""), str(d.get("meal_slot") or ""))
-        by_slot[key] = d
+        existing = by_slot.get(key)
+        if existing is None:
+            by_slot[key] = d
+        else:
+            cur_is_mine = int(d.get("user_id") or 0) == req_uid
+            prev_is_mine = int(existing.get("user_id") or 0) == req_uid
+            if cur_is_mine or not prev_is_mine:
+                by_slot[key] = d
     items = list(by_slot.values())
     items.sort(key=lambda r: (str(r.get("plan_date") or ""), _MEAL_SLOT_ORDER.get(str(r.get("meal_slot") or ""), 9)))
     return items
@@ -223,7 +280,7 @@ async def get_recent_meal_recipe_ids(
         cur = await conn.execute(
             """
             SELECT DISTINCT recipe_id FROM meal_plans
-            WHERE (household_id = ? OR user_id = ?) AND plan_date >= ? AND recipe_id != ''
+            WHERE (household_id = ? OR user_id = ?) AND plan_date >= ? AND recipe_id != '' AND status != 'expired'
             """,
             (hid, user_id, since_date),
         )
@@ -231,7 +288,7 @@ async def get_recent_meal_recipe_ids(
         cur = await conn.execute(
             """
             SELECT DISTINCT recipe_id FROM meal_plans
-            WHERE user_id = ? AND plan_date >= ? AND recipe_id != ''
+            WHERE user_id = ? AND plan_date >= ? AND recipe_id != '' AND status != 'expired'
             """,
             (user_id, since_date),
         )

@@ -177,7 +177,7 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
             self.db, user, domain="sleep", event_type="night_catch", delta=-5, reason="Ночной онлайн"
         )
         self.assertEqual(r2["score_after"], 55)
-        self.assertEqual(r2["state"]["sleep_debt"], 4)
+        self.assertEqual(r2["state"]["sleep_debt"], 3)
         self.assertEqual(r2["state"]["sleep_streak"], 0)
         callout = karma_service.domain_debt_callout(r2["state"], domain="sleep")
         self.assertIn("долг", callout.lower())
@@ -205,20 +205,20 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(checkin)
         self.assertEqual(checkin["ping_count"], 1)
 
-        # +15 min -> Level 2
-        t1 = t0 + datetime.timedelta(minutes=15)
+        # +30 min -> Level 2 (wake steps: 30, 40, 50)
+        t1 = t0 + datetime.timedelta(minutes=30)
         await pulse_service.process_pulse_tick(self.db, self.bot, now_utc=t1)
         self.assertEqual(len(self.bot.sent_messages), 2)
         self.assertIn("Просыпайся", self.bot.sent_messages[-1]["text"])
 
-        # +20 min -> Level 3 CAPS
-        t2 = t1 + datetime.timedelta(minutes=20)
+        # +40 min -> Level 3 CAPS
+        t2 = t1 + datetime.timedelta(minutes=40)
         await pulse_service.process_pulse_tick(self.db, self.bot, now_utc=t2)
         self.assertEqual(len(self.bot.sent_messages), 3)
         self.assertIn("ТРЕТИЙ СИГНАЛ", self.bot.sent_messages[-1]["text"])
 
-        # +20 min -> Marked ignored (-10 karma)
-        t3 = t2 + datetime.timedelta(minutes=20)
+        # +50 min -> Marked ignored (-5 karma)
+        t3 = t2 + datetime.timedelta(minutes=50)
         await pulse_service.process_pulse_tick(self.db, self.bot, now_utc=t3)
         self.assertEqual(len(self.bot.sent_messages), 4)
         self.assertIn("игнор 3/3", self.bot.sent_messages[-1]["text"].lower())
@@ -226,7 +226,7 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         after = await repo.get_pulse_checkin(self.db, self.uid, "2026-11-19", "wake")
         self.assertEqual(after["status"], "ignored")
         state = await repo.get_or_create_karma_state(self.db, self.uid)
-        self.assertEqual(state["score"], 60)
+        self.assertEqual(state["score"], 65)
 
     async def test_3_honest_snooze_and_repeat_penalty(self) -> None:
         t0 = datetime.datetime(2026, 11, 19, 10, 0)  # 13:00 MSK lunch
@@ -273,11 +273,11 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(neg["delta"], 0)
         self.assertEqual(neg["score_after"], 70)
 
-        # Ping 1 fires, then after +15 min under sick freeze it quietly skips instead of escalating/penalizing
+        # Ping 1 fires, then after +30 min under sick freeze it quietly skips instead of escalating/penalizing
         await pulse_service.process_pulse_tick(self.db, self.bot, now_utc=t0)
         self.assertEqual(len(self.bot.sent_messages), 1)
         await pulse_service.process_pulse_tick(
-            self.db, self.bot, now_utc=t0 + datetime.timedelta(minutes=15)
+            self.db, self.bot, now_utc=t0 + datetime.timedelta(minutes=30)
         )
         self.assertEqual(len(self.bot.sent_messages), 1)
         chk = await repo.get_pulse_checkin(self.db, self.uid, "2026-11-19", "wake")

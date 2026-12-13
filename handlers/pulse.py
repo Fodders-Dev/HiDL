@@ -350,7 +350,10 @@ async def cb_pulse_done(callback: types.CallbackQuery, db) -> None:
         if already_logged:
             text += "\n\n✅ Приём пищи за этот слот уже учтён в КБЖУ."
         else:
-            plan_rows = await repo.get_meal_plan_for_date(db, int(user["id"]), local_d)
+            raw_plan_rows = await repo.get_meal_plan_for_date(db, int(user["id"]), local_d)
+            plan_rows = await kitchen_ai.filter_meal_plan_rows_for_user(
+                db, int(user["id"]), raw_plan_rows
+            )
             plan_match = next(
                 (
                     p
@@ -637,7 +640,11 @@ async def cb_pulse_hygiene(callback: types.CallbackQuery, db) -> None:
 
     checkin = await repo.get_pulse_checkin_by_id(db, cid)
     if checkin and checkin.get("slot_key") == "wake":
-        kb = pulse_service.build_wake_checklist_keyboard(cid, res["meta"])
+        kb = pulse_service.build_wake_checklist_keyboard(
+            cid,
+            res["meta"],
+            is_student=is_student_mode(user),
+        )
         try:
             await callback.message.edit_reply_markup(reply_markup=kb)
         except Exception:
@@ -972,6 +979,61 @@ async def cb_pulse_slot_toggle(callback: types.CallbackQuery, db) -> None:
     await safe_edit(callback.message, text, reply_markup=kb)
     title = res.get("title", slot_key)
     await callback.answer(f"✅ «{title}» включён" if new_enabled else f"🚫 «{title}» отключён")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("pulse:slot_off:"))
+async def cb_pulse_slot_off(callback: types.CallbackQuery, db) -> None:
+    slot_key = callback.data.split(":", 2)[2].strip().lower()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    res = await pulse_service.set_pulse_slot_enabled(db, user, slot_key, False)
+    if not res.get("ok"):
+        await callback.answer("Неизвестный слот", show_alert=True)
+        return
+    title = str(res.get("title") or slot_key)
+
+    msg = getattr(callback, "message", None)
+    markup = getattr(msg, "reply_markup", None)
+    rows = getattr(markup, "inline_keyboard", None) or []
+    all_cbs = {
+        str(getattr(btn, "callback_data", "") or "")
+        for row in rows
+        for btn in row
+    }
+    msg_text = str(getattr(msg, "text", "") or getattr(msg, "html_text", "") or "")
+    is_weekly_review = bool(
+        {"agent:tomorrow", "stats:view", "agent:hub", "main:menu"} & all_cbs
+        or "Итоги недели" in msg_text
+    )
+    if is_weekly_review:
+        new_rows = [
+            [
+                btn for btn in row
+                if str(getattr(btn, "callback_data", "") or "") != f"pulse:slot_off:{slot_key}"
+            ]
+            for row in rows
+        ]
+        new_rows = [r for r in new_rows if r]
+        edit_markup = getattr(msg, "edit_reply_markup", None)
+        if callable(edit_markup):
+            try:
+                await edit_markup(
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=new_rows) if new_rows else None
+                )
+            except Exception:
+                pass
+        await callback.answer(f"🔕 Слот «{title}» отключён")
+        return
+
+    text = (
+        f"🔕 <b>Слот «{html.escape(title)}» отключён.</b>\n"
+        "Чек-ины по этому слоту больше приходить не будут.\n"
+        "Вернуть можно в <b>🌙 Сон и карма → ⚙️ Слоты дня</b> или фразой в чат."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⚙️ Слоты дня", callback_data="pulse:slots_menu")]]
+    )
+    await safe_edit(msg, text, reply_markup=kb)
+    await callback.answer(f"🔕 Слот «{title}» отключён")
 
 
 @router.callback_query(lambda c: c.data == "pulse:toggles_menu")

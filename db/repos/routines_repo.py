@@ -10,6 +10,7 @@ import aiosqlite
 from db.repos.common import _household_sharing_state, utc_now_str
 from db.repos.users_repo import _resolve_actor_name
 from utils.rows import row_to_dict, rows_to_dicts
+from utils.time import local_date_str
 
 
 def calc_next_due(base_date: str, freq_days: int) -> str:
@@ -710,8 +711,13 @@ async def mark_regular_done(
 
 
 async def postpone_regular_task(
-    conn: aiosqlite.Connection, user_id: int, task_id: int, days: int = 1
-) -> None:
+    conn: aiosqlite.Connection,
+    user_id: int,
+    task_id: int,
+    days: int = 1,
+    *,
+    today_date: Optional[str] = None,
+) -> Optional[str]:
     uid = int(user_id)
     hid, shared = await _household_sharing_state(conn, uid, "share_home_tasks")
     where = "id = ? AND (user_id = ? OR household_id = ?)" if shared else "id = ? AND user_id = ?"
@@ -720,9 +726,27 @@ async def postpone_regular_task(
     cursor = await conn.execute(f"SELECT next_due_date FROM regular_tasks WHERE {where}", params)
     row = await cursor.fetchone()
     if not row:
-        return
-    current_due = row["next_due_date"] if row["next_due_date"] else datetime.date.today().isoformat()
-    new_due = calc_next_due(current_due, days)
+        return None
+    if today_date:
+        local_today = str(today_date)[:10]
+    else:
+        tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
+        tz_row = await tz_cur.fetchone()
+        tz_name = str(tz_row["timezone"] or "UTC") if tz_row else "UTC"
+        now_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        local_today = local_date_str(now_dt, tz_name)
+    try:
+        today_dt = datetime.date.fromisoformat(local_today)
+    except Exception:
+        today_dt = datetime.date.today()
+        local_today = today_dt.isoformat()
+    raw_due = str(row["next_due_date"] or "").strip()[:10]
+    try:
+        due_dt = datetime.date.fromisoformat(raw_due) if raw_due else today_dt
+    except Exception:
+        due_dt = today_dt
+    base_due = max(due_dt, today_dt).isoformat()
+    new_due = calc_next_due(base_due, int(days))
     await conn.execute(
         f"""
         UPDATE regular_tasks
@@ -732,6 +756,77 @@ async def postpone_regular_task(
         (new_due, now, *params),
     )
     await conn.commit()
+    return new_due
+
+
+async def fast_forward_stale_regular_tasks(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    today_iso: Optional[str] = None,
+    *,
+    max_overdue_days: int = 30,
+    reset_to_frequency: bool = False,
+) -> int:
+    """Подтянуть зависшие регулярные дела (старше max_overdue_days) к актуальной дате."""
+    uid = int(user_id)
+    if today_iso:
+        local_today = str(today_iso)[:10]
+    else:
+        tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
+        tz_row = await tz_cur.fetchone()
+        tz_name = str(tz_row["timezone"] or "UTC") if tz_row else "UTC"
+        now_dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        local_today = local_date_str(now_dt, tz_name)
+    try:
+        today_dt = datetime.date.fromisoformat(local_today)
+    except Exception:
+        today_dt = datetime.date.today()
+        local_today = today_dt.isoformat()
+    cutoff_iso = (today_dt - datetime.timedelta(days=max(1, int(max_overdue_days)))).isoformat()
+
+    hid, shared = await _household_sharing_state(conn, uid, "share_home_tasks")
+    scope_where = "(household_id = ? OR user_id = ?)" if shared else "user_id = ?"
+    scope_params: tuple[Any, ...] = (hid, uid) if shared else (uid,)
+    now = utc_now_str()
+
+    if not reset_to_frequency:
+        cur = await conn.execute(
+            f"""
+            UPDATE regular_tasks
+            SET next_due_date = ?, updated_at = ?
+            WHERE {scope_where}
+              AND (is_active IS NULL OR is_active = 1)
+              AND next_due_date IS NOT NULL
+              AND next_due_date != ''
+              AND next_due_date < ?
+            """,
+            (local_today, now, *scope_params, cutoff_iso),
+        )
+        await conn.commit()
+        return int(cur.rowcount or 0)
+
+    rows = await conn.execute_fetchall(
+        f"""
+        SELECT id, frequency_days FROM regular_tasks
+        WHERE {scope_where}
+          AND (is_active IS NULL OR is_active = 1)
+          AND next_due_date IS NOT NULL
+          AND next_due_date != ''
+          AND next_due_date < ?
+        """,
+        (*scope_params, cutoff_iso),
+    )
+    if not rows:
+        return 0
+    for r in rows:
+        freq = max(1, int(r["frequency_days"] or 7))
+        new_due = calc_next_due(local_today, freq)
+        await conn.execute(
+            "UPDATE regular_tasks SET next_due_date = ?, updated_at = ? WHERE id = ?",
+            (new_due, now, int(r["id"])),
+        )
+    await conn.commit()
+    return len(rows)
 
 
 async def set_regular_frequency(

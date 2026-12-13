@@ -1,5 +1,6 @@
 import datetime
 from collections import defaultdict
+from typing import Optional
 
 from aiogram import Router, types
 from aiogram.filters import Command
@@ -7,7 +8,7 @@ from aiogram.filters import Command
 from config import get_owner_telegram_id
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
-from services import analytics_service, weekly_review_service
+from services import analytics_service, pulse_service, weekly_review_service
 from utils.sender import clamp_telegram_text, safe_edit
 from utils.time import local_date_str, utc_now
 from utils.tone import tone_message
@@ -167,6 +168,7 @@ def _weekly_review_keyboard(
     has_stale: bool = False,
     mod_kitchen: bool = True,
     student: bool = False,
+    most_ignored_slot: Optional[str] = None,
 ) -> types.InlineKeyboardMarkup:
     rows: list[list[types.InlineKeyboardButton]] = [
         [
@@ -174,6 +176,15 @@ def _weekly_review_keyboard(
             types.InlineKeyboardButton(text="📈 Статистика", callback_data="stats:view"),
         ]
     ]
+    slot_key = str(most_ignored_slot or "").strip().lower()
+    if slot_key:
+        slot_label = pulse_service.SLOT_TITLES.get(slot_key, slot_key)
+        rows.append([
+            types.InlineKeyboardButton(
+                text=f"🔕 Отключить «{slot_label}»",
+                callback_data=f"pulse:slot_off:{slot_key}",
+            )
+        ])
     action_row: list[types.InlineKeyboardButton] = []
     if has_stale:
         action_row.append(
@@ -200,6 +211,7 @@ async def cmd_week(message: types.Message, db) -> None:
         has_stale=bool(res.get("has_stale")),
         mod_kitchen=bool(res.get("mod_kitchen")),
         student=(user.get("profile_mode") == "student"),
+        most_ignored_slot=res.get("most_ignored_slot") or res.get("ignored_slot"),
     )
     await message.answer(
         clamp_telegram_text(str(res["text_html"])),
@@ -216,6 +228,7 @@ async def stats_week_cb(callback: types.CallbackQuery, db) -> None:
         has_stale=bool(res.get("has_stale")),
         mod_kitchen=bool(res.get("mod_kitchen")),
         student=(user.get("profile_mode") == "student"),
+        most_ignored_slot=res.get("most_ignored_slot") or res.get("ignored_slot"),
     )
     await safe_edit(
         callback.message,

@@ -215,7 +215,11 @@ async def food_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -
     from handlers import kitchen
 
     if action == "plate":
-        await guides.plate(msg, db)
+        from handlers import nutrition
+
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        text, kb = await nutrition.render_kbju_card(db, user)
+        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer()
     elif action == "recipes":
         await kitchen.show_recipes(callback, db)
@@ -426,9 +430,10 @@ async def more_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -
         )
     elif action == "menu":
         await state.clear()
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
         await callback.message.answer(
             "Дополнительные разделы:",
-            reply_markup=more_menu_keyboard(),
+            reply_markup=more_menu_keyboard(user),
         )
     await callback.answer()
 

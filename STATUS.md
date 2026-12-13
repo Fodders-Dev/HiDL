@@ -1,26 +1,19 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 25 (`HiDL = Единый Личный Агент`), выкачен на `rodnya` (`74daf5a`).
-- **Продакшен (`rodnya`, `130.12.46.239`):** сервисы `hidl.service` и `hidl-mcp.service` → `active / active`, `Run polling for bot @HiDL_bot`, бэкап `/var/lib/hidl/backups/hidl_pre_sprint25.db` (`BACKUP_QUICK_CHECK: ok`), продовая БД `PROD_DB_QUICK_CHECK: ok`, `SPRINT25_COLS_PRESENT: True`.
+- **Релиз / Спринт:** Sprint 26 (Глубокий аудит прода, баланс Пульса/Кармы, кухня, Агент дня, UX и MCP), на базе Sprint 25 (`74daf5a`).
+- **Продакшен (`rodnya`, `130.12.46.239`):** сервисы `hidl.service` и `hidl-mcp.service`, продовая БД `PROD_DB_QUICK_CHECK: ok`, инвариант `wellness_settings.meal_profile='vegan'` для `user_id=1` сохранён.
 
-## Что сделано в Sprint 25
-1. **Фикс прод-багов (аудит 2026-12-08..13):**
-   - `db/repos/karma_pulse_repo.py`: атомарный `INSERT OR IGNORE INTO day_plans` в `rollover_unfinished_day_plan_items` и `sync_overdue_day_plan_items` (фикс гонки `IntegrityError: UNIQUE constraint failed: day_plans.user_id, day_plans.plan_date`).
-   - `handlers/wellness.py`: безопасный ответ на callback (`_safe_callback_answer`) + `safe_edit` + скрытие строки кармы при `karma_enabled=0`.
-   - `services/fitness_nutrition.py`: расширено уточнение блюда (`looks_like_meal_clarification`) для фраз вида «Хлеба гр.150. Сыров гр.100», без молока/сахара.
-   - `services/analytics_service.py`: убрана фильтрация удалённых `pantry_items` (`is_active = 1`) при сборе активности и метрик за 7 дней (на проде теперь корректно видны `Обновлений холодильника: 4`).
-2. **Умный планировщик дня (`services/day_agent_service.py`, `db/repos/day_agent_repo.py`):**
-   - Биологические окна питания, спорта, прогулок, выездов и домашних дел (завтрак не в `21:40`, ужин и тяжёлые дела не перед сном, пропуск отключённых и уже съеденных слотов питания).
-   - Город профиля по умолчанию определяется из `users.timezone` (`Asia/Novosibirsk` → `Новосибирск`).
-   - Унификация UI: кнопка и экран «🧭 Мой день» (синонимы `/agent`, `/producer`, `agent:*` сохранены) + «🌊 День поехал» + воскресная ссылка на итоги.
-3. **Живые итоги недели (`services/weekly_review_service.py`, `scheduler/reminder.py`, `handlers/stats.py`, `handlers/settings.py`):**
-   - Настоящие хайлайты за 7 дней: выполненные и зависшие задачи, заметки дня, повторяющиеся пропущенные слоты пульса, подсказка ревизии холодильника, счётчик общих домашних дел без утечки личных деталей, LLM-синтез + детерминированный фолбэк.
-   - `/weekly_report` объединено с `/week`; автоматическая рассылка по воскресеньям (`19:00–21:00` локального времени) для взрослых пользователей по умолчанию (`users.weekly_digest_enabled`, переключатель в `/settings`).
-4. **Честный пульс и NL-инбокс (`services/pulse_service.py`, `handlers/pulse.py`, `services/inbox_parser.py`, `services/inbox_service.py`):**
-   - Персональные отключаемые слоты (`users.disabled_pulse_slots_json`, экран `⚙️ Слоты дня` и фразы «я не обедаю» / «в обед не ем», без срабатывания на разовые отгулы).
-   - Возврат штрафа кармы (`grace_refunded`) при закрытии `ignored`-слота в течение 60 минут.
-   - Составной `pulse_log` («Проснулся и позавтракал» → `wake` + `breakfast` с русскими названиями) и авто-закрытие совпадающих регулярных дел по дому (`_match_regular_task_by_text`).
+## Что сделано в Sprint 26 (M1–M5)
+1. **БД и APScheduler (M1):**
+   - `db/repositories.py` доведён до 100% паритета экспорта (`day_agent_repo`), добавлен `sync_agent_city_for_timezone` (`city_is_custom=0`) и проверка `user_id` в `mark_day_plan_item_done`.
+   - `postpone_regular_task` считает следующую дату от `max(current_due, today_iso)`; добавлено восстановление зависших `inbox_messages` (`status='received'`) и персистентный `dialog_history_json` в `user_profile_memory`.
+   - `scheduler/reminder.py`: `misfire_grace_time=300`, изоляция тиков таймаутами, асинхронный heartbeat и чистый shutdown.
+2. **Пульс дня, Карма, UX и MCP (M5):**
+   - `services/pulse_service.py`: `SLOT_MAX_AGE` закрывает протухшие слоты того же дня (`#10892`) без пингов и штрафа; расширены окна еды (`[30, 35, 40]` → 105м) и подъёма (`[30, 40, 50]` → 120м, grace-возврат 180м, `#10884`, `#116`).
+   - `services/karma_service.py` + `services/pulse_service.py`: баланс кармы (`-5` / `+1` долг за игнор, `-2` / `+0` долг за честный пропуск, `+4..+6` за выполнение), динамический `grace_refund` по фактической дельте `checkin_ignored`, 1-тап кнопка `pulse:slot_off:<slot_key>` при `>= 3` пропусках за 7 дней и отдельный хендлер `cb_pulse_slot_off` в `handlers/pulse.py`.
+   - `handlers/{pulse,menu,settings}.py` & `utils/today.py`: передача `is_student` в `cb_pulse_hygiene`, `more:menu` с `user`, `food:plate` → `nutrition.render_kbju_card`, показ `🌱 Отпустить старые` при наличии `ancient_stale`, вызов `sync_agent_city_for_timezone` при смене таймзоны в `/settings`.
+   - `mcp_server/{app,tools}.py`: передача `user_id=uid` в `mark_day_plan_item_done` и `asyncio.Event` вместо мутации `app[MCP_SHUTTING_DOWN_KEY]` при остановке (0 `DeprecationWarning`).
 
 ## Проверки
-- Локально: `python -m unittest discover -s tests -p "test_*.py"` → **Ran 328 tests in 220.105s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**.
-- На `rodnya` (Python 3.12): `tests/test_sprint{18,20,21,22,23,24,25}_*.py` → **Ran 36 tests in 22.183s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `tools.retention_report` → ОК; `RESTART_MS: 6339`.
+- Статические аудиты: `utcnow_ok`, `parity_ok`.
+- Целевые прогоны (`tests.test_m5_pulse_ux_mcp`, `test_sprint10_karma_pulse`, `test_sprint11_brain_advice`, `test_audit_fixes_v1`, `test_pulse_card_cleanup`, `test_sprint25_unified_hidl_agent_and_prod_fixes`, `test_mcp_server`, `test_breakfast_pulse`, `test_milestone2_pulse_karma_sleep`): все целевые наборы зелёные (`Ran 40 tests in 36.120s -> OK` + `Ran 29 tests in 13.063s -> OK`).

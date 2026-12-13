@@ -11,6 +11,7 @@ from db.database import connect, init_db
 from handlers import kitchen
 from services import kitchen_ai
 from utils.rows import rows_to_dicts
+from utils.time import utc_now
 
 
 def _fake_cb(data: str, *, tg_id: int, full_name: str = "Федор", reply_markup=None):
@@ -81,22 +82,24 @@ class RecipePantryAdaptTests(unittest.IsolatedAsyncioTestCase):
             source_label="PDF",
         )
 
-    async def _seed_toast_pantry(self) -> None:
+    async def _seed_toast_pantry(self, ref_date: str | None = None) -> None:
+        base_str = ref_date or kitchen_ai.local_date_str(utc_now(), self.user.get("timezone") or "UTC")
+        base_d = dt.date.fromisoformat(base_str)
         await repo.upsert_pantry_item_merged(self.db, self.uid, name="Фасоль белая", amount=400.0, unit="г")
         await repo.upsert_pantry_item_merged(self.db, self.uid, name="Хлеб цельнозерновой", amount=300.0, unit="г")
         await repo.upsert_pantry_item_merged(self.db, self.uid, name="Хумус", amount=200.0, unit="г")
         await repo.upsert_pantry_item_merged(self.db, self.uid, name="Авокадо", amount=200.0, unit="г")
         await repo.upsert_pantry_item_merged(
-            self.db, self.uid, name="Шпинат мини", amount=100.0, unit="г", expires_at="2026-12-02"
+            self.db, self.uid, name="Шпинат мини", amount=100.0, unit="г", expires_at=(base_d + dt.timedelta(days=5)).isoformat()
         )
         await repo.upsert_pantry_item_merged(
-            self.db, self.uid, name="Укроп", amount=50.0, unit="г", expires_at="2026-11-27"
+            self.db, self.uid, name="Укроп", amount=50.0, unit="г", expires_at=(base_d + dt.timedelta(days=1)).isoformat()
         )
         await repo.upsert_pantry_item_merged(self.db, self.uid, name="Кунжут белый", amount=80.0, unit="г")
 
     async def test_1_offline_adapt_prioritizes_expiring_pantry_and_preserves_original(self) -> None:
         await self._seed_toast_recipe()
-        await self._seed_toast_pantry()
+        await self._seed_toast_pantry(ref_date="2026-11-27")
         now = dt.datetime(2026, 11, 27, 7, 0, 0)
 
         with patch.object(kitchen_ai.LLMClient, "is_configured", return_value=False):

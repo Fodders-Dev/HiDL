@@ -114,13 +114,23 @@ async def list_day_plan_items(
 
 
 async def mark_day_plan_item_done(
-    conn: aiosqlite.Connection, item_id: int, done: bool = True
+    conn: aiosqlite.Connection,
+    item_id: int,
+    done: bool = True,
+    *,
+    user_id: Optional[int] = None,
 ) -> None:
     now = utc_now_str()
-    await conn.execute(
-        "UPDATE day_plan_items SET done = ?, updated_at = ? WHERE id = ?",
-        (1 if done else 0, now, item_id),
-    )
+    if user_id is not None:
+        await conn.execute(
+            "UPDATE day_plan_items SET done = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (1 if done else 0, now, int(item_id), int(user_id)),
+        )
+    else:
+        await conn.execute(
+            "UPDATE day_plan_items SET done = ?, updated_at = ? WHERE id = ?",
+            (1 if done else 0, now, int(item_id)),
+        )
     await conn.commit()
 
 

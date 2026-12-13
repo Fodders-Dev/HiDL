@@ -16,6 +16,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import day_agent_service as svc
+from services import pulse_service
 from utils.menu_match import match_menu_label
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
@@ -104,6 +105,8 @@ async def render_agent_hub(
         a_icon = svc.KIND_ICONS.get(str(active_blk.get("block_kind")), "🎯")
         now_m = svc._to_min(now_hhmm, 12 * 60)  # noqa: SLF001
         s_m = svc._to_min(active_blk["start_time"])  # noqa: SLF001
+        if s_m < 6 * 60 and now_m >= 18 * 60:
+            s_m += 24 * 60
         if active_blk.get("status") == "in_progress" or s_m <= now_m:
             st_lbl = f"идёт, осталось ~{mins_left} мин"
         else:
@@ -536,15 +539,33 @@ async def agent_add_input_msg(message: types.Message, state: FSMContext, db) -> 
         title = title or "Новый блок"
     else:
         title = raw[:140]
+        wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, local_d)
+        wake_m = svc._to_min(wake_str, 8 * 60)  # noqa: SLF001
+        sleep_m = svc._to_min(sleep_str, 23 * 60)  # noqa: SLF001
+        if sleep_m <= wake_m:
+            sleep_m += 24 * 60
         existing = await repo.list_agent_blocks(db, int(user["id"]), local_d)
-        busy = [(svc._to_min(b["start_time"]), svc._to_min(b["end_time"])) for b in existing]  # noqa: SLF001
-        now_m = max(8 * 60, svc._round_up_5(svc._now_local_min(now, tz)))  # noqa: SLF001
-        free = svc._free_windows(now_m, 23 * 60, busy)  # noqa: SLF001
+        busy = [
+            (
+                svc._to_rel_min(b["start_time"], wake_m, sleep_m, 0),  # noqa: SLF001
+                max(
+                    svc._to_rel_min(b["start_time"], wake_m, sleep_m, 0) + 5,  # noqa: SLF001
+                    svc._to_rel_min(b["end_time"], wake_m, sleep_m, 0),  # noqa: SLF001
+                ),
+            )
+            for b in existing
+        ]
+        now_m = max(wake_m, svc._round_up_5(svc._now_local_min(now, tz)))  # noqa: SLF001
+        free = svc._free_windows(now_m, sleep_m, busy)  # noqa: SLF001
         alloc = svc._allocate_window(free, 45) or svc._allocate_window(free, 25)  # noqa: SLF001
         if alloc:
             s_m, e_m, _ = alloc
         else:
-            s_m, e_m = now_m, min(23 * 60 + 50, now_m + 45)
+            s_m = now_m
+            if sleep_m > s_m:
+                e_m = max(s_m + 15, min(sleep_m, s_m + 45))
+            else:
+                e_m = s_m + 30
 
     created = await repo.create_agent_block(
         db,
@@ -722,12 +743,34 @@ async def agent_culture_pin_cb(callback: types.CallbackQuery, db) -> None:
     now = utc_now()
     tz = str(user.get("timezone") or "UTC")
     local_d = local_date_str(now, tz)
+    wake_str, sleep_str, _ = pulse_service.get_effective_schedule(user, local_d)
+    wake_m = svc._to_min(wake_str, 8 * 60)  # noqa: SLF001
+    sleep_m = svc._to_min(sleep_str, 23 * 60)  # noqa: SLF001
+    if sleep_m <= wake_m:
+        sleep_m += 24 * 60
     existing = await repo.list_agent_blocks(db, uid, local_d)
-    busy = [(svc._to_min(b["start_time"]), svc._to_min(b["end_time"])) for b in existing]  # noqa: SLF001
-    free = svc._free_windows(max(18 * 60, svc._round_up_5(svc._now_local_min(now, tz))), 23 * 60, busy)  # noqa: SLF001
+    busy: List[Tuple[int, int]] = []
+    for b in existing:
+        bs = svc._to_rel_min(b["start_time"], wake_m, sleep_m, 0)  # noqa: SLF001
+        be = svc._to_rel_min(b["end_time"], wake_m, sleep_m, 0)  # noqa: SLF001
+        if be <= bs:
+            be += 24 * 60
+        busy.append((bs, be))
+    now_m = svc._now_local_min(now, tz)  # noqa: SLF001
+    if sleep_m > 24 * 60 and now_m < wake_m and now_m <= sleep_m - 24 * 60:
+        now_m += 24 * 60
+    start_floor = max(18 * 60, svc._round_up_5(now_m))  # noqa: SLF001
+    if start_floor >= sleep_m - 60:
+        start_floor = max(wake_m, 18 * 60)
+    free = svc._free_windows(start_floor, sleep_m, busy)  # noqa: SLF001
     dur = min(120, int(pick.get("duration_min") or 90))
     alloc = svc._allocate_window(free, dur) or svc._allocate_window(free, 60)  # noqa: SLF001
-    s_m, e_m = (alloc[0], alloc[1]) if alloc else (19 * 60, 19 * 60 + 60)
+    if alloc:
+        s_m, e_m = alloc[0], alloc[1]
+    else:
+        fallback_end = min(sleep_m, max(start_floor + 60, 19 * 60 + 60))
+        s_m = max(wake_m, fallback_end - 60)
+        e_m = fallback_end
     await repo.create_agent_block(
         db,
         uid,

@@ -7,6 +7,7 @@ from db import repositories as repo
 from db.database import connect, init_db
 from handlers import finance, settings, start
 from services import household_service, kitchen_ai
+from utils.time import utc_now
 
 
 class _MemFSM:
@@ -134,11 +135,13 @@ class HouseholdStage1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await kitchen_ai.get_recipe_for_user(self.db, self.u2_id, rid))
 
         # Partner 1 generates a 3-day meal plan -> Partner 2 sees the exact same plan
+        start_d = kitchen_ai.local_date_str(utc_now(), self.u1.get("timezone") or "UTC")
+        end_d = (datetime.date.fromisoformat(start_d) + datetime.timedelta(days=2)).isoformat()
         plan_u1 = await kitchen_ai.generate_meal_plan(
-            self.db, self.u1, days=3, start_date="2026-11-23"
+            self.db, self.u1, days=3, start_date=start_d
         )
         plan_u2 = await kitchen_ai.get_meal_plan_view(
-            self.db, self.u2, days=3, start_date="2026-11-23", auto_generate=False
+            self.db, self.u2, days=3, start_date=start_d, auto_generate=False
         )
         self.assertEqual(
             [(r["plan_date"], r["meal_slot"], r["title"]) for r in plan_u1["items"]],
@@ -149,7 +152,7 @@ class HouseholdStage1Tests(unittest.IsolatedAsyncioTestCase):
         await repo.update_household_settings(self.db, hid1, share_recipes=False, share_meal_plan=False)
         recs_u2_priv = await kitchen_ai.load_recipes_for_user(self.db, self.u2_id)
         self.assertFalse(any(r["id"] == rid for r in recs_u2_priv))
-        plan_u2_priv = await repo.list_meal_plans_range(self.db, self.u2_id, "2026-11-23", "2026-11-25")
+        plan_u2_priv = await repo.list_meal_plans_range(self.db, self.u2_id, start_d, end_d)
         self.assertEqual(plan_u2_priv, [])
 
     async def test_3_shared_bills_and_household_expenses_privacy(self) -> None:

@@ -28,6 +28,7 @@ from db.repos.common import (
     utc_now_str,
 )
 from utils.rows import row_to_dict, rows_to_dicts
+from utils.time import local_date_str
 
 # --- Продукты на кухне (pantry) ---
 
@@ -292,6 +293,35 @@ async def list_pantry_items(conn: aiosqlite.Connection, user_id: int) -> List[ai
         ORDER BY category, name
         """,
         (household_id,),
+    )
+    return await cursor.fetchall()
+
+
+async def list_active_fresh_pantry_items(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    local_today: Optional[str] = None,
+    *,
+    household_id: Optional[int] = None,
+) -> List[aiosqlite.Row]:
+    """Получить активные непросроченные продукты (без expires_at < local_today)."""
+    eff_hid = int(household_id) if household_id is not None else await get_or_create_household(conn, user_id)
+    eff_today = str(local_today or "").strip()[:10]
+    if not eff_today:
+        cur_tz = await conn.execute("SELECT timezone FROM users WHERE id = ?", (int(user_id),))
+        row_tz = await cur_tz.fetchone()
+        tz = str(row_tz["timezone"] or "UTC") if row_tz else "UTC"
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        eff_today = local_date_str(now_utc, tz)
+    cursor = await conn.execute(
+        """
+        SELECT * FROM pantry_items
+        WHERE household_id = ?
+          AND (is_active IS NULL OR is_active = 1)
+          AND (expires_at IS NULL OR TRIM(expires_at) = '' OR SUBSTR(TRIM(expires_at), 1, 10) >= ?)
+        ORDER BY category, name
+        """,
+        (eff_hid, eff_today),
     )
     return await cursor.fetchall()
 

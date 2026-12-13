@@ -8,9 +8,9 @@ import json
 from typing import Any, Dict, List, Optional
 
 from db import repositories as repo
-from services import calendar_service, fitness_nutrition, karma_service, pulse_service
+from services import calendar_service, fitness_nutrition, karma_service, kitchen_ai, pulse_service
 from utils.rows import rows_to_dicts
-from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
+from utils.profile import get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
 from utils.time import format_time_local, local_date_str, parse_hhmm, utc_now
 
 DIET_LABELS = {
@@ -76,6 +76,8 @@ async def refresh_user_portrait_if_needed(
     total_events = await repo.count_karma_events(db, user_id)
     last_ref = _parse_iso(memory.get("last_refreshed_at"))
     events_seen = int(memory.get("events_seen_count") or 0)
+    student = is_student_mode(user)
+    cached_portrait_low = str(memory.get("portrait_text") or "").lower()
 
     needs_refresh = (
         force
@@ -83,6 +85,7 @@ async def refresh_user_portrait_if_needed(
         or last_ref is None
         or (now - last_ref) > datetime.timedelta(hours=24)
         or (total_events - events_seen) >= 5
+        or (student and ("холодильник" in cached_portrait_low or "• еда (" in cached_portrait_low))
     )
     if not needs_refresh:
         return memory
@@ -95,7 +98,10 @@ async def refresh_user_portrait_if_needed(
     if wellness_row is None:
         wellness_row = await repo.get_wellness(db, user_id)
     meal_profile = str((dict(wellness_row) if wellness_row else {}).get("meal_profile") or "omnivore")
-    if pantry_rows is None:
+    student = is_student_mode(user)
+    if student:
+        pantry_rows = []
+    elif pantry_rows is None:
         pantry_rows = rows_to_dicts(await repo.list_pantry_items(db, user_id))
     if journal_rows is None:
         journal_rows = rows_to_dicts(await repo.list_journal_entries(db, user_id, limit=25))
@@ -121,23 +127,24 @@ async def refresh_user_portrait_if_needed(
     else:
         bullets.append("• Сон: режим настраивается, явных затяжных срывов пока нет.")
 
-    # 2. Еда и холодильник
-    food_misses = sum(
-        1
-        for e in karma_events
-        if e.get("domain") == "food" and e.get("event_type") in {"checkin_ignored", "checkin_skip"}
-    )
-    food_debt = int(karma_state.get("food_debt") or 0)
-    diet_label = DIET_LABELS.get(meal_profile, meal_profile)
-    if food_misses >= 2 or food_debt >= 2:
-        patterns.append("skips_meals")
-        bullets.append(
-            f"• Еда ({diet_label}): периодически пропускает приёмы пищи (пропусков: {food_misses}, в холодильнике {len(pantry_rows)} поз.)."
+    # 2. Еда и холодильник (строго скрыто в student-режиме)
+    if not student:
+        food_misses = sum(
+            1
+            for e in karma_events
+            if e.get("domain") == "food" and e.get("event_type") in {"checkin_ignored", "checkin_skip"}
         )
-    else:
-        bullets.append(
-            f"• Еда ({diet_label}): в холодильнике {len(pantry_rows)} поз., явного голодного завала нет."
-        )
+        food_debt = int(karma_state.get("food_debt") or 0)
+        diet_label = DIET_LABELS.get(meal_profile, meal_profile)
+        if food_misses >= 2 or food_debt >= 2:
+            patterns.append("skips_meals")
+            bullets.append(
+                f"• Еда ({diet_label}): периодически пропускает приёмы пищи (пропусков: {food_misses}, в холодильнике {len(pantry_rows)} поз.)."
+            )
+        else:
+            bullets.append(
+                f"• Еда ({diet_label}): в холодильнике {len(pantry_rows)} поз., явного голодного завала нет."
+            )
 
     # 3. Ритм, переносы и хвосты
     snoozes_total = sum(int(c.get("snooze_count") or 0) for c in checkins)
@@ -249,8 +256,12 @@ async def build_user_day_snapshot(
     events_today = await calendar_service.get_unified_events_for_date(db, user_id, local_date)
     tomorrow_date = (datetime.date.fromisoformat(local_date) + datetime.timedelta(days=1)).isoformat()
     events_tomorrow = await calendar_service.get_unified_events_for_date(db, user_id, tomorrow_date)
+    wellness = await repo.get_wellness(db, user_id)
+    wellness_dict = dict(wellness) if wellness else {}
+    meal_profile = str(wellness_dict.get("meal_profile") or "omnivore")
+    meal_times = str(wellness_dict.get("meal_times") or "13:00,19:00").strip() or "13:00,19:00"
     if student:
-        pantry_rows_arg: Optional[List[Dict[str, Any]]] = None
+        pantry_rows_arg: Optional[List[Dict[str, Any]]] = []
         pantry_rows: List[Dict[str, Any]] = []
         shopping_rows: List[Dict[str, Any]] = []
         meal_plan_today: List[Dict[str, Any]] = []
@@ -261,9 +272,28 @@ async def build_user_day_snapshot(
             r for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope="household"))
             if not r.get("is_bought")
         ]
-        meal_plan_today = await repo.get_meal_plan_for_date(db, user_id, local_date)
-    wellness = await repo.get_wellness(db, user_id)
-    meal_profile = str((dict(wellness) if wellness else {}).get("meal_profile") or "omnivore")
+        raw_meal_plan = rows_to_dicts(await repo.get_meal_plan_for_date(db, user_id, local_date))
+        meal_plan_today = await kitchen_ai.filter_meal_plan_rows_for_user(
+            db, user_id, raw_meal_plan, profile=meal_profile
+        )
+    activity_level = str(user.get("activity_level") or "").strip().lower()
+    disabled_pulse_slots = sorted(get_disabled_pulse_slots(user))
+    pantry_expired_count = 0
+    if not student:
+        for p in pantry_rows:
+            exp = str(p.get("expires_at") or "").strip()
+            if exp and exp < local_date:
+                pantry_expired_count += 1
+
+    last_assistant_turn = ""
+    try:
+        dialog_turns = await repo.get_dialog_history(db, user_id, max_age_sec=20 * 60, now_utc=now)
+        for turn in reversed(dialog_turns):
+            if str(turn.get("role") or "") == "assistant" and str(turn.get("text") or "").strip():
+                last_assistant_turn = str(turn.get("text") or "").strip()[:240]
+                break
+    except Exception:
+        last_assistant_turn = ""
 
     month_spent = 0.0
     monthly_limit = user.get("monthly_limit")
@@ -330,9 +360,15 @@ async def build_user_day_snapshot(
         "events_today": events_today[:8],
         "events_tomorrow": events_tomorrow[:5],
         "pantry_items": [] if student else pantry_rows,
+        "pantry_active_count": 0 if student else len(pantry_rows),
+        "pantry_expired_count": 0 if student else pantry_expired_count,
         "shopping_unbought": [] if student else shopping_rows,
         "meal_plan_today": [] if student else meal_plan_today,
         "meal_profile": meal_profile,
+        "meal_times": meal_times,
+        "activity_level": activity_level,
+        "disabled_pulse_slots": disabled_pulse_slots,
+        "last_assistant_turn": last_assistant_turn,
         "student_mode": student,
         "karma_enabled": is_karma_enabled(user),
         "mod_kitchen": is_module_enabled(user, "kitchen"),
@@ -357,14 +393,20 @@ async def build_user_day_snapshot(
 def _format_nutrition_block(snapshot: Dict[str, Any]) -> List[str]:
     lines: List[str] = []
     if snapshot.get("mod_kitchen", True):
-        pantry_names = [str(p.get("name") or "") for p in snapshot["pantry_items"][:12] if p.get("name")]
+        pantry_items = snapshot.get("pantry_items") or []
+        pantry_names = [str(p.get("name") or "") for p in pantry_items[:12] if p.get("name")]
         pantry_str = ", ".join(pantry_names) if pantry_names else "пусто"
+        total_pantry = int(snapshot.get("pantry_active_count") or len(pantry_items))
+        exp_cnt = int(snapshot.get("pantry_expired_count") or 0)
+        pantry_meta = f" (всего {total_pantry} поз." + (f", просрочено {exp_cnt}" if exp_cnt > 0 else "") + ")" if total_pantry > 0 else ""
         shop_names = [str(s.get("item_name") or "") for s in snapshot["shopping_unbought"][:6] if s.get("item_name")]
         shop_str = ", ".join(shop_names) if shop_names else "пусто"
+        meal_times = str(snapshot.get("meal_times") or "").strip()
+        times_note = f", время еды: {meal_times}" if meal_times else ""
 
         lines.append(
-            f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}. "
-            f"Холодильник: {pantry_str}. Покупки: {shop_str}."
+            f"Питание: {DIET_LABELS.get(snapshot['meal_profile'], snapshot['meal_profile'])}{times_note}. "
+            f"Холодильник: {pantry_str}{pantry_meta}. Покупки: {shop_str}."
         )
     if not snapshot.get("mod_wellness", True):
         return lines
@@ -426,6 +468,9 @@ def _format_body_trend_block(snapshot: Dict[str, Any]) -> List[str]:
         lines.append("Тело/весы: " + ", ".join(w_bits) + ".")
     wk = snapshot.get("week_workouts") or {}
     eq = snapshot.get("equipment") or []
+    act_lvl = str(snapshot.get("activity_level") or "").strip().lower()
+    if act_lvl and act_lvl in fitness_nutrition.ACTIVITY_MULTIPLIERS:
+        lines.append(f"Активность: {fitness_nutrition.ACTIVITY_MULTIPLIERS[act_lvl][0]} ({act_lvl}).")
     if eq or int(wk.get("count") or 0) > 0:
         lines.append(
             f"Спорт: инвентарь [{fitness_nutrition.format_equipment_labels(eq)}], "
@@ -511,6 +556,9 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     )
     if snapshot.get("late_wake_time"):
         pulse_core += f", поздний подъём отмечен в {snapshot['late_wake_time']}"
+    disabled_slots = snapshot.get("disabled_pulse_slots") or []
+    if disabled_slots:
+        pulse_core += f", отключены слоты: {', '.join(str(s) for s in disabled_slots)}"
     karma_on = bool(snapshot.get("karma_enabled", True))
     if student:
         karma_line = f"Тон: спокойный бережный ритм (ученик). {tone_directives.get('strict', '')}"
@@ -564,13 +612,15 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
             lines.append(f"Финансы за месяц: потрачено {m_spent:.0f} ₽{lim_txt}.")
     if snapshot.get("today_diary"):
         lines.append("Заметки дня: " + "; ".join(snapshot["today_diary"][:3]) + ".")
-    last_ev = str(state.get("last_event_summary") or "").strip() if karma_on else ""
+    last_ev = str(state.get("last_event_summary") or "").strip() if (karma_on and not student) else ""
     if last_ev:
         lines.append(f"Последнее событие кармы: {last_ev}.")
     if snapshot.get("portrait_text"):
         lines.append("Портрет привычек:\n" + str(snapshot["portrait_text"]))
     if snapshot.get("active_ideas"):
         lines.append("Активные идеи и цели пользователя: " + "; ".join(snapshot["active_ideas"][:6]) + ".")
+    if snapshot.get("last_assistant_turn"):
+        lines.append("Последний ответ HiDL: " + str(snapshot["last_assistant_turn"]).replace("\n", " ")[:240])
     return "\n".join(lines)
 
 

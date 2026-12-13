@@ -258,7 +258,12 @@ async def record_karma_event(
         new_debt = max(0, old_debt - debt_step)
     elif actual_delta < 0:
         new_streak = 0
-        debt_inc = 2 if event_type in {"checkin_ignored", "night_catch"} else 1
+        if event_type == "checkin_skip":
+            debt_inc = 0
+        elif event_type == "night_catch":
+            debt_inc = 2
+        else:
+            debt_inc = 1
         new_debt = min(10, old_debt + debt_inc)
     else:
         new_streak = old_streak

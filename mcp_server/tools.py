@@ -171,7 +171,10 @@ async def _tool_get_today(
     karma_score = int(karma_state.get("score") if karma_state.get("score") is not None else 70)
     karma_mode = karma_service.get_karma_mode(karma_score)
     cal_events_today = await calendar_service.get_unified_events_for_date(db, user["id"], local_date)
-    meal_plan_today = await repo.get_meal_plan_for_date(db, user["id"], local_date)
+    raw_meal_plan_today = await repo.get_meal_plan_for_date(db, user["id"], local_date)
+    meal_plan_today = await kitchen_ai.filter_meal_plan_rows_for_user(
+        db, int(user["id"]), raw_meal_plan_today
+    )
 
     payload: dict[str, Any] = {
         "local_date": local_date,
@@ -684,10 +687,11 @@ async def _tool_set_task_done(
     except (TypeError, ValueError) as exc:
         raise ToolError("task_id должен быть целым числом.") from exc
     done = bool(args.get("done", True))
-    item = await repo.get_day_plan_item(db, user["id"], task_id)
+    uid = int(user["id"])
+    item = await repo.get_day_plan_item(db, uid, task_id)
     if not item:
         raise ToolError(f"Задача #{task_id} не найдена у пользователя.")
-    await repo.mark_day_plan_item_done(db, task_id, done=done)
+    await repo.mark_day_plan_item_done(db, task_id, done=done, user_id=uid)
     return {"ok": True, "task_id": task_id, "title": item["title"], "done": done}
 
 
@@ -1110,7 +1114,10 @@ async def _tool_set_meal_plan(
             ingredients=ingredients,
             status="planned",
         )
-        missing = await kitchen_ai.compute_meal_plan_missing_shopping(db, user, [row])
+        today = local_date_str(now_utc, tz)
+        missing = await kitchen_ai.compute_meal_plan_missing_shopping(
+            db, user, [row], local_today=today
+        )
         out = {"ok": True, "mode": "set_slot", "slot": row, "missing_shopping": missing}
         if add_missing and missing:
             shop_res = await kitchen_ai.add_missing_ingredients_to_shopping(
@@ -1515,7 +1522,8 @@ async def _tool_list_recipes(
         total_matched = len(out_items)
         out_items = out_items[:eff_limit]
     else:
-        pantry = rows_to_dicts(await repo.list_pantry_items(db, uid))
+        today = local_date_str(now_utc, user.get("timezone") or "UTC")
+        pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, uid, today))
         all_recs = await kitchen_ai.load_recipes_for_user(db, uid)
         scored: list[dict[str, Any]] = []
         for rec in all_recs:
@@ -1523,7 +1531,7 @@ async def _tool_list_recipes(
                 continue
             if not _recipe_matches_category_mcp(rec, category) or not _matches_query(rec):
                 continue
-            match = kitchen_ai.match_recipe_to_pantry(rec, pantry, servings=2)
+            match = kitchen_ai.match_recipe_to_pantry(rec, pantry, servings=2, local_today=today)
             nutr = fitness_nutrition.estimate_recipe_nutrition(rec)
             entry = {
                 "id": str(rec.get("id") or ""),

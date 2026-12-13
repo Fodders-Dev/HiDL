@@ -147,10 +147,11 @@ async def find_stale_tasks(
     now = now_utc or utc_now()
     cur = await db.execute(
         """
-        SELECT id, title, created_at
-        FROM day_plan_items
-        WHERE user_id = ? AND COALESCE(done, 0) = 0
-        ORDER BY id ASC
+        SELECT dpi.id, dpi.title, dpi.is_important, dpi.created_at, dp.plan_date
+        FROM day_plan_items dpi
+        LEFT JOIN day_plans dp ON dp.id = dpi.plan_id
+        WHERE dpi.user_id = ? AND COALESCE(dpi.done, 0) = 0
+        ORDER BY dpi.id ASC
         """,
         (int(user_id),),
     )
@@ -168,6 +169,55 @@ async def find_stale_tasks(
             continue
         age_days = (now - created_dt).days
         if age_days >= int(min_age_days):
-            stale.append({"id": int(row["id"]), "title": str(row.get("title") or ""), "age_days": age_days})
+            stale.append(
+                {
+                    "id": int(row["id"]),
+                    "title": str(row.get("title") or ""),
+                    "age_days": age_days,
+                    "is_important": bool(row.get("is_important")),
+                    "plan_date": str(row.get("plan_date") or ""),
+                    "bucket": "ancient" if age_days > 14 else "recent",
+                }
+            )
     stale.sort(key=lambda x: -x["age_days"])
     return stale
+
+
+def partition_stale_tasks(
+    stale_items: List[Dict[str, Any]],
+    *,
+    ancient_after_days: int = 14,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Разделить зависшие задачи на недавние (5..14 дн.) и давние (>14 дн.)."""
+    cutoff = int(ancient_after_days)
+    recent: List[Dict[str, Any]] = []
+    ancient: List[Dict[str, Any]] = []
+    for item in stale_items:
+        age = int(item.get("age_days") or 0)
+        if age > cutoff:
+            ancient.append(item)
+        else:
+            recent.append(item)
+    return {
+        "all": list(stale_items),
+        "recent": recent,
+        "ancient": ancient,
+    }
+
+
+async def group_stale_tasks(
+    db,
+    user_id: int,
+    *,
+    min_age_days: int = 5,
+    ancient_after_days: int = 14,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Найти и сгруппировать зависшие задачи по давности (5..14 дн. vs >14 дн.)."""
+    all_stale = await find_stale_tasks(
+        db,
+        user_id,
+        min_age_days=min_age_days,
+        now_utc=now_utc,
+    )
+    return partition_stale_tasks(all_stale, ancient_after_days=ancient_after_days)

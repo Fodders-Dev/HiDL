@@ -324,7 +324,7 @@ class QALiveFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Записала:", out_wake.reply_text)
         self.assertIn("Режим:", out_wake.reply_text)
         self.assertIn("Сон и карма", out_wake.reply_text)
-        self.assertIn("+4 кармы", out_wake.reply_text)
+        self.assertIn("+5 кармы", out_wake.reply_text)
         wake_datas = _all_callback_datas(out_wake.reply_markup)
         wake_texts = _all_button_texts(out_wake.reply_markup)
         self.assertIn("pulse:hub", wake_datas)
@@ -343,7 +343,7 @@ class QALiveFixesTests(unittest.IsolatedAsyncioTestCase):
             text="я поел",
             now_utc=now_lunch,
         )
-        self.assertIn("+3 кармы", out_eat1.reply_text)
+        self.assertIn("+4 кармы", out_eat1.reply_text)
         karma_mid = (await repo.get_or_create_karma_state(self.db, self.user_id))["score"]
 
         out_eat2 = await inbox_service.capture_and_process_text(

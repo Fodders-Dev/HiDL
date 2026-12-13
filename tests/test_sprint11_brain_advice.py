@@ -369,7 +369,7 @@ class Sprint11BrainAdviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(lunch_chk)
         self.assertEqual(lunch_chk["status"], "done")
         st = await repo.get_or_create_karma_state(self.db, self.uid)
-        self.assertEqual(st["score"], 73)
+        self.assertEqual(st["score"], 74)
 
     async def test_5_one_tap_confirmations_for_rollover_and_shift_bedtime(self) -> None:
         today = local_date_str(datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), "Europe/Moscow")

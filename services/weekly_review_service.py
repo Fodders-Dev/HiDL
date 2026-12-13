@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import antiparalysis_service, day_agent_service, fitness_nutrition, pulse_service
-from utils.profile import get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
+from utils.profile import TOGGLEABLE_PULSE_SLOTS, get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.time import format_date_display, local_date_str, utc_now
 
@@ -244,10 +244,15 @@ async def build_weekly_review(
         1 for c in checkins if c.get("slot_key") == "bedtime" and c.get("status") == "done"
     )
     disabled_slots = get_disabled_pulse_slots(user)
+    food_slots = {"breakfast", "lunch", "dinner"}
     ignored_counts: Counter[str] = Counter()
     for c in checkins:
         sk = str(c.get("slot_key") or "").strip().lower()
-        if sk and sk not in disabled_slots and c.get("status") == "ignored":
+        if not sk or sk not in TOGGLEABLE_PULSE_SLOTS or sk in disabled_slots:
+            continue
+        if student and sk in food_slots:
+            continue
+        if c.get("status") in {"ignored", "skipped"}:
             ignored_counts[sk] += 1
     most_ignored_slot: Optional[str] = None
     most_ignored_count = 0
@@ -344,6 +349,21 @@ async def build_weekly_review(
             lines.append("\n🔍 <b>Где буксовало:</b>")
             for f_item in llm_insights["friction"]:
                 lines.append(f"• {html.escape(f_item)}")
+            if most_ignored_slot:
+                slot_lbl = pulse_service.SLOT_TITLES.get(most_ignored_slot, most_ignored_slot)
+                joined_fr = " ".join(llm_insights["friction"]).casefold()
+                if slot_lbl.casefold() not in joined_fr:
+                    lines.append(
+                        f"• Слот «{html.escape(slot_lbl)}» пропущен {most_ignored_count} раз — "
+                        "можно отключить его кнопкой ниже."
+                    )
+        elif most_ignored_slot:
+            slot_lbl = pulse_service.SLOT_TITLES.get(most_ignored_slot, most_ignored_slot)
+            lines.append("\n🔍 <b>Где буксовало:</b>")
+            lines.append(
+                f"• Слот «{html.escape(slot_lbl)}» пропущен {most_ignored_count} раз — "
+                "можно отключить его кнопкой ниже."
+            )
         next_hints = llm_insights.get("next_week") or []
     else:
         wins: List[str] = []
@@ -391,6 +411,8 @@ async def build_weekly_review(
         "mod_kitchen": bool(mod_kitchen),
         "stale_pantry_count": stale_pantry_count,
         "ignored_slot": most_ignored_slot,
+        "most_ignored_slot": most_ignored_slot,
+        "most_ignored_count": most_ignored_count,
         "used_llm": bool(llm_insights is not None),
         "metrics": {
             "tasks_done": tasks_done,

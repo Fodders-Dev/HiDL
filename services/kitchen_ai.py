@@ -727,13 +727,32 @@ def ingredients_match(name_a: str, name_b: str) -> bool:
     return False
 
 
+def _is_pantry_item_fresh(item: Dict[str, Any], local_today: Optional[str]) -> bool:
+    """Вернуть True, если у продукта не истёк срок годности (expires_at >= local_today или не задан)."""
+    if not local_today:
+        return True
+    exp_raw = str(item.get("expires_at") or "").strip()[:10]
+    if not exp_raw:
+        return True
+    try:
+        return datetime.date.fromisoformat(exp_raw) >= datetime.date.fromisoformat(local_today[:10])
+    except ValueError:
+        return True
+
+
 def match_recipe_to_pantry(
     recipe: Dict[str, Any],
     pantry_items: List[Dict[str, Any]],
     *,
     servings: Optional[int] = None,
+    local_today: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Сопоставить ингредиенты рецепта с текущим холодильником с учётом количества."""
+    eff_pantry = (
+        [p for p in pantry_items if _is_pantry_item_fresh(p, local_today)]
+        if local_today
+        else pantry_items
+    )
     base_servings = int(recipe.get("base_servings") or 1) or 1
     eff_servings = max(1, int(servings or base_servings))
     factor = eff_servings / base_servings
@@ -762,7 +781,7 @@ def match_recipe_to_pantry(
         total_non_staple += 1
         expects_ready_leg = recipe_expects_ready_legume(recipe, ing_name)
         matching_rows = [
-            p for p in pantry_items
+            p for p in eff_pantry
             if ingredients_match(ing_name, str(p.get("name") or ""))
             and float(p.get("amount") or 0) > 1e-6
             and not (expects_ready_leg and is_dry_legume_item(str(p.get("name") or "")))
@@ -860,9 +879,8 @@ async def suggest_meals_now(
     eff_slot = meal_slot if meal_slot in {"breakfast", "lunch", "dinner"} else infer_meal_slot(local_hour)
     eff_energy = energy if energy in {"low", "normal", "shop"} else "normal"
     profile = await get_user_meal_profile(db, user_id)
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-
     local_today = local_date_str(now, tz)
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     recent_since = (datetime.date.fromisoformat(local_today) - datetime.timedelta(days=4)).isoformat()
     recent_ids = set(await repo.get_recent_meal_recipe_ids(db, user_id, recent_since))
     advice = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
@@ -882,7 +900,7 @@ async def suggest_meals_now(
         rid = str(recipe.get("id") or "")
         tags = set(recipe.get("tags") or [])
         t_min = int(recipe.get("time_minutes") or 25)
-        match = match_recipe_to_pantry(recipe, pantry, servings=2)
+        match = match_recipe_to_pantry(recipe, pantry, servings=2, local_today=local_today)
         cov = float(match["coverage"])
         miss_cnt = len(match["missing"])
 
@@ -973,9 +991,8 @@ async def suggest_almost_ready_recipes(
     eff_slot = meal_slot if meal_slot in {"breakfast", "lunch", "dinner"} else infer_meal_slot(local_hour)
     eff_max = max(1, min(3, int(max_missing or 2)))
     profile = await get_user_meal_profile(db, user_id)
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-
     local_today = local_date_str(now, tz)
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     soon_rows, _ = await repo.pantry_expiring(db, user_id, local_today, window_days=3)
     expiring_names = [str(r.get("name") or "") for r in rows_to_dicts(soon_rows) if r.get("name")]
 
@@ -996,7 +1013,7 @@ async def suggest_almost_ready_recipes(
         rid = str(recipe.get("id") or "")
         tags = set(recipe.get("tags") or [])
         t_min = int(recipe.get("time_minutes") or 25)
-        match = match_recipe_to_pantry(recipe, pantry, servings=2)
+        match = match_recipe_to_pantry(recipe, pantry, servings=2, local_today=local_today)
         miss_cnt = len(match["missing"])
         if not (1 <= miss_cnt <= eff_max):
             continue
@@ -1119,7 +1136,7 @@ async def add_missing_ingredients_to_shopping(
     scope: str = "household",
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Добавить только недостающие продукты в список покупок без дублей."""
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id))
     shop_rows = [
         r for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope=scope))
         if not r.get("is_bought")
@@ -1170,8 +1187,8 @@ async def commit_cooked_recipe(
     except Exception:
         local_hour = 13
 
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    match = match_recipe_to_pantry(recipe, pantry, servings=servings)
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_date))
+    match = match_recipe_to_pantry(recipe, pantry, servings=servings, local_today=local_date)
 
     balances: Dict[int, float] = {
         int(p["id"]): float(p.get("amount") or 0) for p in pantry
@@ -2112,9 +2129,86 @@ def _expiring_pantry_id_set(
             exp_dt = datetime.date.fromisoformat(exp_raw[:10])
         except ValueError:
             continue
-        if (exp_dt - base_date).days <= window_days:
+        if 0 <= (exp_dt - base_date).days <= window_days:
             ids.add(int(p.get("id") or 0))
     return ids
+
+
+def _meal_plan_row_allowed_for_user(
+    row: Dict[str, Any],
+    *,
+    viewer_user_id: int,
+    viewer_profile: str,
+    recipes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
+    """Проверить, совместим ли слот меню (в т.ч. партнёра по дому) с профилем питания пользователя."""
+    row_uid = int(row.get("user_id") or 0)
+    if row_uid == int(viewer_user_id):
+        return True
+    eff_profile = viewer_profile if viewer_profile in {"omnivore", "vegetarian", "vegan"} else "omnivore"
+    if eff_profile == "omnivore":
+        return True
+
+    if row.get("tags") and not recipe_allowed_for_profile(row, eff_profile):
+        return False
+
+    rid = str(row.get("recipe_id") or "").strip()
+    rec = (recipes_by_id or {}).get(rid) if rid else None
+    if rec is not None:
+        if not recipe_allowed_for_profile(rec, eff_profile):
+            return False
+    else:
+        owner_prof = str(row.get("owner_meal_profile") or "").strip().lower() or "omnivore"
+        if owner_prof in {"omnivore", "vegetarian", "vegan"}:
+            if not recipe_allowed_for_profile({"tags": [owner_prof]}, eff_profile):
+                return False
+
+    title = str(row.get("title") or "").strip()
+    if title and not _pantry_item_allowed_for_adapt(title, eff_profile):
+        return False
+    for ing in row.get("ingredients") or []:
+        if isinstance(ing, dict):
+            iname = str(ing.get("name") or "").strip()
+            if iname and not _pantry_item_allowed_for_adapt(iname, eff_profile):
+                return False
+    if rec is not None:
+        for ing in rec.get("ingredients") or []:
+            if isinstance(ing, dict):
+                iname = str(ing.get("name") or "").strip()
+                if iname and not _pantry_item_allowed_for_adapt(iname, eff_profile):
+                    return False
+    return True
+
+
+async def filter_meal_plan_rows_for_user(
+    db,
+    user_id: int,
+    rows: List[Dict[str, Any]],
+    *,
+    profile: Optional[str] = None,
+    recipes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Отфильтровать слоты партнёра по дому, несовместимые с meal_profile смотрящего пользователя."""
+    if not rows:
+        return []
+    uid = int(user_id)
+    if all(int(r.get("user_id") or 0) == uid for r in rows):
+        return list(rows)
+    eff_profile = profile or await get_user_meal_profile(db, uid)
+    if eff_profile == "omnivore":
+        return list(rows)
+    if recipes_by_id is None:
+        all_recs = await load_recipes_for_user(db, uid)
+        recipes_by_id = {str(r.get("id") or ""): r for r in all_recs}
+    return [
+        r for r in rows
+        if _meal_plan_row_allowed_for_user(
+            r,
+            viewer_user_id=uid,
+            viewer_profile=eff_profile,
+            recipes_by_id=recipes_by_id,
+        )
+    ]
 
 
 async def generate_meal_plan(
@@ -2131,12 +2225,15 @@ async def generate_meal_plan(
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     eff_days = max(1, min(7, int(days or 3)))
-    base_date_str = start_date or local_date_str(now, tz)
+    local_today = local_date_str(now, tz)
+    base_date_str = start_date or local_today
     base_date = datetime.date.fromisoformat(base_date_str)
     end_date_str = (base_date + datetime.timedelta(days=eff_days - 1)).isoformat()
 
+    await repo.archive_stale_meal_plans(db, user_id, local_today)
+
     profile = await get_user_meal_profile(db, user_id)
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     all_recipes = await load_recipes_for_user(db, user_id)
     recipes_by_id = {str(r.get("id") or ""): r for r in all_recipes}
     candidates = [r for r in all_recipes if recipe_allowed_for_profile(r, profile)]
@@ -2395,14 +2492,15 @@ async def swap_meal_plan_slot(
     if cur_rid:
         used_ids.add(cur_rid)
 
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, uid))
+    local_today = local_date_str(now, user.get("timezone") or "UTC")
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, uid, local_today))
     exp_ids = _expiring_pantry_id_set(pantry, base_d)
     cov_m: Dict[str, float] = {}
     miss_m: Dict[str, int] = {}
     exp_m: Dict[str, int] = {}
     for r in alternatives:
         rk = str(r.get("id") or "")
-        m_res = match_recipe_to_pantry(r, pantry, servings=2)
+        m_res = match_recipe_to_pantry(r, pantry, servings=2, local_today=local_today)
         cov_m[rk] = float(m_res["coverage"])
         miss_m[rk] = len(m_res["missing"])
         exp_m[rk] = sum(1 for h in m_res["have"] if int(h.get("pantry_id") or 0) in exp_ids)
@@ -2537,14 +2635,14 @@ async def compute_meal_plan_missing_shopping(
     *,
     pantry_items: Optional[List[Dict[str, Any]]] = None,
     recipes_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    local_today: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Собрать недостающие продукты по плану питания за вычетом холодильника и активных покупок."""
     user_id = int(user["id"])
-    raw_pantry = (
-        pantry_items
-        if pantry_items is not None
-        else rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    )
+    if pantry_items is not None:
+        raw_pantry = pantry_items
+    else:
+        raw_pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     pantry_pool = [dict(p) for p in raw_pantry]
     shop_pool = [
         dict(r) for r in rows_to_dicts(await repo.list_shopping_items(db, user_id, scope="household"))
@@ -2609,20 +2707,30 @@ async def get_meal_plan_view(
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
     eff_days = max(1, min(7, int(days or 3)))
-    base_date_str = start_date or local_date_str(now, tz)
+    local_today = local_date_str(now, tz)
+    base_date_str = start_date or local_today
     base_date = datetime.date.fromisoformat(base_date_str)
     end_date_str = (base_date + datetime.timedelta(days=eff_days - 1)).isoformat()
 
+    await repo.archive_stale_meal_plans(db, user_id, local_today)
+
+    profile = await get_user_meal_profile(db, user_id)
     rows = await repo.list_meal_plans_range(db, user_id, base_date_str, end_date_str)
+    recipes_all = await load_recipes_for_user(db, user_id) if rows else []
+    recipes_by_id = {str(r.get("id") or ""): r for r in recipes_all}
+    if rows:
+        rows = await filter_meal_plan_rows_for_user(
+            db, user_id, rows, profile=profile, recipes_by_id=recipes_by_id
+        )
     if not rows and auto_generate:
         return await generate_meal_plan(
             db, user, days=eff_days, start_date=base_date_str, now_utc=now
         )
 
-    profile = await get_user_meal_profile(db, user_id)
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
-    recipes_all = await load_recipes_for_user(db, user_id)
-    recipes_by_id = {str(r.get("id") or ""): r for r in recipes_all}
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
+    if not recipes_all:
+        recipes_all = await load_recipes_for_user(db, user_id)
+        recipes_by_id = {str(r.get("id") or ""): r for r in recipes_all}
     enriched_rows, final_targets, daily_summary = await _attach_plan_nutrition(
         db,
         user,
@@ -2653,7 +2761,9 @@ async def get_meal_plan_view(
         if r.get("status") != "cooked":
             rec = recipes_by_id.get(str(r.get("recipe_id") or ""))
             if rec:
-                r["missing_count"] = len(match_recipe_to_pantry(rec, pantry, servings=1)["missing"])
+                r["missing_count"] = len(
+                    match_recipe_to_pantry(rec, pantry, servings=1, local_today=local_today)["missing"]
+                )
                 r["prep_warning"] = detect_recipe_prep_warning(rec)
             else:
                 r["missing_count"] = 0
@@ -2698,7 +2808,8 @@ _MEAT_FISH_WORDS = (
     "креветк", "ветчин", "бекон", "колбас", "фарш",
 )
 _DAIRY_EGG_WORDS = (
-    "яйц", "творог", "сыр", "сметан", "сливочн", "сливк", "сгущен",
+    "яйц", "омлет", "яичниц", "шакшук", "фриттат", "творог", "сырник",
+    "запеканк", "сыр", "сметан", "сливочн", "сливк", "сгущен",
     "молок", "кефир", "ряженк", "йогурт", "teos",
 )
 _PLANT_ALT_MARKERS = (
@@ -2962,11 +3073,12 @@ async def adapt_recipe_to_pantry(
 
     now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
-    base_date = datetime.date.fromisoformat(local_date_str(now, tz))
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
+    local_today = local_date_str(now, tz)
+    base_date = datetime.date.fromisoformat(local_today)
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     profile = await get_user_meal_profile(db, user_id)
 
-    match = match_recipe_to_pantry(recipe, pantry, servings=servings)
+    match = match_recipe_to_pantry(recipe, pantry, servings=servings, local_today=local_today)
     missing = list(match["missing"])
     have = list(match["have"])
     if not missing:
@@ -3014,7 +3126,7 @@ async def adapt_recipe_to_pantry(
     ordered_subs = [subs_by_missing[str(m["name"]).casefold()] for m in missing]
     orig_nutrition = fitness_nutrition.estimate_recipe_nutrition(recipe)
     adapted_recipe = _assemble_adapted_recipe(recipe, recipe_id, subs_by_missing)
-    after_match = match_recipe_to_pantry(adapted_recipe, pantry, servings=servings)
+    after_match = match_recipe_to_pantry(adapted_recipe, pantry, servings=servings, local_today=local_today)
     return {
         "ok": True,
         "already_complete": False,
@@ -3117,7 +3229,8 @@ async def build_meal_plan_shopping_export(
 ) -> Dict[str, Any]:
     """Сформировать категоризированный список продуктов для меню на 3–4 дня."""
     user_id = int(user["id"])
-    missing = await compute_meal_plan_missing_shopping(db, user, plan_rows)
+    local_today = local_date_str(utc_now(), user.get("timezone") or "UTC")
+    missing = await compute_meal_plan_missing_shopping(db, user, plan_rows, local_today=local_today)
     combined: List[Dict[str, Any]] = list(missing)
     if include_active_shopping:
         shop_rows = [
@@ -3624,8 +3737,8 @@ async def generate_ai_recipes_from_pantry(
     eff_slot = meal_slot if meal_slot in {"breakfast", "lunch", "dinner"} else infer_meal_slot(local_hour)
     slot_label = MEAL_SLOT_LABELS.get(eff_slot, "приём пищи")
     profile = await get_user_meal_profile(db, user_id)
-    pantry = rows_to_dicts(await repo.list_pantry_items(db, user_id))
     local_today = local_date_str(now, tz)
+    pantry = rows_to_dicts(await repo.list_active_fresh_pantry_items(db, user_id, local_today))
     soon, _ = await repo.pantry_expiring(db, user_id, local_today, window_days=3)
     soon_rows = rows_to_dicts(soon)
     expiring_names = [str(r.get("name") or "") for r in soon_rows if r.get("name")]
