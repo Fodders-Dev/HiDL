@@ -900,7 +900,15 @@ _PER_100_MARKER_RE = re.compile(
     rf"(?iu)(?:на\s*100\s*{_UNIT_WEIGHT_VOL}\b\.?|/\s*100\s*{_UNIT_WEIGHT_VOL}\b\.?|100\s*{_UNIT_WEIGHT_VOL}\b\.?\s*[-:])"
 )
 _CLAR_QTY_RE = re.compile(
-    rf"\b\d+(?:[.,]\d+)?\s*(?:{_UNIT_WEIGHT_VOL}|ккал|kcal|калл|килокалор[а-я]*|шт|куск|порц|половник|ложк)\b"
+    rf"(?iu)(?:\b\d+(?:[.,]\d+)?\s*(?:{_UNIT_WEIGHT_VOL}|ккал|kcal|калл|килокалор[а-я]*|"
+    rf"шт(?:ук[аи]?)?|куск[а-я]*|кусоч[а-я]*|порц[а-я]*|половник[а-я]*|лож[а-я]*|стакан[а-я]*|чаш[а-я]*|круж[а-я]*)\b|"
+    rf"\b(?:{_UNIT_WEIGHT_VOL})\.?\s*\d+(?:[.,]\d+)?\b)"
+)
+_CLAR_DISH_DETAIL_RE = re.compile(
+    r"(?iu)(?:\bбез\s+(?:молок\w*|сахар\w*|майонез\w*|масл\w*|мяс\w*|соус\w*|сливок)\b|"
+    r"\bс\s+(?:молок\w*|сахар\w*|сливк\w*|масл\w*|сыр\w*|сметан\w*|м[её]д\w*|варень\w*|лимон\w*)\b|"
+    r"\bна\s+(?:вод[еу]|молок[ео]|овсян\w*|кокосов\w*|миндальн\w*|соев\w*|сливоч\w*)\b|"
+    r"\b(?:полпорц\w*|полов\w+\s+порц\w*|чайны\w+\s+лож\w*|столов\w+\s+лож\w*)\b)"
 )
 _LABEL_TITLE_QTY_SUFFIX_RE = re.compile(
     rf"(?iu),?\s*(?:примерно|около|где-то)?\s*(?:{_UNIT_WEIGHT_VOL}\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*{_UNIT_WEIGHT_VOL})\s*(?:пью|ем|выпил[аи]?|съел[аи]?)?\s*$"
@@ -1066,7 +1074,7 @@ def looks_like_meal_clarification(text: str) -> bool:
         return False
     if _PER_100_MARKER_RE.search(low) or _CLAR_QTY_RE.search(low):
         return True
-    if _CLAR_MOD_HEAD_RE.search(low):
+    if _CLAR_MOD_HEAD_RE.search(low) or _CLAR_DISH_DETAIL_RE.search(low):
         return True
     return len(low.split()) <= 5 and not _CLAR_NON_FOOD_VERB_RE.search(low)
 

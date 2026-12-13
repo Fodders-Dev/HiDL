@@ -336,26 +336,23 @@ async def rollover_unfinished_day_plan_items(
         return 0
 
     now = utc_now_str()
+    await conn.execute(
+        """
+        INSERT OR IGNORE INTO day_plans (user_id, plan_date, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (user_id, to_date, now, now),
+    )
     plan_cur = await conn.execute(
         "SELECT id FROM day_plans WHERE user_id = ? AND plan_date = ?",
         (user_id, to_date),
     )
     plan_row = await plan_cur.fetchone()
-    if plan_row:
-        target_plan_id = int(plan_row["id"])
-        await conn.execute(
-            "UPDATE day_plans SET updated_at = ? WHERE id = ?",
-            (now, target_plan_id),
-        )
-    else:
-        ins_cur = await conn.execute(
-            """
-            INSERT INTO day_plans (user_id, plan_date, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (user_id, to_date, now, now),
-        )
-        target_plan_id = int(ins_cur.lastrowid)
+    target_plan_id = int(plan_row["id"])
+    await conn.execute(
+        "UPDATE day_plans SET updated_at = ? WHERE id = ?",
+        (now, target_plan_id),
+    )
 
     existing_cur = await conn.execute(
         """
@@ -467,21 +464,24 @@ async def sync_overdue_day_plan_items(
         return 0
 
     now = utc_now_str()
-    if plan_row:
-        target_plan_id = int(plan_row["id"])
-        await conn.execute(
-            "UPDATE day_plans SET updated_at = ? WHERE id = ?",
-            (now, target_plan_id),
+    await conn.execute(
+        """
+        INSERT OR IGNORE INTO day_plans (user_id, plan_date, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (uid, tgt, now, now),
+    )
+    if not plan_row:
+        plan_cur = await conn.execute(
+            "SELECT id FROM day_plans WHERE user_id = ? AND plan_date = ?",
+            (uid, tgt),
         )
-    else:
-        ins_cur = await conn.execute(
-            """
-            INSERT INTO day_plans (user_id, plan_date, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (uid, tgt, now, now),
-        )
-        target_plan_id = int(ins_cur.lastrowid)
+        plan_row = await plan_cur.fetchone()
+    target_plan_id = int(plan_row["id"])
+    await conn.execute(
+        "UPDATE day_plans SET updated_at = ? WHERE id = ?",
+        (now, target_plan_id),
+    )
 
     for i in range(0, len(ids_to_move), 500):
         chunk = ids_to_move[i : i + 500]

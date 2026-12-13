@@ -16,7 +16,7 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import context_builder, fitness_nutrition, karma_service, kitchen_ai, pulse_service
 from utils.menu_match import match_menu_label
-from utils.profile import is_student_mode
+from utils.profile import TOGGLEABLE_PULSE_SLOTS, get_disabled_pulse_slots, is_student_mode
 from utils.rows import rows_to_dicts
 from utils.sender import safe_delete_or_clear_markup, safe_edit
 from utils.time import local_date_str, parse_hhmm, utc_now
@@ -152,16 +152,19 @@ def _hub_keyboard(*, score: Optional[int] = None, karma_enabled: bool = True) ->
         ],
         [
             InlineKeyboardButton(text="🔔 Настройки пульса" if karma_enabled else "🔔 Настройки ритма", callback_data="pulse:toggles_menu"),
+            InlineKeyboardButton(text="⚙️ Слоты дня", callback_data="pulse:slots_menu"),
+        ],
+        [
             InlineKeyboardButton(text="📜 История кармы", callback_data="pulse:history")
             if karma_enabled
             else InlineKeyboardButton(text="🎮 Включить карму", callback_data="settings:karma_toggle"),
-        ],
-        [
             InlineKeyboardButton(text="🧠 Портрет привычек", callback_data="pulse:portrait"),
-            InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
         ],
         [
+            InlineKeyboardButton(text="💡 Совет сейчас", callback_data="advice:more"),
             InlineKeyboardButton(text="🧪 Пробный пинг", callback_data="pulse:test_ping"),
+        ],
+        [
             InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu"),
         ],
     ])
@@ -917,6 +920,58 @@ def _toggles_payload(user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
         ]
     )
     return text, kb
+
+
+def _slots_menu_payload(user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
+    disabled = get_disabled_pulse_slots(user)
+    student = is_student_mode(user)
+    slot_keys = [
+        k for k in TOGGLEABLE_PULSE_SLOTS
+        if not (student and k in {"breakfast", "lunch", "dinner"})
+    ]
+    lines = [
+        "<b>⚙️ Слоты дня в Пульсе и плане</b>\n",
+        "Отключи слоты, которые тебе не нужны (например «Обед», если ты не обедаешь) — бот перестанет присылать чек-ины и учитывать их в графике.\n",
+    ]
+    rows: List[List[InlineKeyboardButton]] = []
+    cur_row: List[InlineKeyboardButton] = []
+    for sk in slot_keys:
+        title = pulse_service.SLOT_TITLES.get(sk, sk)
+        is_on = sk not in disabled
+        mark = "✅" if is_on else "❌"
+        cur_row.append(InlineKeyboardButton(text=f"{mark} {title}", callback_data=f"pulse:slot_toggle:{sk}"))
+        if len(cur_row) == 2:
+            rows.append(cur_row)
+            cur_row = []
+    if cur_row:
+        rows.append(cur_row)
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="pulse:hub")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(lambda c: c.data == "pulse:slots_menu")
+async def cb_pulse_slots_menu(callback: types.CallbackQuery, db) -> None:
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    text, kb = _slots_menu_payload(dict(user))
+    await safe_edit(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("pulse:slot_toggle:"))
+async def cb_pulse_slot_toggle(callback: types.CallbackQuery, db) -> None:
+    slot_key = callback.data.split(":", 2)[2].strip().lower()
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    disabled = get_disabled_pulse_slots(user)
+    new_enabled = slot_key in disabled
+    res = await pulse_service.set_pulse_slot_enabled(db, user, slot_key, new_enabled)
+    if not res.get("ok"):
+        await callback.answer("Неизвестный слот", show_alert=True)
+        return
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    text, kb = _slots_menu_payload(user)
+    await safe_edit(callback.message, text, reply_markup=kb)
+    title = res.get("title", slot_key)
+    await callback.answer(f"✅ «{title}» включён" if new_enabled else f"🚫 «{title}» отключён")
 
 
 @router.callback_query(lambda c: c.data == "pulse:toggles_menu")

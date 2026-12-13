@@ -97,7 +97,7 @@ async def render_agent_hub(
     mode_badge = style_lbl if style == "anchors" else f"{style_lbl} · {pace_lbl}"
 
     lines = [
-        f"🎬 <b>Личный Агент дня · {format_date_display(local_d)}</b>",
+        f"🧭 <b>Мой день · {format_date_display(local_d)}</b>",
         f"<i>Сейчас {now_hhmm} · {mode_badge} · {done_cnt}/{total_cnt} блоков</i>",
     ]
     if active_blk:
@@ -129,7 +129,7 @@ async def render_agent_hub(
             f"{n_icon} {_esc(next_blk['title'])}"
         )
 
-    lines.append("\n<b>Расписание дня:</b>")
+    lines.append("\n<b>⚓ Якоря дня:</b>" if style == "anchors" else "\n<b>Расписание дня:</b>")
     if not blocks:
         lines.append("• Свободный день — нажми «➕ Добавить блок» или «🔄 Пересобрать день».")
     else:
@@ -304,7 +304,7 @@ async def render_culture_picks(
         InlineKeyboardButton(text="🔄 Другие идеи", callback_data="agent:culture_more"),
         InlineKeyboardButton(text="⚙ Город и интересы", callback_data="agent:prefs"),
     ])
-    rows.append([InlineKeyboardButton(text="⬅️ Агент дня", callback_data="agent:hub")])
+    rows.append([InlineKeyboardButton(text="⬅️ Мой день", callback_data="agent:hub")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -315,7 +315,7 @@ async def _render_prefs(db, user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMa
     style_lbl = svc.SCHEDULE_STYLE_LABELS.get(style, "🗓 Поминутный график")
     pace_lbl = svc.PACE_LABELS.get(str(profile.get("pace") or "balanced"), "⚖️ Сбалансированный")
     lines = [
-        "⚙ <b>Настройки Личного Агента дня</b>",
+        "⚙ <b>Настройки моего дня</b>",
         f"• <b>Формат графика:</b> {style_lbl}",
         f"• <b>Город:</b> {_esc(profile.get('city'))}",
         f"• <b>Темп дня:</b> {pace_lbl}",
@@ -335,13 +335,13 @@ async def _render_prefs(db, user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMa
             InlineKeyboardButton(text="🎨 Увлечения", callback_data="agent:prefs_hobbies"),
         ],
         [InlineKeyboardButton(text="🎭 Культурные интересы", callback_data="agent:prefs_culture")],
-        [InlineKeyboardButton(text="⬅️ Агент дня", callback_data="agent:hub")],
+        [InlineKeyboardButton(text="⬅️ Мой день", callback_data="agent:hub")],
     ])
     return "\n".join(lines), kb
 
 
 @router.message(Command("agent", "producer"))
-@router.message(lambda m: match_menu_label(m.text, {"агент дня", "личный агент", "мой агент"}))
+@router.message(lambda m: match_menu_label(m.text, {"мой день", "агент дня", "личный агент", "мой агент"}))
 async def cmd_agent(message: types.Message, state: FSMContext, db) -> None:
     await state.clear()
     user = dict(await ensure_user(db, message.from_user.id, message.from_user.full_name))
@@ -894,7 +894,7 @@ async def render_evening_review_view(
         InlineKeyboardButton(text="✍️ Заметка дня", callback_data="agent:evening_note"),
     ])
     rows.append([
-        InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+        InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
         InlineKeyboardButton(text="⬅️ Меню", callback_data="main:menu"),
     ])
     return str(res["text_html"]), InlineKeyboardMarkup(inline_keyboard=rows)

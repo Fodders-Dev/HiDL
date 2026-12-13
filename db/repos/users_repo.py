@@ -1302,6 +1302,33 @@ async def update_user_today_compact(
     await conn.commit()
 
 
+async def update_user_disabled_pulse_slots(
+    conn: aiosqlite.Connection, user_id: int, disabled_slots: Sequence[str]
+) -> list[str]:
+    """Сохранить список отключённых слотов пульса для пользователя."""
+    allowed = {"wake", "breakfast", "lunch", "afternoon", "dinner", "winddown", "bedtime"}
+    cleaned = sorted({str(s).strip().lower() for s in disabled_slots if str(s or "").strip().lower() in allowed})
+    now = utc_now_str()
+    await conn.execute(
+        "UPDATE users SET disabled_pulse_slots_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(cleaned, ensure_ascii=False), now, int(user_id)),
+    )
+    await conn.commit()
+    return cleaned
+
+
+async def update_user_weekly_digest_enabled(
+    conn: aiosqlite.Connection, user_id: int, enabled: bool
+) -> None:
+    """Включить или выключить автоматические воскресные итоги недели для пользователя."""
+    now = utc_now_str()
+    await conn.execute(
+        "UPDATE users SET weekly_digest_enabled = ?, updated_at = ? WHERE id = ?",
+        (1 if enabled else 0, now, int(user_id)),
+    )
+    await conn.commit()
+
+
 async def get_user_last_activity_date(
     conn: aiosqlite.Connection, user_id: int
 ) -> Optional[str]:

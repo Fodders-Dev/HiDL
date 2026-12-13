@@ -19,7 +19,7 @@ from utils.time import (
     parse_hhmm,
     tzinfo_from_string,
 )
-from utils.profile import is_karma_enabled, is_student_mode
+from utils.profile import get_disabled_pulse_slots, is_karma_enabled, is_student_mode
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -254,8 +254,11 @@ def compute_daily_slots(
             insert_idx += 1
         specs.insert(insert_idx, ("lunch", "food", lunch_rel))
         specs.insert(insert_idx + 2, ("dinner", "food", dinner_rel))
+    disabled_slots = get_disabled_pulse_slots(user)
     out: List[Dict[str, Any]] = []
     for slot_key, domain, offset_min in specs:
+        if slot_key in disabled_slots:
+            continue
         sched_utc = _local_minutes_to_utc(local_date, offset_min, tz)
         out.append(
             {
@@ -756,6 +759,56 @@ async def _maybe_schedule_breakfast_after_wake(
     return format_time_local(bf_utc, tz)
 
 
+async def set_pulse_slot_enabled(
+    db,
+    user: Dict[str, Any],
+    slot_key: str,
+    enabled: bool,
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Включить или отключить конкретный слот Пульса и синхронизировать расписание на сегодня."""
+    key = str(slot_key or "").strip().lower()
+    if key not in SLOT_TITLES:
+        return {"ok": False, "error": "Неизвестный слот пульса."}
+    uid = int(user["id"])
+    tz = str(user.get("timezone") or "UTC")
+    now = _naive_utc(now_utc)
+    local_date = local_date_str(now, tz)
+
+    disabled = set(get_disabled_pulse_slots(user))
+    if enabled:
+        disabled.discard(key)
+    else:
+        disabled.add(key)
+
+    cleaned = await repo.update_user_disabled_pulse_slots(db, uid, sorted(disabled))
+    if not enabled:
+        existing = await repo.get_pulse_checkin(db, uid, local_date, key)
+        if existing and str(existing.get("status") or "") in {"pending", "snoozed"}:
+            await repo.transition_pulse_checkin(
+                db,
+                int(existing["id"]),
+                user_id=uid,
+                allowed_statuses=("pending", "snoozed"),
+                status="skipped",
+                resolved_at_utc=now.isoformat(),
+                card_chat_id=None,
+                card_message_id=None,
+            )
+    try:
+        await repo.delete_planned_agent_blocks(db, uid, local_date)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "slot_key": key,
+        "title": SLOT_TITLES.get(key, key),
+        "enabled": enabled,
+        "disabled_slots": cleaned,
+    }
+
+
 async def complete_checkin(
     db,
     user: Dict[str, Any],
@@ -787,7 +840,65 @@ async def complete_checkin(
     )
     if not changed:
         current_chk = updated or checkin
-        if slot_key == "wake" and str(current_chk.get("status") or "") in {"missed", "ignored"}:
+        cur_status = str(current_chk.get("status") or "")
+        # 60-мин окно прощения: если пользователь закрыл слот вскоре после авто-игнора, засчитываем и возвращаем штраф.
+        if cur_status == "ignored":
+            resolved_at = _parse_iso_utc(current_chk.get("resolved_at_utc"))
+            current_meta = _load_meta(current_chk)
+            within_grace = (
+                resolved_at is not None
+                and 0 <= (now - resolved_at).total_seconds() <= 3600
+                and not current_meta.get("grace_refunded")
+            )
+            if within_grace:
+                current_meta["grace_refunded"] = True
+                current_meta["grace_refunded_at_utc"] = now.isoformat()
+                grace_changed, grace_updated = await repo.transition_pulse_checkin(
+                    db,
+                    checkin_id,
+                    user_id=int(user["id"]),
+                    allowed_statuses=("ignored",),
+                    status="done",
+                    resolved_at_utc=now.isoformat(),
+                    meta_json=json.dumps(current_meta, ensure_ascii=False),
+                )
+                if grace_changed:
+                    winning_grace = grace_updated or current_chk
+                    bf_grace: Optional[str] = None
+                    if slot_key == "wake":
+                        await repo.clear_user_sleep_confirmed(db, int(user["id"]))
+                        tz = user.get("timezone") or "UTC"
+                        local_d = local_date_str(now, tz)
+                        await repo.update_sleep_ping(db, int(user["id"]), "morning", local_d)
+                        await repo.sync_overdue_day_plan_items(db, int(user["id"]), local_d)
+                        bf_grace = await _maybe_schedule_breakfast_after_wake(db, user, now)
+                    refund_delta = 10 if is_karma_enabled(user) else 0
+                    karma_res = await karma_service.record_karma_event(
+                        db,
+                        user,
+                        domain=domain,
+                        event_type="checkin_grace_refund",
+                        delta=refund_delta,
+                        reason=f"Возврат штрафа: чек-ин «{title}» закрыт вовремя",
+                        now_utc=now,
+                        local_date_override=str(winning_grace.get("local_date") or "") or None,
+                    )
+                    out_grace: Dict[str, Any] = {
+                        "ok": True,
+                        "already_done": False,
+                        "already_resolved": False,
+                        "grace_refunded": True,
+                        "status": "done",
+                        "checkin": winning_grace,
+                        "karma": karma_res,
+                        "previous_card": _card_ref(current_chk),
+                        "is_wake": slot_key == "wake",
+                    }
+                    if bf_grace:
+                        out_grace["breakfast_scheduled_hhmm"] = bf_grace
+                    return out_grace
+
+        if slot_key == "wake" and cur_status in {"missed", "ignored"}:
             tz = user.get("timezone") or "UTC"
             local_d = local_date_str(now, tz)
             local_hhmm = format_time_local(now, tz)

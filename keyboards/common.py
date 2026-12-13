@@ -18,7 +18,7 @@ def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
         btn_food_or_agent = (
             KeyboardButton(text="🍽 Еда и покупки")
             if is_module_enabled(user, "kitchen")
-            else KeyboardButton(text="🎬 Агент дня")
+            else KeyboardButton(text="🧭 Мой день")
         )
         if is_karma_enabled(user):
             btn_mid = KeyboardButton(text="🌙 Сон и карма")
@@ -40,7 +40,7 @@ def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
 
 def more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
     btns: list[InlineKeyboardButton] = [
-        InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+        InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
         InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
     ]
     if is_module_enabled(user, "family"):

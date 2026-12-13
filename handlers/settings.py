@@ -146,9 +146,12 @@ def settings_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
     ]
     if not student:
         karma_lbl = "Вкл" if is_karma_enabled(user) else "Выкл"
+        digest_on = int((user or {}).get("weekly_digest_enabled", 1) if (user or {}).get("weekly_digest_enabled") is not None else 1) != 0
+        digest_lbl = "Вкл" if digest_on else "Выкл"
         rows.extend([
             [InlineKeyboardButton(text="🧩 Модули (что показывать)", callback_data="settings:modules")],
             [InlineKeyboardButton(text=f"🎮 Карма и строгий тон: {karma_lbl}", callback_data="settings:karma_toggle")],
+            [InlineKeyboardButton(text=f"📊 Еженедельные итоги (Вс): {digest_lbl}", callback_data="settings:weekly_digest_toggle")],
             [InlineKeyboardButton(text="Срок «скоро истечёт»", callback_data="settings:expiry")],
             [InlineKeyboardButton(text="Общий дом", callback_data="settings:household")],
             [InlineKeyboardButton(text="🤖 Подключить ИИ (MCP)", callback_data="mcp:hub")],
@@ -342,6 +345,15 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         user = dict(await repo.get_user(db, int(user["id"])))
         await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
         await callback.answer("🎮 Карма включена" if nxt else "🌿 Карма и строгий тон выключены")
+        return
+    if action == "weekly_digest_toggle":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        cur = int(user.get("weekly_digest_enabled", 1) if user.get("weekly_digest_enabled") is not None else 1) != 0
+        nxt = not cur
+        await repo.update_user_weekly_digest_enabled(db, int(user["id"]), nxt)
+        user = dict(await repo.get_user(db, int(user["id"])))
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+        await callback.answer("📊 Воскресные итоги включены" if nxt else "🔕 Воскресные итоги выключены")
         return
     # Вложенное меню «Время и режим дня».
     if action == "time_menu":

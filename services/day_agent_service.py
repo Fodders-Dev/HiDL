@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tup
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
 from services import antiparalysis_service, calendar_service, fitness_nutrition, kitchen_ai, pulse_service
-from utils.profile import is_module_enabled, is_student_mode
+from utils.profile import get_disabled_pulse_slots, is_module_enabled, is_student_mode
 from utils.rows import rows_to_dicts
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, utc_now
 
@@ -534,19 +534,32 @@ async def _allocate_meal_blocks(
     kept_titles_cf: set[str],
     slots: List[Tuple[int, int]],
     planned_drafts: List[Dict[str, Any]],
+    disabled_slots: set[str] | Tuple[str, ...] = (),
+    already_eaten_slots: set[str] | Tuple[str, ...] = (),
 ) -> List[Tuple[int, int]]:
     meal_rows = rows_to_dicts(await repo.list_meal_plans_range(db, uid, target_date, target_date))
     meals_by_slot = {str(r.get("meal_slot") or ""): r for r in meal_rows}
     eff_floor = max(active_floor, work_floor)
-    breakfast_pref = max(eff_floor, min(8 * 60 + 30, wake_min + 90))
+    disabled_set = {str(s).strip().lower() for s in disabled_slots if s}
+    eaten_set = {str(s).strip().lower() for s in already_eaten_slots if s}
+
+    breakfast_ideal = max(wake_min + 15, min(9 * 60, wake_min + 90))
+    dinner_max = min(sleep_min - 45, 22 * 60)
+    dinner_ideal = min(max(17 * 60 + 30, dinner_max - 40), max(17 * 60 + 30, sleep_min - 90))
+
+    # (slot_key, label, ideal_start, window_min, window_max, duration)
     meal_specs = [
-        ("breakfast", "Завтрак", breakfast_pref, 25),
-        ("lunch", "Обед", max(eff_floor, 13 * 60 + 30), 35),
-        ("dinner", "Ужин", min(sleep_min - 90, 19 * 60 + 30), 40),
+        ("breakfast", "Завтрак", breakfast_ideal, wake_min + 15, min(11 * 60 + 30, sleep_min - 180), 25),
+        ("lunch", "Обед", 13 * 60 + 30, max(wake_min + 90, 12 * 60), min(16 * 60 + 30, sleep_min - 120), 35),
+        ("dinner", "Ужин", dinner_ideal, 17 * 60 + 30, dinner_max, 40),
     ]
-    for slot_key, default_name, pref_m, dur in meal_specs:
-        if pref_m + 30 < eff_floor:
+    for slot_key, default_name, ideal_m, win_min, win_max, dur in meal_specs:
+        if slot_key in disabled_set or slot_key in eaten_set:
             continue
+        min_s = max(eff_floor, win_min)
+        if win_max < min_s + dur:
+            continue
+        pref_m = max(min_s, min(ideal_m, win_max - dur))
         m_row = meals_by_slot.get(slot_key)
         if m_row and m_row.get("status") == "cooked":
             continue
@@ -557,7 +570,13 @@ async def _allocate_meal_blocks(
         block_title = f"{default_name}: {dish_title}" if dish_title else f"{default_name} (подбор под холодильник)"
         if block_title.casefold() in kept_titles_cf:
             continue
-        alloc = _allocate_window(slots, dur, preferred_start=pref_m, min_start=eff_floor)
+        alloc = _allocate_window(
+            slots,
+            dur,
+            preferred_start=pref_m,
+            min_start=min_s,
+            max_end=win_max,
+        )
         if alloc:
             s_m, e_m, slots = alloc
             planned_drafts.append(
@@ -616,13 +635,21 @@ async def _allocate_wellness_and_hobby_blocks(
                 }
             )
 
-    # Спорт и движение (если сегодня ещё не было тренировки)
+    # Спорт и движение (если сегодня ещё не было тренировки и до сна ещё достаточно времени)
     workouts_today = await repo.list_workout_logs(db, uid, limit=5, since_date=target_date) if include_workout else []
-    if include_workout and not workouts_today and "workout" not in kept_kinds:
+    workout_max_end = min(sleep_min - 90, 21 * 60 + 30)
+    if (
+        include_workout
+        and not workouts_today
+        and "workout" not in kept_kinds
+        and eff_floor + 15 <= workout_max_end
+    ):
         pace = str(profile.get("pace") or "balanced")
         w_dur = 20 if pace == "calm" else 30
-        w_title = "Короткая разминка 15м" if pace == "calm" else "Домашняя тренировка / прогулка 30м"
-        pref_w = min(sleep_min - 150, max(eff_floor, 17 * 60 + 30))
+        if workout_max_end - eff_floor < w_dur:
+            w_dur = 15
+        w_title = "Короткая разминка 15м" if (pace == "calm" or w_dur == 15) else "Домашняя тренировка / прогулка 30м"
+        pref_w = max(eff_floor, min(workout_max_end - w_dur, 17 * 60 + 30))
 
         workout_slots = list(slots)
         for ev_s in fixed_event_starts:
@@ -635,9 +662,12 @@ async def _allocate_wellness_and_hobby_blocks(
             w_dur,
             preferred_start=pref_w,
             min_start=eff_floor,
+            max_end=workout_max_end,
         )
-        if not alloc_w:
-            alloc_w = _allocate_window(workout_slots, 15, preferred_start=pref_w, min_start=eff_floor)
+        if not alloc_w and w_dur > 15:
+            alloc_w = _allocate_window(
+                workout_slots, 15, preferred_start=pref_w, min_start=eff_floor, max_end=workout_max_end
+            )
         if alloc_w:
             s_m, e_m = alloc_w[0], alloc_w[1]
             slots = _subtract_interval(slots, s_m, e_m)
@@ -647,9 +677,12 @@ async def _allocate_wellness_and_hobby_blocks(
                 w_dur,
                 preferred_start=pref_w,
                 min_start=eff_floor,
+                max_end=workout_max_end,
             )
             if not alloc_w:
-                alloc_w = _allocate_window(slots, 15, min_start=eff_floor)
+                alloc_w = _allocate_window(
+                    slots, 15, min_start=eff_floor, max_end=workout_max_end
+                )
             if alloc_w:
                 s_m, e_m, slots = alloc_w
 
@@ -667,20 +700,27 @@ async def _allocate_wellness_and_hobby_blocks(
                 }
             )
 
-    # Хобби и досуг (гарантируем время на себя каждый день)
+    # Хобби и досуг (только если до сна ещё есть окно >= 60 мин; ночью не предлагаем прогулку)
     hobbies = list(profile.get("hobbies") or ["чтение", "прогулка", "музыка"])
     hobby_idx = datetime.date.fromisoformat(target_date).toordinal() % len(hobbies)
-    hobby_name = hobbies[hobby_idx]
-    if "leisure" not in kept_kinds:
+    hobby_name = str(hobbies[hobby_idx] or "чтение")
+    if eff_floor >= 21 * 60 and any(w in hobby_name.casefold() for w in ("прогул", "бег", "велосип")):
+        calm_indoor = [h for h in hobbies if not any(w in str(h).casefold() for w in ("прогул", "бег", "велосип"))]
+        hobby_name = str(calm_indoor[0]) if calm_indoor else "чтение"
+    leisure_max_end = sleep_min - 20
+    if "leisure" not in kept_kinds and eff_floor <= sleep_min - 60:
         leisure_dur = 45 if str(profile.get("pace")) != "intense" else 30
         alloc_l = _allocate_window(
             slots,
             leisure_dur,
-            preferred_start=min(sleep_min - 90, 20 * 60 + 15),
+            preferred_start=max(eff_floor, min(sleep_min - 90, 20 * 60 + 15)),
             min_start=eff_floor,
+            max_end=leisure_max_end,
         )
         if not alloc_l:
-            alloc_l = _allocate_window(slots, 25, min_start=eff_floor, prefer_late=True)
+            alloc_l = _allocate_window(
+                slots, 25, min_start=eff_floor, max_end=leisure_max_end, prefer_late=True
+            )
         if alloc_l:
             s_m, e_m, slots = alloc_l
             planned_drafts.append(
@@ -807,6 +847,14 @@ async def _allocate_plan_and_chore_blocks(
     pace = str(profile.get("pace") or "balanced")
     focus_dur = 40 if pace == "calm" else (60 if pace == "intense" else int(profile.get("focus_block_min") or 50))
     task_limit = 2 if pace == "calm" else (4 if pace == "intense" else 3)
+    eff_floor = max(active_floor, work_floor)
+    if sleep_min - eff_floor < 60:
+        return slots
+    total_free_min = sum(max(0, b - max(a, eff_floor)) for a, b in slots if b > eff_floor)
+    if total_free_min >= 20:
+        task_limit = min(task_limit, max(1, total_free_min // 65))
+    else:
+        task_limit = 0
 
     candidates: List[Dict[str, Any]] = []
     for item in open_tasks:
@@ -856,17 +904,20 @@ async def _allocate_plan_and_chore_blocks(
         dur = max(15, min(60, int(spec.get("duration_min") or focus_dur)))
         min_s = max(eff_floor, int(spec.get("min_start") or eff_floor))
         pref_s = max(min_s, int(spec.get("preferred_start") or min_s))
+        is_errand = bool(_ERRAND_TASK_RE.search(str(item.get("title") or "")))
         max_e = spec.get("max_end")
         if max_e is not None:
             max_e = min(sleep_min - 25, int(max_e))
             if max_e < min_s + 15:
+                if is_errand:
+                    continue
                 max_e = None
 
         alloc_t = _allocate_window(slots, dur, preferred_start=pref_s, min_start=min_s, max_end=max_e)
         if not alloc_t and max_e is not None:
             alloc_t = _allocate_window(slots, min(dur, 25), preferred_start=pref_s, min_start=min_s, max_end=max_e)
-        if not alloc_t:
-            alloc_t = _allocate_window(slots, min(dur, 25), min_start=min_s)
+        if not alloc_t and not is_errand:
+            alloc_t = _allocate_window(slots, min(dur, 25), min_start=min_s, max_end=max_e)
         if not alloc_t:
             continue
 
@@ -909,18 +960,25 @@ async def _allocate_plan_and_chore_blocks(
                 }
             )
 
-    # Бытовое регулярное дело (не дублируем, если в плане уже есть уборка, и не ставим в 07:15 раньше 09:00)
-    if include_chores and not student and not placed_cleaning and not any(b.get("block_kind") == "chore" for b in kept_blocks):
+    # Бытовое регулярное дело (не дублируем, если в плане уже есть уборка, и не ставим на поздний вечер)
+    chore_max_end = min(sleep_min - 60, 21 * 60)
+    chore_min = max(eff_floor, 9 * 60)
+    if (
+        include_chores
+        and not student
+        and not placed_cleaning
+        and not any(b.get("block_kind") == "chore" for b in kept_blocks)
+        and chore_min + 20 <= chore_max_end
+    ):
         await repo.ensure_regular_tasks(db, uid, target_date)
         reg_due = await repo.list_regular_tasks(db, uid, due_only=True, local_date=target_date, due_in_days=1)
-        chore_min = max(eff_floor, 9 * 60)
         for rt in reg_due[:1]:
             rid = str(rt.get("id") or "")
             if ("regular_task", rid) in kept_source_keys:
                 continue
-            alloc_c = _allocate_window(slots, 20, preferred_start=chore_min, min_start=chore_min)
+            alloc_c = _allocate_window(slots, 20, preferred_start=chore_min, min_start=chore_min, max_end=chore_max_end)
             if not alloc_c:
-                alloc_c = _allocate_window(slots, 20, min_start=eff_floor)
+                alloc_c = _allocate_window(slots, 20, min_start=eff_floor, max_end=chore_max_end)
             if alloc_c:
                 s_m, e_m, slots = alloc_c
                 planned_drafts.append(
@@ -998,7 +1056,11 @@ async def build_day_schedule(
         sleep_min = 23 * 60
 
     now_min = _now_local_min(now, tz) if target_date == today_str else wake_min
-    active_floor = max(wake_min, _round_up_5(now_min)) if (force_rebuild and preserve_done and target_date == today_str) else wake_min
+    active_floor = (
+        max(wake_min, _round_up_5(now_min))
+        if (target_date == today_str and (replan_from_now or (force_rebuild and preserve_done)))
+        else wake_min
+    )
     if sleep_min - active_floor < 45:
         active_floor = max(wake_min, sleep_min - 90)
 
@@ -1098,6 +1160,17 @@ async def build_day_schedule(
         )
     else:
         if not student and mod_kitchen:
+            disabled_slots = get_disabled_pulse_slots(user)
+            eaten_slots: set[str] = set()
+            if target_date <= today_str:
+                for ml in await repo.list_meal_logs(db, uid, target_date):
+                    mslot = str(ml.get("meal_slot") or "").strip().lower()
+                    if mslot in {"breakfast", "lunch", "dinner"}:
+                        eaten_slots.add(mslot)
+                for chk in await repo.list_pulse_checkins_for_date(db, uid, target_date):
+                    cslot = str(chk.get("slot_key") or "").strip().lower()
+                    if cslot in {"breakfast", "lunch", "dinner"} and str(chk.get("status") or "") == "done":
+                        eaten_slots.add(cslot)
             slots = await _allocate_meal_blocks(
                 db,
                 uid,
@@ -1110,6 +1183,8 @@ async def build_day_schedule(
                 kept_titles_cf=kept_titles_cf,
                 slots=slots,
                 planned_drafts=planned_drafts,
+                disabled_slots=disabled_slots,
+                already_eaten_slots=eaten_slots,
             )
 
         fixed_event_starts = [

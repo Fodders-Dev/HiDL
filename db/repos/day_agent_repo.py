@@ -28,6 +28,25 @@ AGENT_SCHEDULE_STYLES = ("anchors", "timeline")
 _DEFAULT_HOBBIES = ["чтение", "прогулка", "музыка"]
 _DEFAULT_CULTURE = ["выставки", "кино", "театр", "концерты", "лекции"]
 
+_TZ_DEFAULT_CITIES: Dict[str, str] = {
+    "Europe/Moscow": "Москва",
+    "Europe/Kaliningrad": "Калининград",
+    "Europe/Samara": "Самара",
+    "Asia/Yekaterinburg": "Екатеринбург",
+    "Asia/Omsk": "Омск",
+    "Asia/Novosibirsk": "Новосибирск",
+    "Asia/Krasnoyarsk": "Красноярск",
+    "Asia/Irkutsk": "Иркутск",
+    "Asia/Yakutsk": "Якутск",
+    "Asia/Vladivostok": "Владивосток",
+}
+
+
+def default_city_for_timezone(tz_str: str) -> str:
+    """Определить дефолтный город по IANA-таймзоне пользователя."""
+    clean = str(tz_str or "").strip()
+    return _TZ_DEFAULT_CITIES.get(clean, "Москва")
+
 
 def _profile_row_to_dict(row: Any) -> Dict[str, Any]:
     d = row_to_dict(row)
@@ -66,14 +85,18 @@ async def get_or_create_agent_profile(
     if row:
         return _profile_row_to_dict(row)
     now = utc_now_str()
+    tz_cur = await conn.execute("SELECT timezone FROM users WHERE id = ?", (uid,))
+    tz_row = await tz_cur.fetchone()
+    default_city = default_city_for_timezone(str(tz_row["timezone"] or "") if tz_row else "")
     await conn.execute(
         """
         INSERT INTO agent_profiles
         (user_id, enabled, proactive_enabled, city, hobbies_json, culture_interests_json, pace, schedule_style, focus_block_min, rest_block_min, last_morning_brief_date, last_evening_review_date, last_weekly_review_week, created_at, updated_at)
-        VALUES (?, 1, 0, 'Москва', ?, ?, 'balanced', 'timeline', 50, 20, '', '', '', ?, ?)
+        VALUES (?, 1, 0, ?, ?, ?, 'balanced', 'timeline', 50, 20, '', '', '', ?, ?)
         """,
         (
             uid,
+            default_city,
             json.dumps(_DEFAULT_HOBBIES, ensure_ascii=False),
             json.dumps(_DEFAULT_CULTURE, ensure_ascii=False),
             now,

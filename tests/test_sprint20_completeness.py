@@ -439,7 +439,7 @@ class Sprint20CompletenessTests(unittest.IsolatedAsyncioTestCase):
         sun_evening_utc = datetime.datetime(2026, 12, 6, 16, 30)  # Sunday 19:30 MSK
         w1 = await sched._tick_weekly_review(now_utc=sun_evening_utc)  # noqa: SLF001
         w2 = await sched._tick_weekly_review(now_utc=sun_evening_utc)  # noqa: SLF001
-        self.assertEqual(w1, 1)
+        self.assertEqual(w1, 2)
         self.assertEqual(w2, 0)
 
 

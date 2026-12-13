@@ -240,7 +240,7 @@ class Sprint18DayAgentTests(unittest.IsolatedAsyncioTestCase):
             msg_cmd = _FakeMessage(98001, "Продюсер", text="/agent")
             await day_agent.cmd_agent(msg_cmd, state, self.db)
             self.assertTrue(msg_cmd.answers)
-            self.assertIn("Личный Агент дня", msg_cmd.answers[-1][0])
+            self.assertIn("Мой день", msg_cmd.answers[-1][0])
 
             # /today integrates active block + button (for matching today's date)
             today_txt, today_kb = await render_today(self.db, self.owner)
@@ -324,7 +324,7 @@ class Sprint18DayAgentTests(unittest.IsolatedAsyncioTestCase):
         t_morning = datetime.datetime(2026, 12, 5, 5, 5, 0)
         sent1 = await sched._tick_day_agent(now_utc=t_morning)  # noqa: SLF001
         self.assertEqual(sent1, 1)
-        self.assertIn("Личный Агент дня", bot.sent[-1]["text"])
+        self.assertIn("Мой день", bot.sent[-1]["text"])
 
         # Re-tick same window does NOT resend morning brief or future blocks
         sent2 = await sched._tick_day_agent(now_utc=t_morning + datetime.timedelta(minutes=2))  # noqa: SLF001

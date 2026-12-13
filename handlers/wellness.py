@@ -2,6 +2,7 @@ import asyncio
 import datetime
 
 from aiogram import Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -12,6 +13,7 @@ from keyboards.common import main_menu_keyboard
 from services import karma_service, pulse_service
 from utils import texts
 from utils.menu_match import match_menu_label
+from utils.profile import is_karma_enabled
 from utils.sender import safe_edit
 from utils.texts import register_text
 from utils.time import local_date_str, parse_hhmm, utc_now
@@ -431,18 +433,28 @@ async def meal_confirm(callback: types.CallbackQuery, db) -> None:
         await callback.answer()
 
 
+async def _safe_callback_answer(callback: types.CallbackQuery, text: str | None = None) -> None:
+    try:
+        if text is not None:
+            await callback.answer(text)
+        else:
+            await callback.answer()
+    except TelegramBadRequest:
+        pass
+
+
 @router.callback_query(lambda c: c.data and c.data.startswith("waterconfirm:"))
 async def water_confirm(callback: types.CallbackQuery, db) -> None:
     """Handle water confirmation: Выпил! (+1 point) or Позже."""
     parts = callback.data.split(":")
     if len(parts) < 3:
-        await callback.answer()
+        await _safe_callback_answer(callback)
         return
 
     local_date = parts[1]
     action = parts[2]
 
-    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
 
     if action == "yes":
         await repo.add_points(db, user["id"], 1, local_date)
@@ -454,20 +466,24 @@ async def water_confirm(callback: types.CallbackQuery, db) -> None:
             delta=2,
             reason="Выпит стакан воды",
         )
-        await callback.message.edit_text(
-            f"💧 Умничка! Водный баланс — это важно. +1 очко, +2 кармы ({k_res['score_after']}/100)!",
-            reply_markup=None,
-        )
-        await callback.answer("Записано! +1 🌟")
+        if is_karma_enabled(user):
+            done_text = (
+                f"💧 Умничка! Водный баланс — это важно. +1 очко, +2 кармы ({k_res['score_after']}/100)!"
+            )
+        else:
+            done_text = "💧 Умничка! Водный баланс — это важно. +1 очко!"
+        await safe_edit(callback.message, done_text, reply_markup=None)
+        await _safe_callback_answer(callback, "Записано! +1 🌟")
     elif action == "later":
         snooze = await pulse_service.schedule_adhoc_snooze(
             db, user, "water_snooze", "hygiene", 30, "Выпить воды"
         )
-        await callback.message.edit_text(
+        await safe_edit(
+            callback.message,
             f"⏰ Ок, напомню о воде в {snooze['next_local_hhmm']} (+30 мин)!",
             reply_markup=None,
         )
-        await callback.answer(f"Напомню в {snooze['next_local_hhmm']}")
+        await _safe_callback_answer(callback, f"Напомню в {snooze['next_local_hhmm']}")
     else:
         await callback.answer()
 

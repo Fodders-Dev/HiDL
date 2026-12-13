@@ -219,9 +219,18 @@ def _format_action_line(action: dict[str, Any]) -> str:
         delta = int(payload.get("delta") or 0)
         score_after = payload.get("score_after")
         already_resolved = bool(payload.get("already_resolved"))
+        grace_refunded = bool(payload.get("grace_refunded"))
         prev_status = str(payload.get("prev_status") or "")
         late_wake_recorded = bool(payload.get("late_wake_recorded"))
         local_time = str(payload.get("local_time") or "").strip()
+
+        if grace_refunded:
+            time_prefix = f"{_esc(local_time)}, " if local_time else ""
+            if delta > 0 and score_after is not None:
+                return (
+                    f"💓 Режим: {title} — отмечено ({time_prefix}штраф возвращён +{delta} кармы → {score_after}/100)"
+                )
+            return f"💓 Режим: {title} — отмечено вовремя ({time_prefix}без штрафа)"
 
         if already_resolved and prev_status in {"missed", "ignored"}:
             if payload.get("had_early_calendar_event"):
@@ -295,6 +304,11 @@ def _format_action_line(action: dict[str, Any]) -> str:
         if delta > 0 and score_after is not None:
             return f"{icon} {label}: {title} (задача закрыта, +{delta} кармы → {score_after}/100)"
         return f"{icon} {label}: {title} (задача закрыта)"
+    if payload.get("completed_regular_task_id"):
+        reg_title = _esc(payload.get("completed_regular_task_title") or title)
+        next_due = str(payload.get("completed_regular_next_due") or "")
+        due_note = f", след. раз {format_date_display(next_due)}" if next_due else ""
+        return f"🧹 Регулярка дома: «{reg_title}» отмечено{due_note}"
     if kind == "task":
         p_date = str(payload.get("plan_date") or "")
         c_date = str(payload.get("created_date") or "")
@@ -1502,6 +1516,7 @@ async def _persist_pulse_log_item(ctx: _PersistBatchContext, _idx: int, item: Pa
         p_res = await pulse_service.complete_checkin(ctx.db, ctx.user, cid, now_utc=ctx.now)
         karma = p_res.get("karma") or {}
     already_resolved = bool(p_res.get("already_resolved") or p_res.get("already_marked"))
+    grace_refunded = bool(p_res.get("grace_refunded"))
     prev_status = str(p_res.get("status") or ("done" if p_res.get("already_marked") else ""))
     late_wake_recorded = bool(p_res.get("late_wake_recorded"))
     return await repo.create_inbox_action(
@@ -1518,6 +1533,7 @@ async def _persist_pulse_log_item(ctx: _PersistBatchContext, _idx: int, item: Pa
             "delta": int(karma.get("delta") or 0),
             "score_after": karma.get("score_after"),
             "already_resolved": already_resolved,
+            "grace_refunded": grace_refunded,
             "prev_status": prev_status,
             "late_wake_recorded": late_wake_recorded,
             "had_early_calendar_event": bool(p_res.get("had_early_calendar_event")),
@@ -1826,6 +1842,55 @@ async def _persist_calendar_event_item(ctx: _PersistBatchContext, _idx: int, ite
     )
 
 
+_REGULAR_DONE_HINT_RE = re.compile(
+    r"(?iu)(?:\b(?:поменял[аи]?|сменил[аи]?|освежил[аи]?)\s+(?:постельн\w*|бель[её]|полотенц\w*)|"
+    r"\bполотенц\w*\s+чист\w*|"
+    r"\b(?:помыл[аи]?|вымыл[аи]?|пропылесосил[аи]?)\s+(?:пол\w*|полы|ванн\w*|раковин\w*|унитаз\w*|холодильник\w*|стол\w*)|"
+    r"\bразобрал[аи]?\s+(?:аптечк\w*|хаос\w*)|"
+    r"\bпрож[её]г(?:ла|ли)?\s+стиралк\w*|"
+    r"\bпочистил[аи]?\s+фильтр\w*)"
+)
+
+_REGULAR_STEM_PAIRS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("постельн", "бель"), ("постельн",)),
+    (("полотенц",), ("полотенц",)),
+    (("пол", "полы", "пылесос"), ("полы", "пылесос")),
+    (("ванн", "раковин", "унитаз"), ("ванна", "раковина", "унитаз")),
+    (("генеральн", "холодильник"), ("генерально", "холодильник")),
+    (("проверил", "холодильник"), ("проверить", "холодильник")),
+    (("стол", "поверхност", "кухн"), ("стол", "поверхност")),
+    (("прож", "стиралк"), ("прожиг", "стиралк")),
+    (("фильтр",), ("фильтр",)),
+    (("аптечк",), ("аптечк",)),
+    (("плинтус", "ручк", "выключател"), ("плинтус", "ручк", "выключател")),
+    (("хаос",), ("хаос",)),
+)
+
+
+def _match_regular_task_by_text(tasks: list[dict[str, Any]], text: str) -> Optional[dict[str, Any]]:
+    norm = str(text or "").strip().casefold().replace("ё", "е")
+    if not norm:
+        return None
+    best_row: Optional[dict[str, Any]] = None
+    best_score = 0
+    for rt in tasks:
+        rt_title = str(rt.get("title") or "").casefold().replace("ё", "е")
+        if not rt_title:
+            continue
+        score = 0
+        for txt_stems, title_stems in _REGULAR_STEM_PAIRS:
+            if any(st in norm for st in txt_stems) and any(ts in rt_title for ts in title_stems):
+                score += 2
+        if "холодильник" in norm and "холодильник" in rt_title:
+            score += 2 if "помыл" in norm and "помыть" in rt_title else 1
+        if "стиралк" in norm and "стиралк" in rt_title:
+            score += 2 if ("фильтр" in norm) == ("фильтр" in rt_title) else 1
+        if score > best_score:
+            best_score = score
+            best_row = rt
+    return best_row if best_score >= 2 else None
+
+
 async def _persist_journal_or_done_item(
     ctx: _PersistBatchContext, _idx: int, item: ParsedInboxItem, eff_kind: str
 ) -> int:
@@ -1862,6 +1927,32 @@ async def _persist_journal_or_done_item(
             action_payload["score_after"] = karma_res.get("score_after")
             if not repo._normalize_task_tokens(item.title)[1]:
                 action_title = task_title
+
+    reg_probe = f"{item.title} {item.source_quote}".strip()
+    if (
+        not is_student_mode(ctx.user)
+        and is_module_enabled(ctx.user, "home")
+        and (entry_type == "done" or (entry_type == "diary" and _REGULAR_DONE_HINT_RE.search(reg_probe)))
+    ):
+        await repo.ensure_regular_tasks(ctx.db, int(ctx.user["id"]), ctx.local_date)
+        reg_tasks = rows_to_dicts(
+            await repo.list_regular_tasks(ctx.db, int(ctx.user["id"]), due_only=False, local_date=ctx.local_date)
+        )
+        matched_reg = _match_regular_task_by_text(reg_tasks, reg_probe)
+        if matched_reg and str(matched_reg.get("last_done_date") or "") != ctx.local_date:
+            updated_reg = await repo.mark_regular_done(
+                ctx.db,
+                int(ctx.user["id"]),
+                int(matched_reg["id"]),
+                ctx.local_date,
+                actor_name=str(ctx.user.get("name") or ""),
+            )
+            if updated_reg:
+                action_payload["completed_regular_task_id"] = int(updated_reg["id"])
+                action_payload["completed_regular_task_title"] = str(updated_reg.get("title") or "")
+                action_payload["completed_regular_next_due"] = str(updated_reg.get("next_due_date") or "")
+                if entry_type == "diary":
+                    entry_type = "done"
 
     entry_id = await repo.create_journal_entry(
         ctx.db,
@@ -3428,6 +3519,118 @@ async def _append_wrapup_priorities_or_support(
     return support_reply
 
 
+_HABIT_DISABLE_BREAKFAST_RE = re.compile(
+    r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+(?:завтракаю|ем\s+по\s+утрам|ем\s+утром)\b|"
+    r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?завтрак\w*\b)"
+)
+_HABIT_DISABLE_LUNCH_RE = re.compile(
+    r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+обедаю\b|\bв\s+обед\s+не\s+ем\b|\bбез\s+обеда\b|"
+    r"\bтолько\s+завтрак\s+и\s+ужин\b|"
+    r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?обед\w*\b)"
+)
+_HABIT_DISABLE_DINNER_RE = re.compile(
+    r"(?iu)(?:\b(?:я\s+|обычно\s+|вообще\s+)?не\s+ужинаю\b|\bвечером\s+не\s+ем\b|"
+    r"\b(?:отключи|убери|не\s+напоминай\s+про)\s+(?:слот\s+)?ужин\w*\b)"
+)
+_ONE_OFF_SKIP_SLOT_RE = re.compile(
+    r"(?iu)\b(?:сегодня|щас|сейчас|пропускаю|пропущу|не\s+буду|не\s+стал[аи]?|не\s+успел[аи]?)\b"
+)
+_EXPLICIT_DISABLE_CMD_RE = re.compile(
+    r"(?iu)\b(?:отключи|убери|не\s+напоминай|обычно|вообще|только\s+завтрак\s+и\s+ужин)\b"
+)
+
+
+_EXTRA_SLOT_PREF_CONTENT_RE = re.compile(
+    r"(?iu)\b(?:работа|офис|весом|купил|потратил|напомни|задач|проснул|выпил|съел)\b"
+)
+
+
+def _extract_habitual_disabled_meal_slots(raw_text: str) -> list[str]:
+    clean = str(raw_text or "").strip().replace("ё", "е")
+    if not clean:
+        return []
+    if _ONE_OFF_SKIP_SLOT_RE.search(clean) and not _EXPLICIT_DISABLE_CMD_RE.search(clean):
+        return []
+    found: list[str] = []
+    if _HABIT_DISABLE_BREAKFAST_RE.search(clean):
+        found.append("breakfast")
+    if _HABIT_DISABLE_LUNCH_RE.search(clean):
+        found.append("lunch")
+    if _HABIT_DISABLE_DINNER_RE.search(clean):
+        found.append("dinner")
+    return found
+
+
+async def _try_handle_pulse_slot_preference(
+    db,
+    user: dict[str, Any],
+    inbox_row: dict[str, Any],
+    raw_text: str,
+    now_utc: datetime.datetime,
+) -> tuple[Optional[InboxProcessOutcome], str]:
+    """Обработать фразу вроде «я не обедаю» и сразу выключить слот Пульса и плана дня."""
+    if is_student_mode(user):
+        return None, ""
+    slots = _extract_habitual_disabled_meal_slots(raw_text)
+    if not slots:
+        return None, ""
+
+    disabled_names: list[str] = []
+    first_slot = slots[0]
+    for slot_key in slots:
+        res = await pulse_service.set_pulse_slot_enabled(db, user, slot_key, False, now_utc=now_utc)
+        if res.get("ok"):
+            disabled_names.append(str(res.get("title") or slot_key))
+    if not disabled_names:
+        return None, ""
+
+    refreshed_user = await repo.get_user(db, int(user["id"]))
+    if refreshed_user:
+        user.update(dict(refreshed_user))
+
+    names_txt = ", ".join(f"«{_esc(n)}»" for n in disabled_names)
+    clean_len = len(str(raw_text or "").strip())
+    is_pure_pref = clean_len <= 60 and not _EXTRA_SLOT_PREF_CONTENT_RE.search(raw_text or "")
+    if not is_pure_pref:
+        return None, f"🚫 Отключила слот {names_txt} в Пульсе и плане дня — больше не буду дёргать и штрафовать за него.\n\n"
+
+    inbox_id = int(inbox_row["id"])
+    uid = int(user["id"])
+    await repo.update_inbox_message(db, inbox_id, status="processed")
+    updated_row = await repo.get_inbox_message(db, uid, inbox_id) or inbox_row
+    v_line = _voice_prefix_line(updated_row)
+    body = (
+        f"👌 Поняла! Отключила слот {names_txt} в Пульсе и плане дня — "
+        "больше не буду присылать чек-ины и списывать карму за него."
+    )
+    first_lbl = pulse_service.SLOT_TITLES.get(first_slot, first_slot)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"↩️ Вернуть «{first_lbl}»", callback_data=f"pulse:slot_toggle:{first_slot}"),
+                InlineKeyboardButton(text="⚙️ Слоты дня", callback_data="pulse:slots_menu"),
+            ]
+        ]
+    )
+    _append_dialog_turn(uid, "user", raw_text, now_utc)
+    _append_dialog_turn(uid, "assistant", body, now_utc, meta={"query_type": "none"})
+    return (
+        InboxProcessOutcome(
+            inbox_id=inbox_id,
+            status="processed",
+            is_duplicate=False,
+            source=updated_row.get("source") or "text",
+            raw_text=raw_text,
+            actions=[],
+            clarifications=[],
+            used_llm=False,
+            reply_text=(f"{v_line}\n\n{body}" if v_line else body),
+            reply_markup=kb,
+        ),
+        "",
+    )
+
+
 async def _analyze_and_persist(
     db,
     user: dict[str, Any],
@@ -3447,6 +3650,14 @@ async def _analyze_and_persist(
     )
     if early_outcome is not None:
         return early_outcome
+
+    slot_outcome, slot_preface = await _try_handle_pulse_slot_preference(
+        db, user, inbox_row, raw_text, now_utc
+    )
+    if slot_outcome is not None:
+        return slot_outcome
+    if slot_preface:
+        preface_note = preface_note + slot_preface
 
     recent_ctx = _get_recent_context(uid, now_utc)
     ctx_for_parser = list(recent_ctx)

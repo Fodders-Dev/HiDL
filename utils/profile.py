@@ -86,3 +86,43 @@ def format_modules_list(modules: Sequence[str] | Mapping[str, Any]) -> list[str]
         if mod != "day" and mod in seq and mod not in ordered:
             ordered.append(mod)
     return ordered
+
+
+TOGGLEABLE_PULSE_SLOTS: tuple[str, ...] = (
+    "wake",
+    "breakfast",
+    "lunch",
+    "afternoon",
+    "dinner",
+    "winddown",
+    "bedtime",
+)
+
+
+def get_disabled_pulse_slots(user: Any) -> set[str]:
+    """Return a normalized set of disabled pulse slot_keys for a user."""
+    if user is None:
+        return set()
+    try:
+        raw = user.get("disabled_pulse_slots_json")
+    except AttributeError:
+        return set()
+    if raw is None or not str(raw).strip():
+        return set()
+    try:
+        parsed = json.loads(str(raw))
+    except Exception:
+        return set()
+    if not isinstance(parsed, (list, tuple, set)):
+        return set()
+    allowed = set(TOGGLEABLE_PULSE_SLOTS)
+    return {str(x).strip().lower() for x in parsed if str(x or "").strip().lower() in allowed}
+
+
+def is_pulse_slot_enabled(user: Any, slot_key: str) -> bool:
+    """Return whether a given pulse slot_key is enabled for the user."""
+    key = str(slot_key or "").strip().lower()
+    if not key:
+        return True
+    return key not in get_disabled_pulse_slots(user)
+

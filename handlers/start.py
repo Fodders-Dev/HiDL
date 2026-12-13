@@ -526,7 +526,7 @@ async def _finish_registration(
 
     active_names = ", ".join(MODULE_META[m][1] for m in chosen_modules if m in MODULE_META)
     mode_note = (
-        "🌿 Включён спокойный режим (без пингов сна/кармы, Агент дня в режиме «Якоря дня»)."
+        "🌿 Включён спокойный режим (без пингов сна/кармы, «Мой день» в режиме «Якоря дня»)."
         if start_mode == "calm"
         else "🔥 Включён полный режим (режим дня, сон и карма)."
     )
@@ -630,7 +630,7 @@ async def cmd_help(message: types.Message, db) -> None:
     elif mod_w:
         bullets.append("• 🌙 Сон и ритм — график сна и мягкие чек-ины")
     bullets.append("• 🗓 Расписание и 📓 Дневник — события, мысли и дела")
-    extra_names = ["🎬 Агент дня", "☕ Фокус"]
+    extra_names = ["🧭 Мой день", "☕ Фокус"]
     if mod_f:
         extra_names.append("🏠 Наш дом (пара)")
     if mod_h:

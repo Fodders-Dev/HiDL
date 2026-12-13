@@ -222,12 +222,13 @@ class FitnessNutritionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_3_smart_scales_parsing_trend_and_privacy(self) -> None:
         # Backdate an earlier scale reading so 30d trend captures recomposition
+        earlier_iso = (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - datetime.timedelta(days=15)).isoformat()
         await self.db.execute(
             """
             INSERT INTO weights (user_id, weight, body_fat_pct, muscle_mass_kg, water_pct, source, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (self.u1_id, 86.2, 24.5, 60.0, 54.0, "scale_text", "2026-11-10T08:00:00"),
+            (self.u1_id, 86.2, 24.5, 60.0, 54.0, "scale_text", earlier_iso),
         )
         await self.db.commit()
 

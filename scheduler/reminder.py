@@ -2015,26 +2015,24 @@ class ReminderScheduler:
         return sent_count
 
     async def _tick_weekly_review(self, now_utc: Optional[datetime.datetime] = None) -> int:
-        """Воскресный дайджест итогов недели (19:00–21:00 локально) для пользователей с проактивным агентом."""
-        pre = await self.conn.execute(
-            "SELECT 1 FROM agent_profiles WHERE enabled = 1 AND proactive_enabled = 1 LIMIT 1"
-        )
-        if not await pre.fetchone():
-            return 0
+        """Воскресный дайджест итогов недели (19:00–21:00 локально) для всех взрослых (и проактивных учеников)."""
         now = now_utc or utc_now()
-        user_ids = await repo.list_proactive_agent_user_ids(self.conn)
-        if not user_ids:
+        users = await repo.list_users(self.conn)
+        if not users:
             return 0
         from services import weekly_review_service
         from handlers.stats import _weekly_review_keyboard
 
-        users_map = await repo.list_users_by_ids(self.conn, user_ids)
+        proactive_ids = set(await repo.list_proactive_agent_user_ids(self.conn))
         sent_count = 0
-        for uid in user_ids:
-            user_row = users_map.get(int(uid))
-            if not user_row:
-                continue
+        for user_row in users:
             user = dict(user_row)
+            uid = int(user["id"])
+            student = is_student_mode(user)
+            if student and uid not in proactive_ids:
+                continue
+            if int(user.get("weekly_digest_enabled", 1) if user.get("weekly_digest_enabled") is not None else 1) == 0:
+                continue
             tz = str(user.get("timezone") or "UTC")
             local_today = local_date_str(now, tz)
             if user.get("quiet_mode") or (user.get("pause_until") and local_today <= str(user["pause_until"])):
@@ -2054,11 +2052,16 @@ class ReminderScheduler:
             if str(profile.get("last_weekly_review_week") or "") == week_key:
                 continue
             res = await weekly_review_service.build_weekly_review(self.conn, user, now_utc=now)
+            kb = _weekly_review_keyboard(
+                has_stale=bool(res.get("has_stale")),
+                mod_kitchen=bool(res.get("mod_kitchen")),
+                student=student,
+            )
             sent = await self._safe_send_message(
                 user,
                 local_today,
                 str(res["text_html"]),
-                reply_markup=_weekly_review_keyboard(),
+                reply_markup=kb,
                 parse_mode="HTML",
             )
             if sent:

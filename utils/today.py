@@ -618,7 +618,7 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
     )
     if student:
         kb_buttons.append([
-            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
             types.InlineKeyboardButton(text="📚 Учёба / Desk", callback_data="desk:main"),
         ])
         if state["first_pending_routine_row"]:
@@ -637,7 +637,7 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
         ])
     else:
         kb_buttons.append([
-            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
             types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
         ])
         if state.get("show_fresh_start"):
@@ -675,6 +675,13 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
                     callback_data="kitchen:fridge_expired_triage",
                 )
             )
+        if state.get("agent_blocks_today"):
+            opt_btns.append(types.InlineKeyboardButton(text="🌊 День поехал", callback_data="agent:replan_now"))
+        try:
+            if datetime.date.fromisoformat(str(state.get("local_date") or "")).weekday() == 6:
+                opt_btns.append(types.InlineKeyboardButton(text="📊 Итоги недели", callback_data="stats:week"))
+        except Exception:
+            pass
         opt_btns.append(types.InlineKeyboardButton(text="🗜 Коротко", callback_data="today:view:compact"))
         for i in range(0, len(opt_btns), 2):
             kb_buttons.append(opt_btns[i : i + 2])
@@ -758,10 +765,12 @@ def _build_compact_today(state: Dict[str, Any]) -> Tuple[str, types.InlineKeyboa
 
     kb_rows: List[List[types.InlineKeyboardButton]] = [
         [
-            types.InlineKeyboardButton(text="🎬 Агент дня", callback_data="agent:hub"),
+            types.InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
             types.InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
         ]
     ]
+    if agent_blocks_today:
+        kb_rows.append([types.InlineKeyboardButton(text="🌊 День поехал", callback_data="agent:replan_now")])
     if state.get("show_fresh_start"):
         kb_rows.append([types.InlineKeyboardButton(text="🌱 С чистого листа", callback_data="dplan:fresh_start")])
     kb_rows.append([

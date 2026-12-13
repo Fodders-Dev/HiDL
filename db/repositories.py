@@ -94,10 +94,12 @@ from db.repos.users_repo import (  # noqa: F401
     update_user_schedule,
     update_user_sick_freeze,
     update_user_sleep,
+    update_user_disabled_pulse_slots,
     update_user_sleep_confirmed,
     update_user_timezone,
     update_user_today_compact,
     update_user_wake,
+    update_user_weekly_digest_enabled,
     update_user_weekend_schedule,
     update_weight_prompt,
 )

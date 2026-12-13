@@ -288,7 +288,7 @@ _INBOX_SYSTEM_PROMPT = """Ты — умный роутер и модуль ра�
 - "meal_log": пользователь сообщает, что КОНКРЕТНО съел, выпил или поел на приём пищи ("поел суп", "съел овсянку с бананом", "выпил капучино на овсяном в Surf Coffee", "на обед был борщ", "пообедал борщом", "позавтракал сырниками"). В title укажи полное описание еды с граммами/местом.
 - "weight_log": замеры веса или умных весов ("взвесился 84.8, жир 22.1, мышцы 61").
 - "workout_log": выполненная тренировка/активность ("сделал 15 минут с гантелями", "пробежал 20 мин", "позанимался на турнике").
-- "pulse_log": только голая отметка Пульса БЕЗ конкретного блюда/названия еды (category: "wake"|"breakfast"|"lunch"|"dinner"|"water"|"teeth"|"bedtime", например "я поел", "уже позавтракал", "уже пообедал", "выпил воды", "почистил зубы", "ложусь спать"). НИКОГДА не возвращай pulse_log вместе с meal_log за одну и ту же еду (meal_log сам закроет Пульс), и не ставь category="wake" для завтрака/еды. Если сказано "съел овсянку и выпил воды" -> верни ОДНОВРЕМЕННО meal_log ("овсянка") и pulse_log (category="water").
+- "pulse_log": только голая отметка Пульса БЕЗ конкретного блюда/названия еды (category: "wake"|"breakfast"|"lunch"|"dinner"|"water"|"teeth"|"bedtime", например "я поел", "уже позавтракал", "уже пообедал", "выпил воды", "почистил зубы", "ложусь спать"). Поле title ВСЕГДА пиши по-русски ("Подъём", "Завтрак", "Обед", "Ужин", "Стакан воды", "Чистка зубов", "Отбой"). Если пользователь объединил два события Пульса ("проснулся и позавтракал", "встал и выпил воды") — верни ДВА отдельных элемента pulse_log (category="wake" и category="breakfast"/"water"). НИКОГДА не возвращай pulse_log за еду вместе с meal_log за ту же еду, и не ставь category="wake" для завтрака/еды. Если сказано "съел овсянку и выпил воды" -> верни ОДНОВРЕМЕННО meal_log ("овсянка") и pulse_log (category="water").
 - "rollover_tasks": перенести незавершённые дела/хвосты дня на завтра ("перенеси хвосты на завтра").
 - "shift_bedtime": перенести время отбоя сегодня на час HH:MM (time_hint="HH:MM", например "ложусь в 00:30").
 - "shift_wake": изменить время подъёма/будильника ("завтра подъёмы будут в 6:30", "подъём в 7:00", time_hint="HH:MM") или отметить день без будильника ("завтра без будильника").
@@ -1227,6 +1227,29 @@ def _guardrail_expense_item(item: ParsedInboxItem, quote: str) -> None:
         item.title = _capitalize_first(item.title)
 
 
+_PULSE_SLOT_TITLES_RU: dict[str, str] = {
+    "wake": "Подъём",
+    "breakfast": "Завтрак",
+    "lunch": "Обед",
+    "dinner": "Ужин",
+    "water": "Стакан воды",
+    "teeth": "Чистка зубов",
+    "bedtime": "Отбой",
+}
+
+_WAKE_COMPOUND_RE = re.compile(r"(?iu)\b(?:встал[аи]?|проснул(?:ся|ась))\b")
+
+_PULSE_COMPOUND_RULES = (
+    (_WAKE_COMPOUND_RE, "wake", "Подъём"),
+    (re.compile(r"(?iu)\bпозавтракал[аи]?\b"), "breakfast", "Завтрак"),
+    (re.compile(r"(?iu)\bпообедал[аи]?\b"), "lunch", "Обед"),
+    (re.compile(r"(?iu)\bпоужинал[аи]?\b"), "dinner", "Ужин"),
+    (re.compile(r"(?iu)\b(?:выпил[аи]?|попил[аи]?)\s+(?:стакан\s+)?вод\w*\b"), "water", "Стакан воды"),
+    (re.compile(r"(?iu)\bпочистил[аи]?\s+зуб\w*\b"), "teeth", "Чистка зубов"),
+    (re.compile(r"(?iu)\b(?:убрал[аи]?\s+(?:телефон|мобил\w*)|ложусь(?:\s+спать)?|иду\s+спать)\b"), "bedtime", "Отбой"),
+)
+
+
 def _guardrail_pulse_log_item(item: ParsedInboxItem, quote: str) -> str:
     is_bare_pulse = any(pat.search(quote) for pat, _, _ in _PULSE_LOG_RULES)
     if not is_bare_pulse and _MEAL_LOG_EXPLICIT_RE.search(quote):
@@ -1240,10 +1263,15 @@ def _guardrail_pulse_log_item(item: ParsedInboxItem, quote: str) -> str:
             if pat.search(quote):
                 slot = slot_key
                 break
-    if slot == "wake" and "завтрак" in f"{item.title} {quote}".lower():
+    if slot == "wake" and "завтрак" in f"{item.title} {quote}".lower() and not _WAKE_COMPOUND_RE.search(quote):
         slot = "breakfast"
     item.category = slot
-    item.title = _capitalize_first(item.title or quote)
+    raw_t = (item.title or "").strip()
+    low_t = raw_t.lower()
+    if not raw_t or low_t in _PULSE_SLOT_TITLES_RU or low_t in {"приём пищи", "прием пищи"}:
+        item.title = _PULSE_SLOT_TITLES_RU.get(slot, "Приём пищи")
+    else:
+        item.title = _capitalize_first(raw_t)
     return "pulse_log"
 
 
@@ -1437,6 +1465,27 @@ def _classify_control_clause(
         ]
 
     if not _PULSE_NEG_RE.search(clause):
+        # Сначала проверяем сложную фразу (напр. «проснулся и позавтракал») без конкретных блюд
+        if not _MEAL_LOG_EXPLICIT_RE.search(clause):
+            compound_hits: list[ParsedInboxItem] = []
+            seen_slots: set[str] = set()
+            for pat, slot_key, slot_label in _PULSE_COMPOUND_RULES:
+                if pat.search(clause) and slot_key not in seen_slots:
+                    seen_slots.add(slot_key)
+                    compound_hits.append(
+                        _apply_guardrails(
+                            ParsedInboxItem(
+                                kind="pulse_log",
+                                title=slot_label,
+                                source_quote=clause,
+                                category=slot_key,
+                            ),
+                            now_utc=now_utc,
+                            tz_str=tz_str,
+                        )
+                    )
+            if len(compound_hits) >= 2:
+                return compound_hits
         for pat, slot_key, slot_label in _PULSE_LOG_RULES:
             if pat.search(clause):
                 return [
@@ -2189,10 +2238,30 @@ def validate_and_normalize_llm_items(
                 it.kind == "pulse_log"
                 and (
                     it.category in {"breakfast", "lunch", "dinner"}
-                    or (it.category == "wake" and "завтрак" in f"{it.title} {it.source_quote}".lower())
+                    or (it.category == "wake" and "завтрак" in f"{it.title} {it.source_quote}".lower() and not _WAKE_COMPOUND_RE.search(it.source_quote))
                 )
             )
         ]
+    # Если пользователь в одной фразе сказал «проснулся и позавтракал/поел/выпил воды», не теряем Подъём.
+    if (
+        _WAKE_COMPOUND_RE.search(raw_text)
+        and not _PULSE_NEG_RE.search(raw_text)
+        and any(
+            it.kind == "meal_log"
+            or (it.kind == "pulse_log" and it.category in {"breakfast", "lunch", "dinner", "water"})
+            for it in out
+        )
+        and not any(it.kind == "pulse_log" and it.category == "wake" for it in out)
+    ):
+        out.insert(
+            0,
+            ParsedInboxItem(
+                kind="pulse_log",
+                title="Подъём",
+                source_quote=raw_text,
+                category="wake",
+            ),
+        )
     return _dedupe_items(out)
 
 

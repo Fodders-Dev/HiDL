@@ -22,7 +22,7 @@ async def _collect_user_activity_dates(conn: aiosqlite.Connection) -> Dict[int, 
         "SELECT user_id, entry_date AS d FROM journal_entries WHERE is_deleted = 0",
         "SELECT user_id, local_date AS d FROM meal_logs",
         "SELECT user_id, local_date AS d FROM pulse_checkins WHERE status = 'done'",
-        "SELECT user_id, substr(updated_at, 1, 10) AS d FROM pantry_items WHERE is_active = 1",
+        "SELECT user_id, substr(updated_at, 1, 10) AS d FROM pantry_items",
     )
     for sql in queries:
         try:
@@ -131,7 +131,7 @@ async def build_retention_report(
         "tasks_done_7d": ("SELECT COUNT(*) FROM day_plan_items WHERE done = 1 AND substr(updated_at, 1, 10) >= ?", (d7_start,)),
         "blocks_done_7d": ("SELECT COUNT(*) FROM agent_day_blocks WHERE status = 'done' AND plan_date >= ?", (d7_start,)),
         "meals_7d": ("SELECT COUNT(*) FROM meal_logs WHERE local_date >= ?", (d7_start,)),
-        "pantry_updated_7d": ("SELECT COUNT(*) FROM pantry_items WHERE is_active = 1 AND substr(updated_at, 1, 10) >= ?", (d7_start,)),
+        "pantry_updated_7d": ("SELECT COUNT(*) FROM pantry_items WHERE substr(updated_at, 1, 10) >= ?", (d7_start,)),
         "vault_wardrobe_7d": (
             "SELECT (SELECT COUNT(*) FROM life_vault_items WHERE substr(created_at, 1, 10) >= ?) + "
             "(SELECT COUNT(*) FROM wardrobe_items WHERE substr(created_at, 1, 10) >= ?)",
