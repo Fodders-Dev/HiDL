@@ -1,14 +1,14 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 25 (`HiDL = Единый Личный Агент`, готов к деплою на `rodnya`).
-- **Продакшен (`rodnya`, `130.12.46.239`):** после аптайма и пересборки ядра/перезагрузки VM на 62YUN от `2026-12-13` сервисы `hidl.service` и `hidl-mcp.service` работают, БД `quick_check: ok`. Текущий код Sprint 25 отправляется на прод.
+- **Релиз / Спринт:** Sprint 25 (`HiDL = Единый Личный Агент`), выкачен на `rodnya` (`74daf5a`).
+- **Продакшен (`rodnya`, `130.12.46.239`):** сервисы `hidl.service` и `hidl-mcp.service` → `active / active`, `Run polling for bot @HiDL_bot`, бэкап `/var/lib/hidl/backups/hidl_pre_sprint25.db` (`BACKUP_QUICK_CHECK: ok`), продовая БД `PROD_DB_QUICK_CHECK: ok`, `SPRINT25_COLS_PRESENT: True`.
 
 ## Что сделано в Sprint 25
 1. **Фикс прод-багов (аудит 2026-12-08..13):**
    - `db/repos/karma_pulse_repo.py`: атомарный `INSERT OR IGNORE INTO day_plans` в `rollover_unfinished_day_plan_items` и `sync_overdue_day_plan_items` (фикс гонки `IntegrityError: UNIQUE constraint failed: day_plans.user_id, day_plans.plan_date`).
    - `handlers/wellness.py`: безопасный ответ на callback (`_safe_callback_answer`) + `safe_edit` + скрытие строки кармы при `karma_enabled=0`.
    - `services/fitness_nutrition.py`: расширено уточнение блюда (`looks_like_meal_clarification`) для фраз вида «Хлеба гр.150. Сыров гр.100», без молока/сахара.
-   - `services/analytics_service.py`: убрана фильтрация удалённых `pantry_items` (`is_active = 1`) при сборе активности и метрик за 7 дней.
+   - `services/analytics_service.py`: убрана фильтрация удалённых `pantry_items` (`is_active = 1`) при сборе активности и метрик за 7 дней (на проде теперь корректно видны `Обновлений холодильника: 4`).
 2. **Умный планировщик дня (`services/day_agent_service.py`, `db/repos/day_agent_repo.py`):**
    - Биологические окна питания, спорта, прогулок, выездов и домашних дел (завтрак не в `21:40`, ужин и тяжёлые дела не перед сном, пропуск отключённых и уже съеденных слотов питания).
    - Город профиля по умолчанию определяется из `users.timezone` (`Asia/Novosibirsk` → `Новосибирск`).
@@ -22,4 +22,5 @@
    - Составной `pulse_log` («Проснулся и позавтракал» → `wake` + `breakfast` с русскими названиями) и авто-закрытие совпадающих регулярных дел по дому (`_match_regular_task_by_text`).
 
 ## Проверки
-- Локально: `python -m unittest discover -s tests -p "test_*.py"` → **Ran 328 tests in 220.105s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**; проверка аннотаций → `ANNOTATIONS_OK`.
+- Локально: `python -m unittest discover -s tests -p "test_*.py"` → **Ran 328 tests in 220.105s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**.
+- На `rodnya` (Python 3.12): `tests/test_sprint{18,20,21,22,23,24,25}_*.py` → **Ran 36 tests in 22.183s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `tools.retention_report` → ОК; `RESTART_MS: 6339`.
