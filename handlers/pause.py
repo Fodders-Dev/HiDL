@@ -1,6 +1,7 @@
 import datetime
 
 from aiogram import Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.filters import Command
 
@@ -12,6 +13,16 @@ from utils.affirmations import random_affirmation_text
 from utils.user import ensure_user
 
 router = Router()
+
+
+async def _safe_answer(callback: types.CallbackQuery, text: str | None = None) -> None:
+    try:
+        if text is None:
+            await callback.answer()
+        else:
+            await callback.answer(text)
+    except TelegramBadRequest:
+        pass
 
 
 @router.message(lambda m: (m.text or "").strip().casefold() in {"😴 сон и пауза", "сон и пауза"})
@@ -31,7 +42,38 @@ def _pause_menu_keyboard() -> InlineKeyboardMarkup:
 @router.callback_query(lambda c: c.data == "pause:menu")
 async def pause_menu_callback(callback: types.CallbackQuery) -> None:
     await callback.message.answer("Можно включить паузу на день или настроить сон.", reply_markup=_pause_menu_keyboard())
-    await callback.answer()
+    await _safe_answer(callback)
+
+
+@router.callback_query(lambda c: bool(c.data and c.data.startswith("pause:quick:")))
+async def pause_quick_action(callback: types.CallbackQuery, db) -> None:
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    raw = str(callback.data or "").rsplit(":", 1)[-1]
+    try:
+        days = int(raw)
+    except ValueError:
+        await _safe_answer(callback, "Некорректный срок паузы")
+        return
+    if days not in {1, 2, 3, 7}:
+        await _safe_answer(callback, "Доступны паузы на 1, 2, 3 или 7 дней")
+        return
+    now_utc = utc_now()
+    if days == 1:
+        until = local_date_str(now_utc, user["timezone"])
+    else:
+        until = local_date_plus_days(now_utc, user["timezone"], days - 1)
+    await repo.set_user_pause(db, user["id"], until)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="▶️ Снять паузу", callback_data="pause:resume")]
+        ]
+    )
+    await callback.message.answer(
+        f"🧘 Тихая пауза включена до <b>{format_date_display(until)}</b> включительно — не дёргаю и не штрафую.\n"
+        "Хорошей дороги / отдыха. Вернуть раньше можно кнопкой ниже.",
+        reply_markup=kb,
+    )
+    await _safe_answer(callback, "Пауза включена")
 
 
 @router.callback_query(lambda c: c.data in {"pause:one_day", "pause:resume"})
@@ -45,7 +87,7 @@ async def pause_menu_action(callback: types.CallbackQuery, db) -> None:
         await repo.set_user_pause(db, user["id"], until)
         text = f"Пауза включена до {format_date_display(until)}."
     await callback.message.answer(text, reply_markup=main_menu_keyboard(dict(user)))
-    await callback.answer()
+    await _safe_answer(callback)
 
 
 @router.message(Command("pause"))

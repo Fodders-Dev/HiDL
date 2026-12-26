@@ -280,18 +280,23 @@ class M5PulseUxMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_new["karma"]["delta"], 5)
 
     async def test_4_three_miss_slot_off_suggestion_and_dedicated_callback(self) -> None:
+        from utils.time import local_date_str, utc_now
+
         uid = await repo.create_user(self.db, 50004, "Наталья", "Asia/Novosibirsk", "06:30", "23:00")
         user = dict(await repo.get_user(self.db, uid))
-        for i, d_str in enumerate(("2026-12-10", "2026-12-11", "2026-12-12")):
+        today_s = local_date_str(utc_now(), "Asia/Novosibirsk")
+        today_d = datetime.date.fromisoformat(today_s)
+        prev_dates = [(today_d - datetime.timedelta(days=k)).isoformat() for k in (3, 2, 1)]
+        for i, d_str in enumerate(prev_dates):
             st = "ignored" if i < 2 else "skipped"
             await repo.upsert_pulse_checkin(
                 self.db, uid, d_str, "lunch", "food", f"{d_str}T06:00:00", f"{d_str}T06:00:00", status=st
             )
         today_chk = await repo.upsert_pulse_checkin(
-            self.db, uid, "2026-12-13", "lunch", "food", "2026-12-13T06:00:00", "2026-12-13T06:00:00", status="pending"
+            self.db, uid, today_s, "lunch", "food", f"{today_s}T06:00:00", f"{today_s}T06:00:00", status="pending"
         )
 
-        ctx = await pulse_service._gather_slot_context(self.db, user, "2026-12-13", "lunch")
+        ctx = await pulse_service._gather_slot_context(self.db, user, today_s, "lunch")
         self.assertTrue(ctx.get("suggest_disable_slot"))
         ks = await repo.get_or_create_karma_state(self.db, uid)
         _, kb = pulse_service.build_pulse_message(today_chk, ks, level=1, context=ctx, user=user)

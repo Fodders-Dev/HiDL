@@ -35,6 +35,7 @@ from services.inbox_parser import (
     ParsedInboxItem,
     analyze_inbox_text,
     compute_one_time_last_sent,
+    is_disrupted_routine_signal,
     is_explicit_recipe_capture,
     is_sick_signal,
     normalize_text_with_vocab,
@@ -431,6 +432,25 @@ def build_inbox_keyboard(
         rows.append(
             [InlineKeyboardButton(text="🤒 Заморозить штрафы на 24ч", callback_data="pulse:sick:confirm")]
         )
+
+    if (
+        is_disrupted_routine_signal(raw_text)
+        and not sick_hit
+        and not (user and is_student_mode(user))
+    ):
+        already_paused = False
+        if user:
+            p_until = str(user.get("pause_until") or "").strip()
+            if p_until:
+                tz = str(user.get("timezone") or "UTC")
+                already_paused = local_date_str(utc_now(), tz) <= p_until
+        if not already_paused:
+            rows.append(
+                [
+                    InlineKeyboardButton(text="🧘 Пауза на 1 дн.", callback_data="pause:quick:1"),
+                    InlineKeyboardButton(text="🧘 Пауза на 2 дн.", callback_data="pause:quick:2"),
+                ]
+            )
 
     if intent == "support":
         rows.append(

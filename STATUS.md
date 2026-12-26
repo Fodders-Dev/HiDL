@@ -1,28 +1,23 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 26 (`cdc7282` on `main`), глубокий аудит прода и повышение интеллекта HiDL, выкачен на `rodnya`.
-- **Продакшен (`rodnya`, `130.12.46.239`):**
-  - `hidl.service` и `hidl-mcp.service` → `active / active`, `Run polling for bot @HiDL_bot`, `Recovered 2 stuck inbox_messages on startup`, 0 `DeprecationWarning` / traceback'ов.
-  - Бэкап `/var/lib/hidl/backups/hidl_pre_sprint26.db` (`BACKUP_QUICK_CHECK: ok`), продовая БД `PROD_DB_QUICK_CHECK: ok`, `SPRINT26_COLS_PRESENT: True`.
-  - Инвариант `wellness_settings.meal_profile='vegan'` (`user_id=1`) сохранён; `agent_profiles.city` для `user_id=7` (`Asia/Novosibirsk`) автоматически выровнен на `'Новосибирск'`.
+- **Релиз / Спринт:** Sprint 27 (`Тихий, нетоксичный и контекстный HiDL`), готов к выкату на `rodnya`.
+- **Аудит прода (`rodnya`, `2026-12-13..2026-12-26`):** техсостояние стабильно (`active / active`, `QUICK_CHECK: ok`, `0` ошибок приложения/MCP), но реальный usage упал (`WAU=1`, `DAU=0`, `15` апдейтов за 14д): бот спамил 6 слотами в день при `score=0`, `dinner` и `winddown` выстрелили одновременно `2026-12-25 23:12 MSK`, Наталья поставила паузу до `2027-01-19`, `30` `meal_plans` висели в `'planned'`, `2026-12-25 06:54` поймал `SIGKILL` на `SIGTERM`.
 
-## Что сделано в Sprint 26 (M1–M5)
-1. **M1 (БД и APScheduler):**
-   - 100% паритет `db/repositories.py`, `city_is_custom` + `sync_agent_city_for_timezone`, атомарный lock+claim `rollover_unfinished_day_plan_items`, проверка `user_id` в `mark_day_plan_item_done`.
-   - `postpone_regular_task` от `max(current_due, today)` + `_tick_regular_tasks_hygiene`, восстановление зависших `inbox_messages`, `dialog_history_json` в `user_profile_memory`, `misfire_grace_time=300` + `_run_job_guarded` + async heartbeat.
-2. **M2 (NL, STT и диалог):**
-   - Мульти-клаузы `#150`/`#143` (`HH:MM.` сплит, `meal_times` merge, `activity_level`, без записи в `diary` и без изменения `meal_profile`), NL срок годности (`pantry_expiry`, `#138`), STT `prompt_hint` + фонетический словарь (`мута` → `нут` с защитой коротких слов).
-   - Персистентный диалог (`да`/`нет`/`выбираю`/`я так всегда ем!`), `'failed'`-защита инбокса, `student`-изоляция `context_builder`, Delete-first `handlers/natural.py`.
-3. **M3 (Агент дня и проактивность):**
-   - Перенос ночного `sleep_time` (`00:30`+) во всех операциях и сдвигах, пост-буфер встреч `15м`, учёт `meal_times`, спокойный `anchors`, группировка и амнистия `>14д` хвостов.
-   - Проактивный `advice_service` (просрочка, `'expired'` меню, 3+ пропуска) и 1-тап `pulse:slot_off` в `/week`.
-4. **M4 (Кухня, холодильник и КБЖУ):**
-   - Исключение просрочки из `have`, `+10` бонуса, адаптации, списания и экспорта; авто-архивация прошлых `meal_plans` (`'expired'`).
-   - Строгая изоляция `vegan` от мясных/молочных блюд партнёра, словарный и привычный разбор в `fitness_nutrition`.
-5. **M5 (Пульс, Карма, UX и MCP):**
-   - `SLOT_MAX_AGE` (`#10892`), окна `105м/120м` (`#10884`/`#116`), баланс кармы (`-5`/`-2`/`+4..+6`) + динамический `grace_refund`, 1-тап `pulse:slot_off:<slot>` и `is_student` в `cb_pulse_hygiene`.
-   - `more:menu(user)`, `food:plate` → `nutrition.render_kbju_card`, `utils/today` амнистия `ancient_stale`, `mcp_server` `user_id` ownership и чистый shutdown без `DeprecationWarning`.
+## Что сделано в Sprint 27
+1. **Адаптивная тишина и коллапс слотов (`services/pulse_service.py`):**
+   - При наложении слотов (`next_slot <= now + 45 мин`) более ранний слот тихо закрывается как `skipped` (фикс двойного выстрела `dinner` + `winddown`).
+   - При `>= 4` игнорах на `>= 2` разных днях и `0` выполненных за 3 дня пульс автоматически включает тихую паузу на 7 дней с одним сообщением и кнопкой `▶️ Вернуть пульс` (`pause:resume`).
+   - При `score=0` подавлен спам `«Карма: -5 → 0/100»`.
+2. **Мягкие весы и фоновая гигиена меню (`scheduler/reminder.py`):**
+   - `_tick_weight_prompt` пропускает пользователей в тишине пульса (`is_user_in_pulse_silence`) и не штрафует за пропуск весов при `score <= 0`.
+   - `_tick_regular_tasks_hygiene` архивирует просроченные `meal_plans` (`plan_date < today`) в `'expired'` в фоне без открытия кухни.
+3. **Пауза из жизненного контекста (`services/{inbox_parser,inbox_service}.py`, `handlers/pause.py`):**
+   - `is_disrupted_routine_signal` ловит перелёты, дорогу, командировку и сбитый режим (с защитой от отрицаний/вопросов) и добавляет 1-тап кнопки `🧘 Пауза на 1 дн.` / `🧘 Пауза на 2 дн.` (`pause:quick:1|2`).
+   - `pause_quick_action` и `_safe_answer` защищены от протухших callback.
+4. **Чистый shutdown и снижение шума логов (`main.py`):**
+   - `_TelegramPollingNoiseFilter` троттлит повторяющиеся транзиентные `Failed to fetch updates` / `Sleep for ...` ошибки (cooldown 600 с на маркер).
+   - `start_polling(polling_timeout=10, handle_signals=True, close_bot_session=False)` исключает двойное закрытие сессии при `SIGTERM`.
 
 ## Проверки
-- Локально (Gate 1): `python -m unittest discover -s tests -p "test_*.py"` → **Ran 368 tests in 302.289s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**; `tools.simulate_ui` (`onboarding`, `morning_routine`, `natural_language`) → OK; `utcnow_ok`, `parity_ok`.
-- На `rodnya` (Python 3.12): `test_m1..m5` + `test_challenger_shard1..3_regressions` → **Ran 40 tests in 24.117s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**.
+- Локально: `utcnow_ok`; полный прогон `tests/test_*.py` — `373/374` (1 устаревшая дата `2026-12-13` в `test_m5_pulse_ux_mcp.py` переведена на относительные даты и перепроверена вместе с `test_sprint27` и `tests.smoke`).
+- Продакшен `rodnya`: выкат и проверка — следующий шаг.

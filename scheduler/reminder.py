@@ -135,10 +135,10 @@ class ReminderScheduler:
         return len(recovered)
 
     async def _tick_regular_tasks_hygiene(self, now_utc: Optional[datetime.datetime] = None) -> int:
-        """Подтянуть зависшие (>30 дней) регулярные дела по дому к следующей актуальной дате."""
+        """Подтянуть зависшие (>30 дней) регулярные дела и архивировать прошлые meal_plans."""
         now = now_utc or utc_now()
         approx_cutoff = (now.date() - datetime.timedelta(days=29)).isoformat()
-        pre = await self.conn.execute(
+        pre_reg = await self.conn.execute(
             """
             SELECT 1 FROM regular_tasks
             WHERE (is_active IS NULL OR is_active = 1)
@@ -149,25 +149,52 @@ class ReminderScheduler:
             """,
             (approx_cutoff,),
         )
-        if not await pre.fetchone():
+        has_stale_reg = bool(await pre_reg.fetchone())
+
+        meal_cutoff = (now.date() + datetime.timedelta(days=1)).isoformat()
+        pre_meal = await self.conn.execute(
+            """
+            SELECT 1 FROM meal_plans
+            WHERE status = 'planned'
+              AND plan_date IS NOT NULL
+              AND plan_date != ''
+              AND plan_date < ?
+            LIMIT 1
+            """,
+            (meal_cutoff,),
+        )
+        has_stale_meal = bool(await pre_meal.fetchone())
+
+        if not has_stale_reg and not has_stale_meal:
             return 0
         users = await repo.list_users(self.conn)
         updated_total = 0
+        archived_meals = 0
         for user_row in users:
             user = dict(user_row)
-            if is_student_mode(user) or not is_module_enabled(user, "home"):
+            if is_student_mode(user):
                 continue
+            uid = int(user["id"])
             local_today = local_date_str(now, user.get("timezone") or "UTC")
-            updated_total += await repo.fast_forward_stale_regular_tasks(
-                self.conn,
-                int(user["id"]),
-                local_today,
-                max_overdue_days=30,
-                reset_to_frequency=True,
-            )
+            if has_stale_reg and is_module_enabled(user, "home"):
+                updated_total += await repo.fast_forward_stale_regular_tasks(
+                    self.conn,
+                    uid,
+                    local_today,
+                    max_overdue_days=30,
+                    reset_to_frequency=True,
+                )
+            if has_stale_meal and is_module_enabled(user, "kitchen"):
+                archived_meals += await repo.archive_stale_meal_plans(
+                    self.conn,
+                    uid,
+                    local_today,
+                )
         if updated_total:
             log_debug(f"[regular_tasks_hygiene] fast-forwarded {updated_total} stale tasks")
-        return updated_total
+        if archived_meals:
+            log_debug(f"[meal_plans_hygiene] archived {archived_meals} expired meal_plans")
+        return updated_total + archived_meals
 
     def start(self) -> None:
         base = datetime.datetime.now(datetime.timezone.utc)
@@ -1245,6 +1272,8 @@ class ReminderScheduler:
                 continue
 
             uid = int(user["id"])
+            if await pulse_service.is_user_in_pulse_silence(self.conn, uid, local_date):
+                continue
             today_d = datetime.date.fromisoformat(local_date)
             latest = await repo.get_latest_weight(self.conn, uid)
             days_since: Optional[int] = None
@@ -1290,6 +1319,8 @@ class ReminderScheduler:
             if days_since is not None and days_since >= 7 and coach != "gentle":
                 k_state_now = await repo.get_or_create_karma_state(self.conn, uid)
                 cur_score = int(k_state_now.get("score") if k_state_now.get("score") is not None else 70)
+                if cur_score <= 0:
+                    should_fine = False
                 if should_fine:
                     sick_now = karma_service.is_sick_freeze_active(user, now)
                     karma_line = (

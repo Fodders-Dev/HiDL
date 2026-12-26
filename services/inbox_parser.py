@@ -179,6 +179,27 @@ def is_sick_signal(text: str) -> bool:
     return bool(_SICK_SIGNAL_RE.search(clean))
 
 
+_DISRUPTED_ROUTINE_RE = re.compile(
+    r"(?iu)(?:\bна\s+самол[её]т\w*|\bсамол[её]т\w*\s+сегодня|\bперел[её]т\w*|\bлечу\b|\bвылета[юем]\b|"
+    r"\bаэропорт\w*|\bночн(?:ой|ого|ым)\s+рейс\w*|\bв\s+дорог[еу]\b|\bв\s+поезд[еу]\b|"
+    r"\bкомандировк\w*|\bджетлаг\w*|\bрежим\s+сбит\b|\bсби(?:лся|л|ла)\s+режим\b|"
+    r"\bне\s+спал[аи]?\s+всю\s+ночь\b|\bвсю\s+ночь\s+не\s+спал[аи]?\b)"
+)
+_DISRUPTED_ROUTINE_NEGATED_RE = re.compile(
+    r"(?iu)\b(?:не\s+лечу|не\s+в\s+дороге|режим\s+не\s+сбит)\b"
+)
+
+
+def is_disrupted_routine_signal(text: str) -> bool:
+    """Проверить, сообщает ли пользователь о дороге/перелёте/сбитом режиме."""
+    clean = (text or "").strip()
+    if not clean or _DISRUPTED_ROUTINE_NEGATED_RE.search(clean):
+        return False
+    if clean.endswith("?"):
+        return False
+    return bool(_DISRUPTED_ROUTINE_RE.search(clean))
+
+
 _EXPLICIT_RECIPE_START_RE = re.compile(r"^(?:запиши|сохрани|добавь)\s+(?:этот\s+)?рецепт\b")
 _RECIPE_INGREDIENTS_LINE_RE = re.compile(r"(?im)^\s*(?:ингредиент\w*|понадобится|состав|продукты)\b")
 _RECIPE_STEPS_LINE_RE = re.compile(

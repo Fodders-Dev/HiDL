@@ -48,6 +48,11 @@ SLOT_DEFAULT_REWARDS: Dict[str, int] = {
 IGNORE_PENALTY = -5
 SKIP_PENALTY = -2
 
+OVERLAP_COLLAPSE_MINUTES = 45
+AUTO_QUIET_DAYS = 3
+AUTO_QUIET_MIN_IGNORED = 4
+AUTO_QUIET_PAUSE_DAYS = 7
+
 SLOT_MAX_AGE: Dict[str, datetime.timedelta] = {
     "wake": datetime.timedelta(hours=4),
     "breakfast": datetime.timedelta(hours=3, minutes=30),
@@ -1714,12 +1719,108 @@ async def _ensure_due_pulse_slots(
         )
 
 
+async def _has_imminent_next_slot(
+    db,
+    user: Dict[str, Any],
+    checkin: Dict[str, Any],
+    sched_dt: datetime.datetime,
+    now: datetime.datetime,
+    wellness: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Вернуть True, если следующий слот пульса уже наступил или наступит < 45 мин."""
+    uid = int(user["id"])
+    cid = int(checkin["id"])
+    horizon_dt = now + datetime.timedelta(minutes=OVERLAP_COLLAPSE_MINUTES)
+    cur = await db.execute(
+        """
+        SELECT 1 FROM pulse_checkins
+        WHERE user_id = ?
+          AND id != ?
+          AND status IN ('pending', 'snoozed')
+          AND scheduled_at_utc > ?
+          AND scheduled_at_utc <= ?
+        LIMIT 1
+        """,
+        (uid, cid, sched_dt.isoformat(), horizon_dt.isoformat()),
+    )
+    if await cur.fetchone():
+        return True
+
+    chk_local_date = str(checkin.get("local_date") or "").strip()
+    if not chk_local_date:
+        return False
+    cur_slot = str(checkin.get("slot_key") or "")
+    for slot in compute_daily_slots(user, wellness, chk_local_date):
+        if slot["slot_key"] == cur_slot:
+            continue
+        other_dt = slot["scheduled_at_utc"]
+        if sched_dt < other_dt <= horizon_dt:
+            return True
+    return False
+
+
+async def _should_trigger_auto_quiet(
+    db,
+    uid: int,
+    eff_local_date: str,
+) -> bool:
+    """True, если за последние 3 дня >= 4 игноров на >= 2 разных днях и 0 выполненных."""
+    try:
+        start_date = (
+            datetime.date.fromisoformat(eff_local_date)
+            - datetime.timedelta(days=AUTO_QUIET_DAYS - 1)
+        ).isoformat()
+    except Exception:
+        return False
+    cur = await db.execute(
+        """
+        SELECT local_date, status, COUNT(*) AS cnt
+        FROM pulse_checkins
+        WHERE user_id = ?
+          AND local_date >= ?
+          AND local_date <= ?
+          AND status IN ('done', 'ignored')
+        GROUP BY local_date, status
+        """,
+        (uid, start_date, eff_local_date),
+    )
+    rows = await cur.fetchall()
+    ignored_total = 0
+    ignored_dates: set[str] = set()
+    done_total = 0
+    for r in rows:
+        st = str(r["status"] if hasattr(r, "keys") else r[1])
+        dt = str(r["local_date"] if hasattr(r, "keys") else r[0])
+        cnt = int((r["cnt"] if hasattr(r, "keys") else r[2]) or 0)
+        if st == "done":
+            done_total += cnt
+        elif st == "ignored":
+            ignored_total += cnt
+            if cnt > 0:
+                ignored_dates.add(dt)
+    return (
+        done_total == 0
+        and ignored_total >= AUTO_QUIET_MIN_IGNORED
+        and len(ignored_dates) >= 2
+    )
+
+
+async def is_user_in_pulse_silence(
+    db,
+    uid: int,
+    local_date: str,
+) -> bool:
+    """True, если пользователь стабильно молчит на чек-ины (0 done и >= 4 ignored за 3 дня)."""
+    return await _should_trigger_auto_quiet(db, uid, local_date)
+
+
 async def _process_due_pulse_checkin(
     db,
     bot: Bot,
     checkin: Dict[str, Any],
     user_map: Dict[int, Dict[str, Any]],
     now: datetime.datetime,
+    wellness_map: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> int:
     uid = int(checkin["user_id"])
     user = user_map.get(uid)
@@ -1742,6 +1843,21 @@ async def _process_due_pulse_checkin(
     sched_dt = _parse_iso_utc(checkin.get("scheduled_at_utc"))
     max_age = SLOT_MAX_AGE.get(slot_key, DEFAULT_SLOT_MAX_AGE)
     if sched_dt is not None and (now - sched_dt) > max_age:
+        changed, _ = await repo.transition_pulse_checkin(
+            db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
+            expected_fields=_transition_snapshot(checkin), status="skipped",
+            resolved_at_utc=now.isoformat(), card_chat_id=None, card_message_id=None,
+        )
+        if changed:
+            await _clear_saved_card(bot, _card_ref(checkin))
+        return 0
+    user_wellness = wellness_map.get(uid) if wellness_map is not None else None
+    if user_wellness is None and wellness_map is None:
+        w_row = await repo.get_wellness(db, uid)
+        user_wellness = dict(w_row) if w_row else None
+    if sched_dt is not None and await _has_imminent_next_slot(
+        db, user, checkin, sched_dt, now, user_wellness
+    ):
         changed, _ = await repo.transition_pulse_checkin(
             db, int(checkin["id"]), user_id=uid, allowed_statuses=("pending", "snoozed"),
             expected_fields=_transition_snapshot(checkin), status="skipped",
@@ -1846,6 +1962,27 @@ async def _process_due_pulse_checkin(
         if not changed:
             return 0
         await _clear_saved_card(bot, old_card)
+
+        if await _should_trigger_auto_quiet(db, uid, eff_local_date):
+            pause_until = local_date_plus_days(now, tz, AUTO_QUIET_PAUSE_DAYS)
+            await repo.set_user_pause(db, uid, pause_until)
+            user["pause_until"] = pause_until
+            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+            resume_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="▶️ Вернуть пульс", callback_data="pause:resume")]
+                ]
+            )
+            quiet_msg = (
+                f"🤫 Похоже, сейчас не до чек-инов — ставлю напоминания на тихую паузу "
+                f"до <b>{html.escape(pause_until[8:10] + '.' + pause_until[5:7])}</b>, "
+                "чтобы не мешать и не минусовать карму.\n"
+                "Вернуть раньше — нажми кнопку ниже или напиши /resume."
+            )
+            await _safe_bot_send(bot, user, local_date, quiet_msg, reply_markup=resume_kb, db=db)
+            return 1
+
         karma_res = await karma_service.record_karma_event(
             db,
             user,
@@ -1861,6 +1998,8 @@ async def _process_due_pulse_checkin(
         )
         if not quiet_midnight_bedtime:
             if not is_karma_enabled(user):
+                return 0
+            if int(karma_res["score_before"]) == 0 and int(karma_res["score_after"]) == 0:
                 return 0
             msg = (
                 f"❌ <b>Чек-ин «{html.escape(str(title))}» пропущен (игнор 3/3).</b>\n"
@@ -1955,6 +2094,8 @@ async def process_pulse_tick(
 
     due_checkins = await repo.list_due_pulse_checkins(db, now.isoformat())
     for checkin in due_checkins:
-        sent_or_resolved += await _process_due_pulse_checkin(db, bot, checkin, user_map, now)
+        sent_or_resolved += await _process_due_pulse_checkin(
+            db, bot, checkin, user_map, now, wellness_map=wellness_map
+        )
 
     return sent_or_resolved

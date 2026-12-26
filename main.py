@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 
 from aiogram.types import BotCommand
 
@@ -15,6 +16,47 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
 logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+class _TelegramPollingNoiseFilter(logging.Filter):
+    """Rate-limit repetitive transient Telegram polling errors (e.g. nightly 01:14 UTC maintenance)."""
+
+    _TRANSIENT_MARKERS = (
+        "Bad Gateway",
+        "Request timeout error",
+        "Connection reset by peer",
+        "Connection timed out",
+        "Flood control exceeded",
+        "Sleep for ",
+    )
+
+    def __init__(self, cooldown_sec: float = 600.0) -> None:
+        super().__init__()
+        self._cooldown_sec = cooldown_sec
+        self._last_logged: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "Failed to fetch updates" not in msg and not msg.startswith("Sleep for "):
+            return True
+        matched = next((m for m in self._TRANSIENT_MARKERS if m in msg), None)
+        if matched is None:
+            return True
+        if msg.startswith("Sleep for "):
+            key = "sleep_retry"
+        else:
+            key = f"fetch:{matched}"
+        now_m = time.monotonic()
+        with self._lock:
+            last = self._last_logged.get(key)
+            if last is not None and (now_m - last) < self._cooldown_sec:
+                return False
+            self._last_logged[key] = now_m
+        return True
+
+
+logging.getLogger("aiogram.dispatcher").addFilter(_TelegramPollingNoiseFilter())
 
 
 def _log_startup_summary() -> None:
@@ -122,7 +164,12 @@ async def main(*, exit_on_lingering: bool = True) -> None:
     await _register_bot_commands(ctx.bot)
 
     try:
-        await ctx.dp.start_polling(ctx.bot)
+        await ctx.dp.start_polling(
+            ctx.bot,
+            polling_timeout=10,
+            handle_signals=True,
+            close_bot_session=False,
+        )
     finally:
         logger.info("HiDL shutting down...")
         await scheduler.stop()
