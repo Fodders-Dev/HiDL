@@ -1,6 +1,6 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 28 (`Живой голос, память, тихий UX и честные настройки`), финализация и деплой на `rodnya`.
+- **Релиз / Спринт:** Sprint 28 (`Живой голос, память, тихий UX и честные настройки`), выкачен на `rodnya` (`5093154`).
 - **Аудит прода (`rodnya`, read-only):** `19/61` таблиц пусты (`9` по 1 строке); `u1` (`21/38` дн. на `score=0`, `-834` vs `+369`) и `u7` (`8/13` дн. на `score=0`, `-185` vs `+36`) уходили в паузу из-за КАПС-эскалаций, штрафов и отсутствия живой памяти; `affirm_mode="off"` не гасил `_tick_affirmations`. Данные пользователей прода в Sprint 28 не менялись.
 
 ## Что сделано в Sprint 28
@@ -16,5 +16,5 @@
    - Добавлены `settings:tone_menu` / `settings:tone:*` (привязан `set:tone`) и `settings:meal_profile:*`; `⚙ Ещё` свёрнут до 8 кнопок (`more:expand` / `more:collapse`); `help:ack` отвечает подтверждением; исправлен пустой `/evening`.
 
 ## Проверки
-- Локально: финальный прогон полного сьюта `tests/test_*.py` и `tests.smoke` — выполняется перед коммитом.
-- На `rodnya`: бэкап `hidl_pre_sprint28.db`, целевые тесты, `tests.smoke`, `PROD_DB_QUICK_CHECK: ok`, `USER1_MEAL_PROFILE: ('vegan',)`, `active / active` — ожидает деплоя.
+- Локально (`5093154`): полный сьют `python -m unittest discover -s tests -p "test_*.py"` → **Ran 382 tests in 154.896s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**.
+- На `rodnya` (`5093154`, Python 3.12): бэкап `/var/lib/hidl/backups/hidl_pre_sprint28.db` (`BACKUP_QUICK_CHECK: ok`); `RESTART_MS: 21366` (старый процесс Sprint 27 поймал `SIGKILL` после `stop-sigterm` timeout 20s); 7 целевых сьютов → **Ran 55 tests in 48.417s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `PROD_DB_QUICK_CHECK: ok`; `USER1_MEAL_PROFILE: ('vegan',)`; `SERVICES_FINAL: active / active` (`Run polling for bot @HiDL_bot`, 0 tracebacks).
