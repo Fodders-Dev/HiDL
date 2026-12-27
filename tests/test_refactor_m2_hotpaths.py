@@ -308,6 +308,7 @@ class RefactorM2HotpathsTests(unittest.IsolatedAsyncioTestCase):
             water_enabled=1,
             water_times="10:00",
             affirm_enabled=1,
+            affirm_mode="morning",
             affirm_hours="[10]",
         )
         await repo.add_day_plan_item(self.db, uid, self.local_date, "Утренняя задача")

@@ -748,7 +748,7 @@ def _build_item_detail_view(action: dict[str, Any], user: dict[str, Any] | None 
         f"Твои слова: «{_esc(action.get('source_quote'))}»",
     ]
     if model_note:
-        lines.append(f"Пометка модели (гипотеза): {_esc(model_note)}")
+        lines.append(f"Заметка: {_esc(model_note)}")
 
     aid = int(action["id"])
     inbox_id = int(action["inbox_message_id"])
@@ -1226,7 +1226,7 @@ async def _render_diary_view(
                 note = (e.get("model_note") or "").strip()
                 line = f"{idx}. {format_date_display(e['entry_date'])} {src_icon} {_esc(e['user_text'])}"
                 if note:
-                    line += f"\n  <i>Заметка модели: {_esc(note)}</i>"
+                    line += f"\n  <i>Пометка: {_esc(note)}</i>"
                 lines.append(line)
                 if len(del_row) < 4:
                     edit_row.append(

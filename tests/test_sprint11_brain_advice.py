@@ -269,7 +269,8 @@ class Sprint11BrainAdviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["karma_mode"]["code"], "strict")
         self.assertEqual(snapshot["meal_profile"], "vegan")
         ctx_str = context_builder.format_context_for_llm(snapshot)
-        self.assertIn("Строгая мама", ctx_str)
+        self.assertIn("Честная опора", ctx_str)
+        self.assertNotIn("Строгая мама", ctx_str)
         self.assertIn("Доделать отчёт", ctx_str)
         self.assertIn("Тофу", ctx_str)
 

@@ -1462,8 +1462,13 @@ class ReminderScheduler:
             if _sleep_window_active(user, now_utc):
                 continue
             
-            # Проверяем включены ли аффирмации
+            # Проверяем включены ли аффирмации и не выключен ли affirm_mode
             if not wellness.get("affirm_enabled", 0):
+                continue
+            affirm_mode = str(wellness.get("affirm_mode") or "off").strip().lower()
+            if affirm_mode == "off":
+                continue
+            if await pulse_service.is_user_in_pulse_silence(self.conn, int(user["id"]), local_date):
                 continue
             
             # Получаем часы отправки

@@ -1,23 +1,20 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 27 (`Тихий, нетоксичный и контекстный HiDL`), выкачен на `rodnya` (`c047a10`).
-- **Аудит прода (`rodnya`, `2026-12-13..2026-12-26`):** техсостояние стабильно (`active / active`, `QUICK_CHECK: ok`, `0` ошибок приложения/MCP), но реальный usage упал (`WAU=1`, `DAU=0`, `15` апдейтов за 14д): бот спамил 6 слотами в день при `score=0`, `dinner` и `winddown` выстрелили одновременно `2026-12-25 23:12 MSK`, Наталья поставила паузу до `2027-01-19`, `30` `meal_plans` висели в `'planned'`, `2026-12-25 06:54` поймал `SIGKILL` на `SIGTERM`.
+- **Релиз / Спринт:** Sprint 28 (`Живой голос, память, тихий UX и честные настройки`), финализация и деплой на `rodnya`.
+- **Аудит прода (`rodnya`, read-only):** `19/61` таблиц пусты (`9` по 1 строке); `u1` (`21/38` дн. на `score=0`, `-834` vs `+369`) и `u7` (`8/13` дн. на `score=0`, `-185` vs `+36`) уходили в паузу из-за КАПС-эскалаций, штрафов и отсутствия живой памяти; `affirm_mode="off"` не гасил `_tick_affirmations`. Данные пользователей прода в Sprint 28 не менялись.
 
-## Что сделано в Sprint 27
-1. **Адаптивная тишина и коллапс слотов (`services/pulse_service.py`):**
-   - При наложении слотов (`next_slot <= now + 45 мин`) более ранний слот тихо закрывается как `skipped` (фикс двойного выстрела `dinner` + `winddown`).
-   - При `>= 4` игнорах на `>= 2` разных днях и `0` выполненных за 3 дня пульс автоматически включает тихую паузу на 7 дней с одним сообщением и кнопкой `▶️ Вернуть пульс` (`pause:resume`).
-   - При `score=0` подавлен спам `«Карма: -5 → 0/100»`.
-2. **Мягкие весы и фоновая гигиена меню (`scheduler/reminder.py`):**
-   - `_tick_weight_prompt` пропускает пользователей в тишине пульса (`is_user_in_pulse_silence`) и не штрафует за пропуск весов при `score <= 0`.
-   - `_tick_regular_tasks_hygiene` архивирует просроченные `meal_plans` (`plan_date < today`) в `'expired'` в фоне без открытия кухни.
-3. **Пауза из жизненного контекста (`services/{inbox_parser,inbox_service}.py`, `handlers/pause.py`):**
-   - `is_disrupted_routine_signal` ловит перелёты, дорогу, командировку и сбитый режим (с защитой от отрицаний/вопросов) и добавляет 1-тап кнопки `🧘 Пауза на 1 дн.` / `🧘 Пауза на 2 дн.` (`pause:quick:1|2`).
-   - `pause_quick_action` и `_safe_answer` защищены от протухших callback.
-4. **Чистый shutdown и снижение шума логов (`main.py`):**
-   - `_TelegramPollingNoiseFilter` троттлит повторяющиеся транзиентные `Failed to fetch updates` / `Sleep for ...` ошибки (cooldown 600 с на маркер).
-   - `start_polling(polling_timeout=10, handle_signals=True, close_bot_session=False)` исключает двойное закрытие сессии при `SIGTERM`.
+## Что сделано в Sprint 28
+1. **Нетоксичный Пульс, Карма и чистый тон (`services/{pulse_service,karma_service}.py`, `utils/tone.py`, `handlers/{inbox,finance,natural}.py`):**
+   - `_effective_tone` учитывает `soft` / `neutral` / `pushy` (всегда `soft` для `student`) во всех слотах, тестовом пинге и `check_night_violation`.
+   - Убраны КАПС, шейминг, bleed чужих пропусков на `wake`, `Строгая мама` → `Честная опора`, утечки `Пометка модели` / `Тон установлен: {tone}` и женский род в `handlers/natural.py:130`.
+2. **Память, живой диалог и профиль питания (`services/{inbox_parser,inbox_service,context_builder,advice_service,weekly_review_service}.py`, `handlers/ask_mom.py`):**
+   - Приветствия и рефлексии идут в LLM (`temperature=0.35`, `_DIALOG_MAX_TURNS=12`) с единым тёплым голосом и 1 точным вопросом вместо перехвата словарём.
+   - Owner-only `recent_journal_snippets` питают `context_builder`, портрет и `weekly_review_service`; `advice_service` ротирует карточки и отвечает через LLM; `/ask_mom` отвечает через LLM с контекстом дня.
+   - Добавлен `is_meal_profile_change_signal` + 1-тап `🍽 Сменить питание на обычное` (`settings:meal_profile:omnivore`).
+3. **Тихий UX и честные настройки (`scheduler/reminder.py`, `handlers/{settings,menu,help_now,start,day_agent}.py`, `services/day_agent_service.py`, `utils/today.py`):**
+   - `_tick_affirmations` уважает `affirm_mode == "off"` и `is_user_in_pulse_silence`; `affirm_enabled` синхронизирован с `affirm_mode`.
+   - Добавлены `settings:tone_menu` / `settings:tone:*` (привязан `set:tone`) и `settings:meal_profile:*`; `⚙ Ещё` свёрнут до 8 кнопок (`more:expand` / `more:collapse`); `help:ack` отвечает подтверждением; исправлен пустой `/evening`.
 
 ## Проверки
-- Локально: `utcnow_ok`; полный прогон `tests/test_*.py` — `373/374` (1 устаревшая дата `2026-12-13` в `test_m5_pulse_ux_mcp.py` исправлена на относительную); перепрогон `test_m5_pulse_ux_mcp` + `test_sprint27_quiet_hygiene_and_travel` → **Ran 13 tests in 2.625s -> OK**; `python -m tests.smoke` → **`[SMOKE] OK`**.
-- На `rodnya` (`c047a10`, Python 3.12): бэкап `/var/lib/hidl/backups/hidl_pre_sprint27.db` (`BACKUP_QUICK_CHECK: ok`); `test_sprint27` + `test_m5` + `test_pulse_card_cleanup` + `test_sprint25` → **Ran 32 tests in 17.357s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `PROD_DB_QUICK_CHECK: ok`; `meal_plans` авто-архивированы (`[('expired', 30)]`); `USER1_MEAL_PROFILE: ('vegan',)`; `SERVICES_FINAL: active / active` (`Run polling for bot @HiDL_bot`).
+- Локально: финальный прогон полного сьюта `tests/test_*.py` и `tests.smoke` — выполняется перед коммитом.
+- На `rodnya`: бэкап `hidl_pre_sprint28.db`, целевые тесты, `tests.smoke`, `PROD_DB_QUICK_CHECK: ok`, `USER1_MEAL_PROFILE: ('vegan',)`, `active / active` — ожидает деплоя.

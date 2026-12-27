@@ -211,11 +211,13 @@ class Sprint10KarmaPulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bot.sent_messages), 2)
         self.assertIn("Просыпайся", self.bot.sent_messages[-1]["text"])
 
-        # +40 min -> Level 3 CAPS
+        # +40 min -> Level 3 calm check-in (no ALL CAPS shouting)
         t2 = t1 + datetime.timedelta(minutes=40)
         await pulse_service.process_pulse_tick(self.db, self.bot, now_utc=t2)
         self.assertEqual(len(self.bot.sent_messages), 3)
-        self.assertIn("ТРЕТИЙ СИГНАЛ", self.bot.sent_messages[-1]["text"])
+        lvl3_text = self.bot.sent_messages[-1]["text"]
+        self.assertNotIn("ТРЕТИЙ СИГНАЛ", lvl3_text)
+        self.assertIn("утро уже в разгаре", lvl3_text.lower())
 
         # +50 min -> Marked ignored (-5 karma)
         t3 = t2 + datetime.timedelta(minutes=50)

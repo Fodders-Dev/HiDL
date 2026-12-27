@@ -37,6 +37,7 @@ from services.inbox_parser import (
     compute_one_time_last_sent,
     is_disrupted_routine_signal,
     is_explicit_recipe_capture,
+    is_meal_profile_change_signal,
     is_sick_signal,
     normalize_text_with_vocab,
     resolve_temporal_expression,
@@ -452,6 +453,20 @@ def build_inbox_keyboard(
                 ]
             )
 
+    if (
+        is_meal_profile_change_signal(raw_text)
+        and not (user and is_student_mode(user))
+        and str((user or {}).get("meal_profile") or "").strip().lower() not in {"omnivore", "normal"}
+    ):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🍽 Сменить питание на обычное",
+                    callback_data="settings:meal_profile:omnivore",
+                )
+            ]
+        )
+
     if intent == "support":
         rows.append(
             [
@@ -587,6 +602,16 @@ def render_inbox_summary(
             and not clarifying
             and not awaiting
         ):
+            lines.append(_format_action_line(active[0]))
+        elif (
+            len(active) == 1
+            and active[0].get("item_kind") == "done"
+            and not skipped
+            and not clarifying
+            and not awaiting
+        ):
+            if not (intent == "capture" and support_reply.strip()):
+                lines.append("Отличная новость, молодец!")
             lines.append(_format_action_line(active[0]))
         else:
             if active:
@@ -2475,7 +2500,7 @@ async def _persist_parsed_items(
 
 
 _DIALOG_TTL_SEC = 20 * 60
-_DIALOG_MAX_TURNS = 6
+_DIALOG_MAX_TURNS = 12
 _DIALOG_HISTORY: dict[int, list[dict[str, Any]]] = {}
 
 
@@ -4102,7 +4127,7 @@ async def _handle_chat_intent(
         llm_error=parsed.llm_error or "",
     )
     updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
-    chat_msg = _esc(parsed.reply_text or "На связи! Напиши или надиктуй, что сделать или записать.")
+    chat_msg = _esc(parsed.reply_text or "Я здесь. Как ты сегодня?")
     voice_line = _voice_prefix_line(updated_row)
     reply_text = f"{voice_line}\n\n{chat_msg}" if voice_line else chat_msg
     if preface_note:

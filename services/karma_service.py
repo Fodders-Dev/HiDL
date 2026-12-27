@@ -28,28 +28,28 @@ KARMA_MODES: Tuple[Dict[str, Any], ...] = (
         "code": "proud",
         "label": "Горжусь тобой",
         "emoji": "💚",
-        "desc": "Тёплая поддержка и доверие: держишь ритм как человек.",
+        "desc": "Тёплая поддержка и доверие: держишь ритм спокойно и уверенно.",
     },
     {
         "min_score": 50,
         "code": "care",
         "label": "Спокойная забота",
         "emoji": "🙂",
-        "desc": "Ровный деловой тон: держит фокус и мягко страхует.",
+        "desc": "Ровный, тёплый тон: держу фокус и мягко страхую.",
     },
     {
         "min_score": 25,
         "code": "strict",
-        "label": "Строгая мама",
-        "emoji": "😠",
-        "desc": "Ворчит, припоминает долги и не даёт спускать режим на тормозах.",
+        "label": "Честная опора",
+        "emoji": "🤝",
+        "desc": "Говорю прямо и по-человечески: без упрёков, с фокусом на один ближайший шаг.",
     },
     {
         "min_score": 0,
         "code": "alarm",
         "label": "Режим спасения",
-        "emoji": "🚨",
-        "desc": "Бережный перезапуск: убираем лишнее, возвращаем сон и 1–2 опорных шага.",
+        "emoji": "🫂",
+        "desc": "Бережный перезапуск: убираем лишнее, возвращаем сон и 1–2 простых опорных шага.",
     },
 )
 
@@ -178,34 +178,34 @@ async def activate_sick_freeze(
 def domain_debt_callout(
     state: Dict[str, Any], domain: Optional[str] = None
 ) -> str:
-    """Короткая фраза-упрёк или похвала с учётом долгов и серий по сферам."""
+    """Короткое честное наблюдение или поддержка с учётом пропусков и серий по сферам."""
     sleep_debt = int(state.get("sleep_debt") or 0)
     food_debt = int(state.get("food_debt") or 0)
     tasks_debt = int(state.get("tasks_debt") or 0)
     hygiene_debt = int(state.get("hygiene_debt") or 0)
 
     debts = [
-        ("sleep", sleep_debt, "сон уже просел несколько раз — пора выравниваться"),
-        ("food", food_debt, "ты снова забиваешь на еду"),
-        ("tasks", tasks_debt, "копятся пропуски по делам и ритму"),
-        ("hygiene", hygiene_debt, "проседают вода и базовая гигиена"),
+        ("sleep", sleep_debt, "по сну в последние дни накопились пропуски — давай мягко выровняем отбой"),
+        ("food", food_debt, "по еде было несколько пропусков — важно не оставаться на пустом желудке"),
+        ("tasks", tasks_debt, "часть дел переносится — можно срезать список до одного главного шага"),
+        ("hygiene", hygiene_debt, "вода и базовый уход немного выпали из поля зрения"),
     ]
     if domain:
         specific = [d for d in debts if d[0] == domain and d[1] >= 2]
         if specific:
-            return f"У тебя по этой сфере уже накоплен долг ({specific[0][1]}): {specific[0][2]}."
+            return f"По этой сфере накопился небольшой долг ({specific[0][1]}): {specific[0][2]}."
 
     worst = max(debts, key=lambda x: x[1])
     if worst[1] >= 2:
         others_ok = sum(1 for k, v, _ in debts if k != worst[0] and v == 0)
         if others_ok >= 2:
-            return f"По остальному держишься неплохо, но {worst[2]}."
-        return f"Главный провал сейчас — {worst[2]}."
+            return f"В остальном держишься ровно, а вот здесь нужна опора: {worst[2]}."
+        return f"Сейчас больше всего просит внимания вот что: {worst[2]}."
 
     score = int(state.get("score") or 70)
     streaks = [int(state.get(f"{d}_streak") or 0) for d in TRACKED_DOMAINS]
     if score >= 80 and max(streaks, default=0) >= 3:
-        return "Хорошая серия без срывов — так держать, человек."
+        return "Хорошая ровная серия — рада видеть тебя в таком ритме."
     return ""
 
 
@@ -361,7 +361,7 @@ def format_karma_screen(
     for dom_key, (emoji, label) in DOMAIN_LABELS.items():
         debt = int(state.get(f"{dom_key}_debt") or 0)
         streak = int(state.get(f"{dom_key}_streak") or 0)
-        debt_badge = f"долг {debt} ⚠️" if debt >= 2 else (f"долг {debt}" if debt == 1 else "ровно ✅")
+        debt_badge = f"долг {debt}" if debt >= 1 else "ровно ✅"
         domain_lines.append(f"{emoji} {label}: {debt_badge} · серия {streak}")
 
     slot_titles = {

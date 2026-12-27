@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import html
 import json
+import re
 from collections import Counter
 from typing import Any, Dict, List, Optional
 
@@ -24,13 +25,14 @@ async def _synthesize_weekly_insights_llm(
     if not client.is_configured():
         return None
     sys_prompt = (
-        "Ты — HiDL, живой и тёплый личный ассистент пользователя. Подведи итоги недели по реальным фактам.\n"
+        "Ты — HiDL, живая и тёплая личная спутница пользователя. Подведи итоги недели по реальным фактам и записям из дневника.\n"
         "Правила:\n"
-        "1. Опирайся ТОЛЬКО на переданные цифры и конкретные названия дел/слотов. Ничего не выдумывай.\n"
-        "2. Никакой канцелярщины, упрёков или пафоса. Если неделя была тихой — поддержи спокойно.\n"
-        "3. Если в facts.most_ignored_slot есть проблемный слот — предложи прямо: можно отключить его или подправить время.\n"
-        "4. Верни СТРОГО JSON без Markdown:\n"
-        '{"headline":"1 живая фраза-резюме недели","wins":["1-2 конкретных плюса недели"],"friction":["0-2 главных трения без нотаций"],"next_week":["1-2 практичных шага на следующую неделю"]}'
+        "1. Опирайся ТОЛЬКО на переданные цифры, названия дел/слотов и фрагменты личного дневника пользователя (facts.journal_snippets). Ничего не выдумывай.\n"
+        "2. Никакой канцелярщины, упрёков, врачебных отписок на обычную усталость или пафоса. Если неделя была тихой или тяжёлой — поддержи по-человечески.\n"
+        "3. Если в facts.journal_snippets есть живые переживания, победы или мысли — бережно отрази их смысл в резюме, не переписывая дословно.\n"
+        "4. Если в facts.most_ignored_slot есть проблемный слот — предложи прямо: можно отключить его или подправить время.\n"
+        "5. Верни СТРОГО JSON без Markdown:\n"
+        '{"headline":"1 живая тёплая фраза-резюме недели","wins":["1-2 конкретных плюса недели"],"friction":["0-2 главных трения без нотаций"],"next_week":["1-2 практичных шага на следующую неделю"]}'
     )
     user_prompt = json.dumps(facts, ensure_ascii=False)
     try:
@@ -166,22 +168,42 @@ async def build_weekly_review(
     agent_total = int(ag_row.get("total_cnt") or 0)
     agent_done = int(ag_row.get("done_cnt") or 0)
 
-    # 3b. Записи дневника/выполненного (строго личные)
+    # 3b. Записи дневника/выполненного (строго личные: WHERE user_id = ?)
     cur_j = await db.execute(
         """
-        SELECT entry_type, title
+        SELECT entry_type, entry_date, title, user_text
         FROM journal_entries
         WHERE user_id = ? AND is_deleted = 0 AND entry_date >= ? AND entry_date <= ?
         ORDER BY id DESC
-        LIMIT 6
+        LIMIT 12
         """,
         (uid, start_date, local_today),
     )
+    j_rows = [row_to_dict(r) for r in await cur_j.fetchall()]
     journal_highlights = [
         f"[{r['entry_type']}] {str(r['title'] or '').strip()}"
-        for r in await cur_j.fetchall()
-        if str(r["title"] or "").strip()
+        for r in j_rows
+        if str(r.get("title") or "").strip()
     ][:5]
+    _noise = {"ку", "привет", "прив", "ок", "окей", "спасибо", "спс", "да", "нет", "ага", "угу", "хорошо"}
+    journal_snippets: List[Dict[str, str]] = []
+    for r in j_rows:
+        e_type = str(r.get("entry_type") or "diary").strip().lower()
+        raw_txt = re.sub(r"\s+", " ", str(r.get("user_text") or r.get("title") or "").strip())
+        if len(raw_txt) < 12 or raw_txt.casefold().strip(" .,!?…:;—-") in _noise:
+            continue
+        if raw_txt.casefold().startswith("qa "):
+            continue
+        snippet = raw_txt[:140].rstrip() + ("…" if len(raw_txt) > 140 else "")
+        journal_snippets.append(
+            {
+                "date": str(r.get("entry_date") or "")[:10],
+                "type": e_type,
+                "text": snippet,
+            }
+        )
+        if len(journal_snippets) >= 6:
+            break
 
     # 4. Финансы, дом, холодильник и семья
     spent_week = 0.0
@@ -276,6 +298,7 @@ async def build_weekly_review(
             "done_task_titles": done_task_titles,
             "stale_tasks": stale_highlights,
             "journal_highlights": journal_highlights,
+            "journal_snippets": journal_snippets,
             "agent_blocks_done": agent_done,
             "agent_blocks_total": agent_total,
             "bedtime_ok_days": bed_ok,
@@ -399,7 +422,7 @@ async def build_weekly_review(
         if agent_total > 0 and agent_done * 2 >= agent_total:
             next_hints.append("закрепить темп по блокам без перегруза")
         if not next_hints:
-            next_hints.append("выбрать 1 ключевой приоритет на понедельник и закрыть его с 15-мин слота")
+            next_hints.append("выбрать одно спокойное дело на понедельник без перегруза")
 
     lines.append(f"\n💡 <b>Фокус на новую неделю:</b> {html.escape('; '.join(next_hints[:2]))}.")
 

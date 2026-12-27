@@ -18,6 +18,25 @@ from utils.time import local_date_str, utc_now
 
 ADVICE_PATH = Path(__file__).resolve().parents[1] / "data" / "knowledge" / "situational_advice.json"
 _CACHE: List[Dict[str, Any]] = []
+_RECENT_SHOWN_ADVICE: Dict[int, List[str]] = {}
+_RECENT_SHOWN_LIMIT = 6
+
+
+def clear_recent_advice_history(user_id: Optional[int] = None) -> None:
+    """Сбросить память недавно показанных карточек советов (для тестов/перезапуска)."""
+    if user_id is None:
+        _RECENT_SHOWN_ADVICE.clear()
+    else:
+        _RECENT_SHOWN_ADVICE.pop(int(user_id), None)
+
+
+def _record_shown_card(user_id: int, card_id: str) -> None:
+    cid = str(card_id or "").strip()
+    if not cid:
+        return
+    hist = [x for x in _RECENT_SHOWN_ADVICE.get(int(user_id), []) if x != cid]
+    hist.append(cid)
+    _RECENT_SHOWN_ADVICE[int(user_id)] = hist[-_RECENT_SHOWN_LIMIT:]
 
 _BUILTIN_PROACTIVE_CARDS: List[Dict[str, Any]] = [
     {
@@ -437,10 +456,25 @@ async def build_situational_advice_reply(
     exclude_ids: Optional[Set[str]] = None,
     now_utc: Optional[datetime.datetime] = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Сформировать живой ситуативный совет (LLM с контекстом дня или чёткая карточка)."""
+    """Сформировать живой ситуативный совет (LLM с контекстом дня и сутью карточки или карточка с ротацией)."""
+    uid = int(user["id"])
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now_utc)
     await _enrich_snapshot_proactive_signals(db, user, snapshot, now_utc=now_utc)
-    card = pick_situational_advice(snapshot, user_text, exclude_ids=exclude_ids)
+
+    combined_exclude: Set[str] = set(exclude_ids or set()) | set(_RECENT_SHOWN_ADVICE.get(uid, []))
+    card = pick_situational_advice(snapshot, user_text, exclude_ids=combined_exclude)
+    top_sits = detect_situations(snapshot, user_text)
+    if (
+        top_sits
+        and card.get("situation") != top_sits[0]
+        and combined_exclude
+    ):
+        # Если все карточки приоритетной ситуации уже показывались недавно —
+        # не проваливаемся в нерелевантную, а переиспользуем свежайшую для приоритетной ситуации.
+        fallback_card = pick_situational_advice(snapshot, user_text, exclude_ids=exclude_ids)
+        if fallback_card.get("situation") == top_sits[0]:
+            card = fallback_card
+    _record_shown_card(uid, str(card.get("id") or ""))
 
     clean_req = (user_text or "").strip()
     has_followup_ctx = bool(str(reply_context or "").strip() or (recent_context and len(recent_context) > 0))
@@ -451,7 +485,10 @@ async def build_situational_advice_reply(
         and clean_req.lower() not in {"/advice", "совет", "дай совет", "ещё совет", "more"}
     )
     client = llm_client_instance or default_llm_client
-    if is_rich_user_question and client.is_configured():
+    use_llm_for_advice = bool(client.is_configured()) and (
+        is_rich_user_question or clean_req.lower() in {"/advice", "совет", "дай совет", "ещё совет", "more", ""}
+    )
+    if use_llm_for_advice:
         ctx_block = context_builder.format_context_for_llm(snapshot)
         proactive_notes: List[str] = []
         exp_cnt = int(snapshot.get("expired_pantry_count") or 0)
@@ -476,15 +513,17 @@ async def build_situational_advice_reply(
         principles = coach_knowledge.select_coach_principles(snapshot, clean_req, limit=2)
         coach_block = coach_knowledge.format_coach_knowledge_for_llm(principles)
         sys_prompt = (
-            "Ты — карманная помощница и коуч HiDL. Сначала дай прямой и понятный ответ на вопрос пользователя "
-            "(простым языком, без канцелярита и без Markdown-разметки ** и ##; 3–5 коротких предложений + 1 практичный вывод). "
-            "Если пользователь спрашивает про КБЖУ, дефицит, поддержание (TDEE), вес или жир — объясняй на реальных цифрах из снимка дня (ориентир КБЖУ vs TDEE/BMR). "
-            "Опирайся ТОЛЬКО на факты из снимка дня и научно-практические принципы тренера ниже; строго держи тон режима кармы и коуча. Не выдумывай несуществующие события или рецепты."
+            "Ты — HiDL, тёплая, живая и практичная личная спутница. Говори по-русски в женском роде, просто и тепло, "
+            "без канцелярита, нотаций, чувства вины и шаблонных мотивационных лозунгов (без Markdown ** и ##). "
+            "Ответь в 3–5 коротких живых предложениях: учти реальный снимок дня и недавние записи дневника пользователя, "
+            "перескажи практическую суть опорной карточки своими словами и дай 1 простой выполнимый шаг (если уместно — добавь 1 конкретный вопрос). "
+            "Если спрашивают про КБЖУ, дефицит, TDEE, вес или жир — объясняй на реальных цифрах из снимка дня. "
+            "Не ставь диагнозов и не пугай врачом из-за обычной усталости. Не выдумывай несуществующие события или рецепты."
         )
         reply_ctx_clean = str(reply_context or "").strip()[:400]
         hist_lines: List[str] = []
         if recent_context:
-            for turn in recent_context[-3:]:
+            for turn in recent_context[-4:]:
                 if turn.get("is_reply_context"):
                     continue
                 role_lbl = "Пользователь" if turn.get("role") == "user" else "HiDL"
@@ -492,16 +531,22 @@ async def build_situational_advice_reply(
                 if t_txt:
                     hist_lines.append(f"- {role_lbl}: {t_txt[:220]}")
         hist_block = ("Недавний диалог:\n" + "\n".join(hist_lines) + "\n\n") if hist_lines else ""
+        card_essence = (
+            f"Опорное знание (адаптируй своими словами, НЕ копируй дословно):\n"
+            f"- Тема: {card.get('title') or ''}\n"
+            f"- Суть: {card.get('advice') or ''}\n"
+            f"- Практический шаг: {card.get('micro_step') or ''}"
+        )
         usr_prompt = (
             f"{ctx_block}\n\n"
             + proactive_block
             + (f"{coach_block}\n\n" if coach_block else "")
             + hist_block
             + (f"Сообщение, на которое отвечает пользователь:\n{reply_ctx_clean}\n\n" if reply_ctx_clean else "")
-            + f"Ориентир-карточка: {card.get('title')} — {card.get('micro_step')}\n\n"
-            f"Запрос пользователя:\n{clean_req}"
+            + f"{card_essence}\n\n"
+            f"Запрос пользователя:\n{clean_req or 'Подскажи что-нибудь живое и полезное прямо сейчас.'}"
         )
-        res = await client.complete_text(sys_prompt, usr_prompt, temperature=0.35, max_tokens=380)
+        res = await client.complete_text(sys_prompt, usr_prompt, temperature=0.4, max_tokens=400)
         if res.ok and res.text.strip():
             mode = snapshot["karma_mode"]
             header = f"💡 <b>Совет HiDL</b> ({mode['emoji']} {snapshot['karma_score']}/100)\n\n"

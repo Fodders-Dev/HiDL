@@ -1,4 +1,4 @@
-"""Хендлер Личного Агента / Продюсера дня (`/agent`, таймлайн, плейбуки и культурный досуг)."""
+"""Хендлер раздела «Мой день» (`/agent`, таймлайн, плейбуки и культурный досуг)."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ async def render_agent_hub(
     local_date_override: Optional[str] = None,
     replan_from_now: bool = False,
 ) -> Tuple[str, InlineKeyboardMarkup]:
-    """Собрать главный экран Личного Агента дня."""
+    """Собрать главный экран раздела «Мой день»."""
     now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
     local_d = str(local_date_override or local_date_str(now, tz))

@@ -1,38 +1,65 @@
-from typing import Literal
+import random
+from typing import Dict, Literal
 
 Tone = Literal["soft", "neutral", "pushy"]
 
+TONE_LABELS: Dict[str, str] = {
+    "soft": "Бережный",
+    "neutral": "Ровный",
+    "pushy": "Прямой",
+}
+
+
+def tone_label(tone: str | None) -> str:
+    """Вернуть человеческое русское название стиля общения."""
+    key = str(tone or "soft").strip().lower()
+    return TONE_LABELS.get(key, TONE_LABELS["soft"])
+
+
+def _ensure_period(text: str) -> str:
+    clean = str(text or "").strip()
+    if not clean:
+        return ""
+    if clean[-1] in ".!?…":
+        return clean
+    return f"{clean}."
+
 
 def tone_message(tone: Tone, base: str) -> str:
-    """Adjust message by tone."""
-    if tone == "soft":
-        return base + "\n(Если не сейчас — ок, сделаешь позже. Ты молодец, что стараешься.)"
-    if tone == "pushy":
-        return base + "\nСделай сейчас, не откладывай."
+    """Вернуть сообщение без навязчивых шаблонных приписок."""
+    del tone
     return base
 
 
 def tone_short_ack(tone: Tone, action: str) -> str:
     if tone == "soft":
-        return f"Супер, закрыто: {action}. Продолжай в своём темпе."
+        return random.choice((
+            f"Готово: {action}.",
+            f"Отметила: {action}. Хороший шаг.",
+            f"Закрыто: {action}. Можно не спешить.",
+        ))
     if tone == "pushy":
-        return f"Отмечено: {action}. Не сбавляй темп."
-    return f"Отмечено: {action}."
+        return random.choice((
+            f"Зафиксировала: {action}. Двигаемся дальше.",
+            f"Готово: {action}. Что дальше?",
+            f"Отметила: {action}. Держим темп.",
+        ))
+    return f"Отметила: {action}."
 
 
 def tone_ack(tone: Tone, text: str) -> str:
-    """Женский тон короткого подтверждения."""
-    if tone == "soft":
-        return f"Готово: {text}. Можно выдохнуть."
+    """Короткое человеческое подтверждение действия."""
+    clean = str(text or "").strip().rstrip(".")
     if tone == "pushy":
-        return f"Готово: {text}. Дальше по плану!"
-    return f"Готово: {text}."
+        return _ensure_period(f"Готово: {clean} — идём дальше")
+    return _ensure_period(f"Готово: {clean}")
 
 
 def tone_error(tone: Tone, text: str) -> str:
-    """Женский тон для ошибок/подсказок."""
+    """Короткая подсказка при ошибке без осуждения."""
+    clean = str(text or "").strip().rstrip(".")
     if tone == "soft":
-        return f"Похоже, что-то пошло не так: {text}. Давай попробуем ещё раз?"
+        return f"Не вышло: {clean}. Попробуем ещё раз?"
     if tone == "pushy":
-        return f"Не сработало: {text}. Попробуй снова."
-    return f"Не вышло: {text}."
+        return f"Не сработало: {clean}. Давай ещё раз."
+    return f"Не вышло: {clean}."

@@ -95,6 +95,17 @@ async def help_now_low(callback: types.CallbackQuery) -> None:
 
 @router.callback_query(lambda c: c.data == "help:ack")
 async def help_now_ack(callback: types.CallbackQuery) -> None:
+    await safe_edit(
+        callback.message,
+        "Хорошо сделано — одного маленького шага правда достаточно.\n"
+        "Если силы появятся позже, можно выбрать ещё один шаг или просто спокойно отдохнуть.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ К выбору шагов", callback_data="help:menu")],
+                [InlineKeyboardButton(text="📅 Сегодня", callback_data="today:menu")],
+            ]
+        ),
+    )
     await callback.answer("Отлично. Этого достаточно для старта.")
 
 

@@ -488,8 +488,8 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
             meds_line += " Ближайшие: " + "; ".join(details_parts) + "."
         summary_lines.append(meds_line)
 
-    affirm_mode = (state["wellness"] or {}).get("affirm_mode", "off")
-    if affirm_mode and affirm_mode != "off":
+    affirm_mode = str((state["wellness"] or {}).get("affirm_mode") or "off").strip().lower()
+    if affirm_mode != "off":
         local_time = format_time_local(now_utc, user["timezone"])
         try:
             hour = int(local_time.split(":")[0])

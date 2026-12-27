@@ -349,7 +349,7 @@ async def reggender_choice(callback: types.CallbackQuery, state: FSMContext) -> 
     await state.set_state(Registration.start_mode)
     await callback.message.answer(
         "<i>Шаг 3/5</i> · Как начнём знакомство? Потом легко переключить в Настройках:\n"
-        "• <b>Спокойный</b> — без утренних/вечерних пингов сна и кармы, только то, о чём сам попросишь.\n"
+        "• <b>Спокойный</b> — без утренних/вечерних пингов сна и кармы, только то, о чём попросишь.\n"
         "• <b>Полный</b> — мягкий режим дня, чек-ины сна и карма.",
         reply_markup=_start_mode_keyboard(),
         parse_mode="HTML",

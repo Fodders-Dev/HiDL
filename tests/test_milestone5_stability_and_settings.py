@@ -213,6 +213,7 @@ class Milestone5StabilityAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             focus_work=25,
             focus_rest=5,
             affirm_enabled=1,
+            affirm_mode="morning",
             affirm_hours=json.dumps([datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).hour]),
         )
         msg = _FakeMessage(self.user_tg, "Юзер")

@@ -3,6 +3,7 @@ import datetime
 from aiogram import Router, types
 from aiogram.fsm.context import FSMContext
 from aiogram.filters import Command, StateFilter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from db import repositories as repo
 from handlers import guides
@@ -15,6 +16,7 @@ from keyboards.common import (
     movement_menu_keyboard,
 )
 from utils.menu_match import match_menu_label
+from utils.profile import is_module_enabled
 from utils.sender import safe_edit
 from utils.time import format_time_local, local_date_str, utc_now
 from utils.tone import tone_message, tone_short_ack
@@ -22,6 +24,34 @@ from utils.user import ensure_user
 from utils.today import render_today
 
 router = Router()
+
+
+def _calm_more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
+    """Спокойный компактный вход в «⚙ Ещё» — редкие модули раскрываются в 1 тап."""
+    top_btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
+        InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+    ]
+    if is_module_enabled(user, "family"):
+        top_btns.append(InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"))
+    if is_module_enabled(user, "home"):
+        top_btns.append(InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"))
+    top_btns.extend([
+        InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"),
+        InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
+        InlineKeyboardButton(text="⋯ Остальные разделы", callback_data="more:expand"),
+        InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+    ])
+    rows = [top_btns[i : i + 2] for i in range(0, len(top_btns), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _expanded_more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
+    """Полный список разделов «⚙ Ещё» с кнопкой свернуть обратно."""
+    kb = more_menu_keyboard(user)
+    rows = list(kb.inline_keyboard)
+    rows.append([InlineKeyboardButton(text="⬆️ Свернуть", callback_data="more:collapse")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _cb_msg(callback: types.CallbackQuery) -> types.Message:
@@ -100,8 +130,8 @@ async def more_menu(message: types.Message, state: FSMContext, db) -> None:
     user_row = await repo.get_user_by_telegram_id(db, message.from_user.id)
     user = dict(user_row) if user_row else None
     await message.answer(
-        "Дополнительные разделы (можно настроить под себя через «🧩 Модули»):",
-        reply_markup=more_menu_keyboard(user),
+        "Дополнительные разделы (лишнее можно скрыть в «⚙ Настройки → 🧩 Модули»):",
+        reply_markup=_calm_more_menu_keyboard(user),
     )
 
 
@@ -362,12 +392,7 @@ async def settings_callbacks(callback: types.CallbackQuery, db, state: FSMContex
     elif action == "tone":
         from handlers import settings as settings_handler
 
-        await settings_handler.settings_select(
-            callback.model_copy(update={"data": "settings:main"}),
-            state=state,
-            db=db,
-            skip_answer=True,
-        )
+        await settings_handler.render_tone_menu(callback, db)
         return
     elif action == "wellness":
         from handlers import wellness
@@ -428,12 +453,26 @@ async def more_callbacks(callback: types.CallbackQuery, db, state: FSMContext) -
             tg_user_id=callback.from_user.id,
             tg_full_name=callback.from_user.full_name,
         )
+    elif action == "expand":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        await safe_edit(
+            callback.message,
+            "Дополнительные разделы — всё включённое под рукой:",
+            reply_markup=_expanded_more_menu_keyboard(user),
+        )
+    elif action == "collapse":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        await safe_edit(
+            callback.message,
+            "Дополнительные разделы (лишнее можно скрыть в «⚙ Настройки → 🧩 Модули»):",
+            reply_markup=_calm_more_menu_keyboard(user),
+        )
     elif action == "menu":
         await state.clear()
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
         await callback.message.answer(
             "Дополнительные разделы:",
-            reply_markup=more_menu_keyboard(user),
+            reply_markup=_calm_more_menu_keyboard(user),
         )
     await callback.answer()
 

@@ -18,6 +18,7 @@ from utils.sender import safe_edit
 from utils.texts import register_text
 from utils.time import local_date_str, utc_now
 from utils.tone import tone_message, tone_ack
+from services import context_builder
 from services.knowledge import get_knowledge_service
 
 router = Router()
@@ -148,7 +149,7 @@ def _find_best_mom_tip(question: str) -> dict | None:
 
 @router.message(Command("ask_mom"))
 @router.message(StateFilter(None), lambda m: match_menu_label(m.text, {"спросить маму", "спроси маму"}))
-async def ask_mom_entry(message: types.Message, state: FSMContext) -> None:
+async def ask_mom_entry(message: types.Message, state: FSMContext, db=None) -> None:
     await state.clear()
     raw = (message.text or "").strip()
     if match_menu_label(raw, {"спросить маму", "спроси маму"}):
@@ -163,11 +164,15 @@ async def ask_mom_entry(message: types.Message, state: FSMContext) -> None:
         )
         return
 
+    if llm_client.client.is_configured():
+        await handle_question(message, text, db=db, tg_user_id=message.from_user.id if message.from_user else None)
+        return
+
     tip = _find_best_mom_tip(text)
     if tip:
         await message.answer(_tip_to_text(tip), reply_markup=_tip_actions_kb(tip.get("id")))
         return
-    await handle_question(message, text)
+    await handle_question(message, text, db=db, tg_user_id=message.from_user.id if message.from_user else None)
 
 
 def _tip_to_text(tip: dict) -> str:
@@ -214,7 +219,12 @@ async def ask_make_reminder(callback: types.CallbackQuery, db) -> None:
     await callback.answer("Создала напоминание")
 
 
-async def handle_question(message: types.Message, question: str) -> None:
+async def handle_question(
+    message: types.Message,
+    question: str,
+    db=None,
+    tg_user_id: int | None = None,
+) -> None:
     q_low = (question or "").lower()
     tip = _find_best_mom_tip(question) or (EXTRA_TIPS.get("laundry_symbols") if "знач" in q_low else None)
     if not tip:
@@ -231,36 +241,58 @@ async def handle_question(message: types.Message, question: str) -> None:
     if not tip and "сил" in q_low:
         tip = EXTRA_TIPS["low_energy"]
 
-    # Попробуем найти в Базе Знаний
-    if not tip:
-        ks = get_knowledge_service()
-        kb_results = ks.search(question)
-        if kb_results:
-            await message.answer(kb_results[0], reply_markup=ask_menu_keyboard())
-            return
-
-    if tip:
-        await message.answer(_tip_to_text(tip), reply_markup=ask_menu_keyboard())
-        return
+    ks = get_knowledge_service()
+    kb_results = ks.search(question) if not tip else []
 
     if llm_client.client.is_configured():
+        ctx_block = ""
+        eff_tg_id = tg_user_id if tg_user_id is not None else (message.from_user.id if message.from_user else None)
+        if db is not None and eff_tg_id is not None:
+            try:
+                user = await repo.get_user_by_telegram_id(db, int(eff_tg_id))
+                if user:
+                    snapshot = await context_builder.build_user_day_snapshot(db, dict(user))
+                    ctx_block = context_builder.format_context_for_llm(snapshot)
+            except Exception:
+                ctx_block = ""
+
+        grounding_parts: list[str] = []
+        if ctx_block:
+            grounding_parts.append(ctx_block)
+        if tip:
+            grounding_parts.append("Подходящая шпаргалка (перескажи своими словами, тепло и по делу):\n" + _tip_to_text(tip))
+        elif kb_results:
+            grounding_parts.append("Справка из базы знаний (адаптируй по-человечески):\n" + kb_results[0])
+        grounding_parts.append(f"Вопрос пользователя:\n{question}")
+
         sys_prompt = (
-            "Ты — тёплая, практичная помощница в разделе «Спроси маму» (HiDL). "
-            "Отвечай по-русски в женском роде, бережно и конкретно, без медицинских диагнозов. "
-            "Дай короткий ответ: не больше 5 коротких строк с понятным следующим шагом."
+            "Ты — HiDL в разделе «Спроси маму»: тёплая, практичная и живая личная спутница. "
+            "Отвечай по-русски в женском роде, бережно и конкретно, без нотаций, стыда и медицинских отписок на обычную усталость. "
+            "Если в контексте дня или дневника есть что-то уместное — бережно учти. "
+            "Дай короткий живой ответ (2–5 предложений) с понятным следующим шагом; если человек делится переживанием — можно задать 1 тёплый конкретный вопрос."
         )
         res = await llm_client.client.complete_text(
             sys_prompt,
-            question,
-            temperature=0.3,
-            max_tokens=300,
+            "\n\n".join(grounding_parts),
+            temperature=0.4,
+            max_tokens=360,
         )
         if res.ok and (res.text or "").strip():
-            await message.answer(html.escape(res.text.strip()), reply_markup=ask_menu_keyboard())
+            reply_kb = _tip_actions_kb(tip["id"]) if tip and tip.get("id") and tip.get("id") not in EXTRA_TIPS else ask_menu_keyboard()
+            await message.answer(html.escape(res.text.strip()), reply_markup=reply_kb)
             return
 
+    if tip:
+        reply_kb = _tip_actions_kb(tip["id"]) if tip.get("id") and tip.get("id") not in EXTRA_TIPS else ask_menu_keyboard()
+        await message.answer(_tip_to_text(tip), reply_markup=reply_kb)
+        return
+
+    if kb_results:
+        await message.answer(kb_results[0], reply_markup=ask_menu_keyboard())
+        return
+
     await message.answer(
-        "Поняла вопрос, пока нет точной карточки. Давай выберем тему, чтобы подсказать быстрее:",
+        "Сейчас не смогла дотянуться до живого ответа, но вот темы, где у меня есть готовые шпаргалки:",
         reply_markup=ask_menu_keyboard(),
     )
 
@@ -349,14 +381,14 @@ async def ask_cancel(callback: types.CallbackQuery, state: FSMContext) -> None:
 
 
 @router.message(AskMomFree.question, lambda m: m.text and not m.text.startswith("/"))
-async def ask_free_question_input(message: types.Message, state: FSMContext) -> None:
+async def ask_free_question_input(message: types.Message, state: FSMContext, db=None) -> None:
     q = (message.text or "").strip()
     if q.lower() in {"отмена", "отменить", "назад"}:
         await state.clear()
         await message.answer("Отменила. Если что — я рядом.", reply_markup=main_menu_keyboard())
         return
     await state.clear()
-    await handle_question(message, q)
+    await handle_question(message, q, db=db, tg_user_id=message.from_user.id if message.from_user else None)
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("ask:odor:"))

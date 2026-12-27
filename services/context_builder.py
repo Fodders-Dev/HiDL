@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import html
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from db import repositories as repo
@@ -35,6 +36,75 @@ def _parse_iso(raw: Optional[str]) -> Optional[datetime.datetime]:
         return _naive_utc(datetime.datetime.fromisoformat(str(raw).strip()))
     except Exception:
         return None
+
+
+_NOISE_JOURNAL_WORDS = {
+    "ку",
+    "привет",
+    "прив",
+    "хай",
+    "ок",
+    "окей",
+    "оки",
+    "спасибо",
+    "спс",
+    "да",
+    "нет",
+    "ага",
+    "угу",
+    "хорошо",
+    "ладно",
+    "ясно",
+    "понял",
+    "поняла",
+}
+_RECIPE_NOISE_RE = re.compile(
+    r"(?im)^\s*(?:ингредиент\w*|понадобится|состав|приготовлен\w*|шаг[иа]?)\b"
+)
+
+
+def _extract_meaningful_journal_snippets(
+    journal_rows: List[Dict[str, Any]],
+    *,
+    max_items: int = 6,
+    max_len: int = 160,
+) -> List[Dict[str, str]]:
+    """Отобрать живые, осмысленные фрагменты личных записей дневника владельца."""
+    out: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for row in journal_rows:
+        if row.get("is_deleted"):
+            continue
+        e_type = str(row.get("entry_type") or "diary").strip().lower()
+        if e_type not in {"diary", "idea", "done"}:
+            continue
+        raw = str(row.get("user_text") or row.get("title") or "").strip()
+        clean = re.sub(r"\s+", " ", raw)
+        if len(clean) < 12:
+            continue
+        low = clean.casefold().strip(" .,!?…:;—-")
+        if low in _NOISE_JOURNAL_WORDS:
+            continue
+        if len(clean) > 380 and _RECIPE_NOISE_RE.search(raw):
+            continue
+        if low.startswith("qa "):
+            continue
+        snippet = clean[:max_len].rstrip()
+        if len(clean) > max_len:
+            snippet += "…"
+        if snippet.casefold() in seen:
+            continue
+        seen.add(snippet.casefold())
+        out.append(
+            {
+                "date": str(row.get("entry_date") or "")[:10],
+                "type": e_type,
+                "text": snippet,
+            }
+        )
+        if len(out) >= max_items:
+            break
+    return out
 
 
 def _minutes_until_sleep(
@@ -136,14 +206,15 @@ async def refresh_user_portrait_if_needed(
         )
         food_debt = int(karma_state.get("food_debt") or 0)
         diet_label = DIET_LABELS.get(meal_profile, meal_profile)
+        pantry_note = f", в холодильнике {len(pantry_rows)} поз." if pantry_rows else ""
         if food_misses >= 2 or food_debt >= 2:
             patterns.append("skips_meals")
             bullets.append(
-                f"• Еда ({diet_label}): периодически пропускает приёмы пищи (пропусков: {food_misses}, в холодильнике {len(pantry_rows)} поз.)."
+                f"• Еда ({diet_label}): периодически пропускает приёмы пищи (пропусков: {food_misses}{pantry_note})."
             )
         else:
             bullets.append(
-                f"• Еда ({diet_label}): в холодильнике {len(pantry_rows)} поз., явного голодного завала нет."
+                f"• Еда ({diet_label}): профиль питания активен{pantry_note}."
             )
 
     # 3. Ритм, переносы и хвосты
@@ -159,7 +230,7 @@ async def refresh_user_portrait_if_needed(
         patterns.append("steady_executor")
         bullets.append(f"• Ритм: закрывает дела ровно без лишних переносов.")
 
-    # 4. Эмоциональные маркеры из недавних записей (без цитирования личного текста)
+    # 4. Живые темы и внутренние маркеры из личного дневника владельца
     fatigue_hits = 0
     anxiety_hits = 0
     for j in journal_rows:
@@ -173,6 +244,13 @@ async def refresh_user_portrait_if_needed(
         bullets.append(
             "• Состояние: в последних заметках проскакивает усталость/напряжение — лучше предлагать простые шаги до 10–15 мин."
         )
+    recent_reflections = _extract_meaningful_journal_snippets(journal_rows, max_items=3, max_len=110)
+    if recent_reflections:
+        theme_lines = [
+            f"«{r['text']}»" + (f" ({r['date']})" if r.get("date") else "")
+            for r in recent_reflections
+        ]
+        bullets.append("• Что сейчас на душе/в фокусе: " + "; ".join(theme_lines))
 
     portrait_text = "\n".join(bullets)
     patterns_json = json.dumps(patterns, ensure_ascii=False)
@@ -251,6 +329,9 @@ async def build_user_day_snapshot(
         if str(j.get("entry_date") or "") == local_date
         and str(j.get("title") or j.get("user_text") or "").strip()
     ]
+    recent_journal_snippets = _extract_meaningful_journal_snippets(
+        journal_rows, max_items=6, max_len=160
+    )
 
     reminders = rows_to_dicts(await repo.list_custom_reminders(db, user_id))
     events_today = await calendar_service.get_unified_events_for_date(db, user_id, local_date)
@@ -385,6 +466,7 @@ async def build_user_day_snapshot(
         "patterns": patterns,
         "active_ideas": active_ideas,
         "today_diary": today_diary[:3],
+        "recent_journal_snippets": recent_journal_snippets,
         "month_spent": month_spent,
         "monthly_limit": monthly_limit,
     }
@@ -517,10 +599,10 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     state = snapshot["karma_state"]
 
     tone_directives = {
-        "proud": "Тон ответа: 💚 тёплый, гордый и поддерживающий (человек держит ритм).",
-        "care": "Тон ответа: 🙂 спокойная деловая забота без воды.",
-        "strict": "Тон ответа: 😠 строгая мама — прямолинейно, с припоминанием просадок, без оскорблений.",
-        "alarm": "Тон ответа: 🚨 жёсткий нажим и контроль (можно акценты КАПСОМ по делу срыва, без оскорблений).",
+        "proud": "Тон ответа: 💚 тёплый, искренне радуешься за человека и поддерживаешь его темп.",
+        "care": "Тон ответа: 🙂 спокойная, тёплая забота живым человеческим языком, без шаблонов.",
+        "strict": "Тон ответа: 🧡 честная опора — тепло и прямолинейно, без нотаций, стыда и припоминания долгов.",
+        "alarm": "Тон ответа: 🤍 бережный перезапуск — спокойно, без давления, КАПСА и чувства вины, один маленький шаг.",
     }
     if student:
         tone_directives["strict"] = "Тон ответа: спокойный, бережный, без давления, стыда и нотаций."
@@ -612,6 +694,12 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
             lines.append(f"Финансы за месяц: потрачено {m_spent:.0f} ₽{lim_txt}.")
     if snapshot.get("today_diary"):
         lines.append("Заметки дня: " + "; ".join(snapshot["today_diary"][:3]) + ".")
+    recent_snippets = snapshot.get("recent_journal_snippets") or []
+    if recent_snippets:
+        lines.append("Недавние записи дневника пользователя (личная память — откликайся бережно и по делу, не цитируй механически):")
+        for snip in recent_snippets[:6]:
+            d_part = f"[{snip.get('date')}] " if snip.get("date") else ""
+            lines.append(f"- {d_part}{snip.get('text', '')}")
     last_ev = str(state.get("last_event_summary") or "").strip() if (karma_on and not student) else ""
     if last_ev:
         lines.append(f"Последнее событие кармы: {last_ev}.")

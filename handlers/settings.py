@@ -37,6 +37,75 @@ ROUTINE_GENITIVE = {
     "evening": "вечера",
 }
 
+TONE_LABELS = {
+    "soft": "Бережный",
+    "neutral": "Ровный",
+    "pushy": "Прямой",
+}
+
+TONE_DESCRIPTIONS = {
+    "soft": "Мягко и без давления: поддерживаю, не тороплю и не корю за паузы.",
+    "neutral": "Спокойно и по делу: держу фокус и напоминаю без лишнего шума.",
+    "pushy": "Бодро и собранно: помогаю не растекаться, но без крика и чувства вины.",
+}
+
+MEAL_PROFILE_ALIASES = {
+    "normal": "omnivore",
+    "omnivore": "omnivore",
+    "vegetarian": "vegetarian",
+    "vegan": "vegan",
+}
+
+MEAL_PROFILE_LABELS = {
+    "omnivore": "🥩 Обычный",
+    "vegetarian": "🥗 Вегетарианец",
+    "vegan": "🌱 Веган",
+}
+
+
+def format_tone_label(tone: str | None) -> str:
+    key = str(tone or "neutral").strip().lower()
+    return TONE_LABELS.get(key, TONE_LABELS["neutral"])
+
+
+def _tone_keyboard(current_tone: str) -> InlineKeyboardMarkup:
+    cur = str(current_tone or "neutral").strip().lower()
+    if cur not in TONE_LABELS:
+        cur = "neutral"
+
+    def _btn(key: str, emoji: str) -> InlineKeyboardButton:
+        prefix = "✅ " if cur == key else ""
+        return InlineKeyboardButton(
+            text=f"{prefix}{emoji} {TONE_LABELS[key]}",
+            callback_data=f"settings:tone:{key}",
+        )
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_btn("soft", "🌿")],
+            [_btn("neutral", "🙂")],
+            [_btn("pushy", "⚡")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
+        ]
+    )
+
+
+async def render_tone_menu(callback: types.CallbackQuery, db, *, skip_answer: bool = False) -> None:
+    user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+    wellness = await repo.get_wellness(db, user["id"])
+    cur = str((dict(wellness) if wellness else {}).get("tone") or "neutral").strip().lower()
+    if cur not in TONE_LABELS:
+        cur = "neutral"
+    text = (
+        "🗣 <b>Тон общения</b>\n\n"
+        f"Сейчас выбран: <b>{TONE_LABELS[cur]}</b>\n"
+        f"<i>{TONE_DESCRIPTIONS[cur]}</i>\n\n"
+        "Выбери стиль в 1 нажатие:"
+    )
+    await safe_edit(callback.message, text, reply_markup=_tone_keyboard(cur), parse_mode="HTML")
+    if not skip_answer:
+        await callback.answer()
+
 
 def _cancel_settings_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура отмены текстового ввода в настройках."""
@@ -138,6 +207,7 @@ def settings_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
     rows = [
             [InlineKeyboardButton(text=f"🎓 Режим: {'Ученик' if student else 'Взрослый'}", callback_data=f"settings:profile_mode:{'adult' if student else 'student'}")],
             [InlineKeyboardButton(text="👤 Мой профиль", callback_data="settings:profile")],
+            [InlineKeyboardButton(text="🗣 Тон общения", callback_data="settings:tone_menu")],
             [InlineKeyboardButton(text="🔔 Уведомления", callback_data="settings:notifications")],
             [InlineKeyboardButton(text="😴 Режим сна", callback_data="settings:sleep_mode")],
             [InlineKeyboardButton(text="Время и режим дня", callback_data="settings:time_menu")],
@@ -199,7 +269,8 @@ async def _render_notifications_menu(callback: types.CallbackQuery, db) -> None:
 
     meal_enabled = w.get("meal_enabled", 1)
     water_enabled = w.get("water_enabled", 0)
-    affirm_enabled = w.get("affirm_enabled", 0)
+    affirm_mode = str(w.get("affirm_mode") or "off").strip().lower()
+    affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode != "off"
     quiet_enabled = user.get("quiet_mode", 0)
     pulse_enabled = user.get("pulse_enabled", 1)
     today_local = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
@@ -265,7 +336,10 @@ async def settings_entry(message: types.Message, state: FSMContext, db) -> None:
     lambda c: c.data
     and c.data.startswith("settings:")
     and not c.data.startswith("settings:mealprof:set:")
+    and not c.data.startswith("settings:meal_profile:")
     and not c.data.startswith("settings:affirm:set:")
+    and not c.data.startswith("settings:tone:")
+    and c.data != "settings:tone_menu"
 )
 async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, skip_answer: bool = False) -> None:
     parts = callback.data.split(":")
@@ -757,7 +831,8 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
                 await repo.set_user_pause(db, user["id"], today_local)
                 await callback.answer("Пауза на сегодня включена 🧘")
         elif notify_type == "affirm_menu":
-            affirm_enabled = w.get("affirm_enabled", 0)
+            affirm_mode = str(w.get("affirm_mode") or "off").strip().lower()
+            affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode != "off"
             affirm_hours_raw = w.get("affirm_hours", "[9]")
             try:
                 import json
@@ -870,8 +945,16 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         wellness = await repo.get_wellness(db, user["id"])
         w = dict(wellness) if wellness else {}
-        new_val = 0 if w.get("affirm_enabled", 0) else 1
-        await repo.upsert_wellness(db, user["id"], affirm_enabled=new_val)
+        cur_mode = str(w.get("affirm_mode") or "off").strip().lower()
+        currently_on = bool(w.get("affirm_enabled", 0)) and cur_mode != "off"
+        if currently_on:
+            await repo.upsert_wellness(db, user["id"], affirm_enabled=0, affirm_mode="off")
+            new_val = 0
+        else:
+            freq = str(w.get("affirm_frequency") or "morning").strip().lower()
+            target_mode = freq if freq in {"morning", "evening", "both"} else "morning"
+            await repo.upsert_wellness(db, user["id"], affirm_enabled=1, affirm_mode=target_mode)
+            new_val = 1
         await callback.answer("Аффирмации: " + ("вкл" if new_val else "выкл"))
         await settings_select(
             callback.model_copy(update={"data": "settings:notify:affirm_menu"}),
@@ -905,7 +988,8 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         # Обновляем клавиатуру с новыми галочками
         wellness = await repo.get_wellness(db, user["id"])
         w = dict(wellness) if wellness else {}
-        affirm_enabled = w.get("affirm_enabled", 0)
+        affirm_mode_cur = str(w.get("affirm_mode") or "off").strip().lower()
+        affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode_cur != "off"
         
         cat_labels = {
             "motivation": "💪 Мотивация",
@@ -1023,11 +1107,50 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         await callback.answer()
 
 
+@router.callback_query(lambda c: c.data == "settings:tone_menu")
+async def settings_tone_menu_cb(callback: types.CallbackQuery, db) -> None:
+    await render_tone_menu(callback, db)
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("settings:tone:"))
+async def settings_tone_set_cb(callback: types.CallbackQuery, db) -> None:
+    parts = callback.data.split(":")
+    tone = parts[2].strip().lower() if len(parts) > 2 else ""
+    if tone not in TONE_LABELS:
+        await callback.answer("Не удалось распознать тон.", show_alert=True)
+        return
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    await repo.upsert_wellness(db, user["id"], tone=tone)
+    await render_tone_menu(callback, db, skip_answer=True)
+    await callback.answer(f"Тон: {TONE_LABELS[tone]}")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("settings:meal_profile:"))
+async def settings_meal_profile_direct(callback: types.CallbackQuery, state: FSMContext, db) -> None:
+    parts = callback.data.split(":")
+    raw_profile = parts[2].strip().lower() if len(parts) > 2 else ""
+    profile = MEAL_PROFILE_ALIASES.get(raw_profile)
+    if not profile:
+        await callback.answer("Не удалось распознать профиль питания.", show_alert=True)
+        return
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    await repo.upsert_wellness(db, user["id"], meal_profile=profile)
+    label = MEAL_PROFILE_LABELS.get(profile, profile)
+    await callback.answer(f"Питание: {label}")
+    await settings_select(
+        callback.model_copy(update={"data": "settings:profile"}),
+        state,
+        db,
+        skip_answer=True,
+    )
+
+
 @router.callback_query(lambda c: c.data and c.data.startswith("settings:mealprof:set:"))
 async def settings_meal_profile(callback: types.CallbackQuery, state: FSMContext, db) -> None:
     parts = callback.data.split(":")
-    profile = parts[3] if len(parts) > 3 else "omnivore"
-    if profile not in {"omnivore", "vegetarian", "vegan"}:
+    raw_profile = parts[3].strip().lower() if len(parts) > 3 else "omnivore"
+    profile = MEAL_PROFILE_ALIASES.get(raw_profile)
+    if not profile:
         await callback.answer("Не поняла профиль.", show_alert=True)
         return
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
@@ -1048,7 +1171,12 @@ async def settings_affirm_mode(callback: types.CallbackQuery, db) -> None:
         await callback.answer()
         return
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-    await repo.upsert_wellness(db, user["id"], affirm_mode=mode)
+    await repo.upsert_wellness(
+        db,
+        user["id"],
+        affirm_mode=mode,
+        affirm_enabled=(0 if mode == "off" else 1),
+    )
     labels = {
         "off": "выключены",
         "morning": "только утром",

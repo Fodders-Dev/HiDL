@@ -15,7 +15,7 @@ from utils.menu_match import match_menu_label
 from utils.rows import row_to_dict
 from utils.sender import safe_edit
 from utils.time import local_date_str, utc_now
-from utils.tone import tone_message
+from utils.tone import tone_label, tone_message
 from utils.finance import payday_summary
 from utils.texts import register_text
 from utils.nl_parser import parse_command
@@ -238,14 +238,21 @@ async def budget_cat(message: types.Message, db) -> None:
 
 @router.callback_query(lambda c: c.data and c.data.startswith("tone:"))
 async def tone_set(callback: types.CallbackQuery, db) -> None:
-    _, tone = callback.data.split(":")
+    _, tone = callback.data.split(":", 1)
+    if tone not in {"soft", "neutral", "pushy"}:
+        await callback.answer("Неизвестный стиль.", show_alert=True)
+        return
     user = await repo.get_user_by_telegram_id(db, callback.from_user.id)
     if not user:
         await callback.answer(register_text(), show_alert=True)
         return
     await repo.upsert_wellness(db, user["id"], tone=tone)
-    await callback.answer("Тон обновлён")
-    await callback.message.edit_text(f"Тон установлен: {tone}")
+    label = tone_label(tone)
+    await callback.answer(f"Стиль: {label}")
+    await callback.message.edit_text(
+        f"Стиль общения: <b>{html.escape(label)}</b>.",
+        parse_mode="HTML",
+    )
 
 
 @router.message(Command("tone"))
@@ -259,9 +266,9 @@ async def tone_select(message: types.Message, db) -> None:
         reply_markup=types.InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    types.InlineKeyboardButton(text="Мягкий", callback_data="tone:soft"),
-                    types.InlineKeyboardButton(text="Нейтральный", callback_data="tone:neutral"),
-                    types.InlineKeyboardButton(text="Подпинывающий", callback_data="tone:pushy"),
+                    types.InlineKeyboardButton(text="Бережный", callback_data="tone:soft"),
+                    types.InlineKeyboardButton(text="Ровный", callback_data="tone:neutral"),
+                    types.InlineKeyboardButton(text="Прямой", callback_data="tone:pushy"),
                 ]
             ]
         ),

@@ -1,4 +1,4 @@
-"""Сервис «Личный Агент / Продюсер дня»: тайм-блоки, плейбуки выполнения и культурный досуг."""
+"""Сервис «Мой день»: тайм-блоки, плейбуки выполнения и культурный досуг."""
 
 from __future__ import annotations
 
@@ -520,7 +520,7 @@ async def _plan_tasks_with_llm(
         for idx, t in enumerate(tasks)
     ]
     sys_prompt = (
-        "Ты личный продюсер дня HiDL. Для каждой задачи оцени реалистичный первый шаг, длительность и окно времени.\n"
+        "Ты спокойный и практичный помощник HiDL. Для каждой задачи оцени реалистичный первый шаг, длительность и окно времени.\n"
         "Правила:\n"
         "1. Дела НЕ ставятся на утренние сборы (до work_floor).\n"
         "2. Походы в магазин/почту/отправка посылок/звонки/МФЦ — только в рабочие часы (earliest_hhmm >= '10:00', latest_hhmm <= '20:00').\n"
@@ -1675,12 +1675,12 @@ async def get_or_build_playbook(
             f"Блок расписания: {block.get('start_time')}–{block.get('end_time')} ({block.get('duration_min')} мин)\n"
             f"Тип: {KIND_LABELS.get(kind, kind)}\n"
             f"Название: {block.get('title')}\n"
-            + (f"Контекст продюсера: {context_note}\n" if context_note else "")
-            + "Составь конкретный план как персональный продюсер: с чего вкатиться за 2 минуты, "
+            + (f"Контекст дня: {context_note}\n" if context_note else "")
+            + "Составь конкретный и спокойный план: с чего вкатиться за 2 минуты, "
             "3–4 точных шага до 100% результата, на что обратить внимание и критерий готово."
         )
         sys_prompt = (
-            "Ты персональный продюсер дня. Верни СТРОГО JSON:\n"
+            "Ты спокойный и практичный помощник HiDL. Верни СТРОГО JSON:\n"
             '{"start_step":"...", "steps":["...","...","..."], "watch_out":"...", "done_criteria":"..."}'
         )
         res = await client.complete_json(sys_prompt, prompt, temperature=0.25, max_tokens=450)
@@ -2300,8 +2300,15 @@ async def build_evening_review(
 
     lines = [
         f"🌙 <b>Вечернее закрытие дня · {format_date_display(local_today)}</b>",
-        f"• Агент дня: закрыто <b>{len(done_blocks)}/{len(blocks)}</b> блоков · План дня: <b>{len(dp_done)}/{len(dp_rows)}</b> дел.",
     ]
+    if not blocks and not dp_rows:
+        lines.append("• Сегодня дел в плане не было — иногда передышка это тоже нормальный день.")
+    elif not dp_rows:
+        lines.append(f"• Блоки дня: закрыто <b>{len(done_blocks)}/{len(blocks)}</b>.")
+    else:
+        lines.append(
+            f"• Мой день: закрыто <b>{len(done_blocks)}/{len(blocks)}</b> блоков · План дня: <b>{len(dp_done)}/{len(dp_rows)}</b> дел."
+        )
     if not student and is_module_enabled(user, "wellness"):
         try:
             adv = await fitness_nutrition.get_daily_nutrition_advice(db, user, now_utc=now)
@@ -2321,7 +2328,7 @@ async def build_evening_review(
         tail_preview = ", ".join(html.escape(str(x.get("title") or "")) for x in dp_open[:3])
         extra = f" и ещё {len(dp_open) - 3}" if len(dp_open) > 3 else ""
         lines.append(f"• Открытые хвосты ({len(dp_open)}): {tail_preview}{extra} — можно перенести в 1 тап на завтра.")
-    else:
+    elif dp_rows:
         lines.append("• Все задачи дня закрыты, хвостов нет 👌")
 
     if t_blocks:
