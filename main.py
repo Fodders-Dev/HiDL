@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sys
 import threading
 import time
 
@@ -88,7 +89,7 @@ async def _register_bot_commands(bot) -> None:
     """Register clean Russian Telegram command menu."""
     commands = [
         BotCommand(command="today", description="План дня и прогресс"),
-        BotCommand(command="agent", description="Личный агент и расписание дня"),
+        BotCommand(command="agent", description="Мой день и расписание"),
         BotCommand(command="evening", description="Итоги дня и план на завтра"),
         BotCommand(command="week", description="Итоги недели"),
         BotCommand(command="menu", description="Главное меню"),
@@ -140,6 +141,24 @@ def _shutdown_default_executor(loop: asyncio.AbstractEventLoop) -> bool:
     except Exception:
         pass
     return True
+
+
+def _find_lingering_threads(
+    threads: list[threading.Thread] | None = None,
+    *,
+    main_thread: threading.Thread | None = None,
+) -> list[str]:
+    """Вернуть имена живых не-главных потоков (включая daemon-воркеры пула)."""
+    main_t = main_thread or threading.main_thread()
+    items = threads if threads is not None else threading.enumerate()
+    alive: list[str] = []
+    for t in items:
+        if t is main_t or not t.is_alive():
+            continue
+        name = str(getattr(t, "name", "") or "unnamed")
+        kind = "daemon" if getattr(t, "daemon", False) else "non-daemon"
+        alive.append(f"{name} ({kind})")
+    return alive
 
 
 async def main(*, exit_on_lingering: bool = True) -> None:
@@ -205,15 +224,13 @@ async def main(*, exit_on_lingering: bool = True) -> None:
         if db_thread is not None and db_thread.is_alive():
             db_thread.join(timeout=2.0)
         await _shutdown_default_executor_async(asyncio.get_running_loop(), timeout=3.0)
-        lingering = [
-            t.name
-            for t in threading.enumerate()
-            if t is not threading.main_thread() and not t.daemon and t.is_alive()
-        ]
+        lingering = _find_lingering_threads()
         if lingering:
-            logger.warning("Non-daemon threads still alive on shutdown: %s", lingering)
+            logger.warning("Threads still alive on shutdown: %s", lingering)
         logger.info("HiDL shutdown complete.")
         logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
         if exit_on_lingering and lingering:
             os._exit(0)
 

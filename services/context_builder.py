@@ -9,6 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from db import repositories as repo
+from llm_client import LLMClient, client as default_llm_client
 from services import calendar_service, fitness_nutrition, karma_service, kitchen_ai, pulse_service
 from utils.rows import rows_to_dicts
 from utils.profile import get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
@@ -107,6 +108,115 @@ def _extract_meaningful_journal_snippets(
     return out
 
 
+_OPEN_THREADS_EMPTY_MARKERS = {"нет", "пока нет", "пусто", "-", "—"}
+_PORTRAIT_SECTION_HEADERS = ("что важно:", "паттерны", "открытые нити:")
+
+
+def _extract_open_thread_lines(portrait_text: str) -> List[str]:
+    """Выделить непустые строки из секции «Открытые нити:» в portrait_text."""
+    raw = str(portrait_text or "").strip()
+    if not raw:
+        return []
+    lines = raw.splitlines()
+    in_section = False
+    collected: List[str] = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        low = stripped.casefold()
+        if low.startswith("открытые нити:"):
+            in_section = True
+            tail = stripped.split(":", 1)[1].strip(" •-*—")
+            if tail and tail.casefold() not in _OPEN_THREADS_EMPTY_MARKERS:
+                collected.append(re.sub(r"\s+", " ", tail))
+            continue
+        if in_section:
+            if not stripped:
+                continue
+            if any(low.startswith(h) for h in _PORTRAIT_SECTION_HEADERS if h != "открытые нити:"):
+                break
+            item = stripped.lstrip("•-*— ").strip()
+            if item and item.casefold() not in _OPEN_THREADS_EMPTY_MARKERS:
+                collected.append(re.sub(r"\s+", " ", item))
+    return collected
+
+
+def extract_open_thread(portrait_text: str, *, max_len: int = 140) -> str:
+    """Вернуть одну свежую открытую нить из портрета пользователя для бережного вопроса."""
+    items = _extract_open_thread_lines(portrait_text)
+    if not items:
+        return ""
+    first = items[0]
+    if len(first) > max_len:
+        return first[: max_len - 1].rstrip() + "…"
+    return first
+
+
+async def _fold_cumulative_portrait_llm(
+    client: LLMClient,
+    *,
+    previous_portrait: str,
+    facts_bullets: List[str],
+    journal_snippets: List[Dict[str, str]],
+    student: bool,
+) -> Optional[str]:
+    """Накопительно обновить 3-секционный биографический портрет через LLM без новых таблиц."""
+    if not client.is_configured():
+        return None
+    if not previous_portrait.strip() and not journal_snippets:
+        return None
+
+    student_rule = (
+        "\n- ПРОФИЛЬ УЧЕНИКА: НЕ упоминай холодильник, диету, веганство, калории, вес, финансы или карму/баллы."
+        if student
+        else ""
+    )
+    sys_prompt = (
+        "Ты — модуль долгосрочной бережной памяти HiDL. Обнови накопительный портрет пользователя "
+        "по прошлому портрету и новым записям из ЕГО личного дневника.\n"
+        "Правила:\n"
+        "- Сохраняй ценные факты из прошлого портрета (не стирай важное, если новых записей мало).\n"
+        "- Опирайся ТОЛЬКО на переданный текст. Ничего не выдумывай и не ставь диагнозов.\n"
+        "- Без канцелярита, нотаций и подсчёта пустых полок холодильника.\n"
+        f"- Верни СТРОГО 3 короткие секции (всего до 900 символов):{student_rule}\n"
+        "Что важно:\n"
+        "• (1–2 конкретных факта о ценностях, целях или жизни человека)\n"
+        "Паттерны (силы и триггеры):\n"
+        "• (1–2 честных наблюдения: что даёт опору и что выматывает)\n"
+        "Открытые нити:\n"
+        "• (1–2 незакрытых размышления, переживания или вопроса, к которым тепло вернуться позже)"
+    )
+    parts: List[str] = []
+    if previous_portrait.strip():
+        parts.append("Предыдущий портрет:\n" + previous_portrait.strip()[:1200])
+    if facts_bullets:
+        parts.append("Живые ориентиры периода:\n" + "\n".join(facts_bullets[:5]))
+    if journal_snippets:
+        j_lines = [
+            f"- [{s.get('date') or ''}] {s.get('text') or ''}"
+            for s in journal_snippets[:8]
+            if s.get("text")
+        ]
+        if j_lines:
+            parts.append("Новые/свежие записи личного дневника:\n" + "\n".join(j_lines))
+    user_prompt = "\n\n".join(parts)
+
+    try:
+        res = await client.complete_text(sys_prompt, user_prompt, temperature=0.3, max_tokens=420)
+    except Exception:
+        return None
+    if not res.ok:
+        return None
+    text = str(res.text or "").strip()
+    if not text:
+        return None
+    low = text.casefold()
+    if student and any(banned in low for banned in ("холодильник", "веган", "карма", "калори")):
+        return None
+    if "что важно:" not in low or "открытые нити:" not in low:
+        return None
+    return text[:1200].rstrip()
+
+
 def _minutes_until_sleep(
     local_hhmm: str, wake_hhmm: str, sleep_hhmm: str
 ) -> int:
@@ -135,8 +245,10 @@ async def refresh_user_portrait_if_needed(
     wellness_row: Optional[Dict[str, Any]] = None,
     pantry_rows: Optional[List[Dict[str, Any]]] = None,
     journal_rows: Optional[List[Dict[str, Any]]] = None,
+    use_llm: bool = True,
+    llm_client_instance: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
-    """Детерминированно обновить краткий портрет привычек по истории последних 14 дней."""
+    """Обновить накопительный портрет пользователя (LLM 3 секции или детерминированный fallback)."""
     now = _naive_utc(now_utc)
     user_id = int(user["id"])
     tz = user.get("timezone") or "UTC"
@@ -244,15 +356,38 @@ async def refresh_user_portrait_if_needed(
         bullets.append(
             "• Состояние: в последних заметках проскакивает усталость/напряжение — лучше предлагать простые шаги до 10–15 мин."
         )
-    recent_reflections = _extract_meaningful_journal_snippets(journal_rows, max_items=3, max_len=110)
+    previous_portrait = str(memory.get("portrait_text") or "").strip()
+    prev_open_threads = _extract_open_thread_lines(previous_portrait)
+    recent_reflections = _extract_meaningful_journal_snippets(journal_rows, max_items=6, max_len=140)
     if recent_reflections:
         theme_lines = [
             f"«{r['text']}»" + (f" ({r['date']})" if r.get("date") else "")
-            for r in recent_reflections
+            for r in recent_reflections[:3]
         ]
         bullets.append("• Что сейчас на душе/в фокусе: " + "; ".join(theme_lines))
 
-    portrait_text = "\n".join(bullets)
+    folded_portrait: Optional[str] = None
+    if use_llm:
+        client = llm_client_instance or default_llm_client
+        folded_portrait = await _fold_cumulative_portrait_llm(
+            client,
+            previous_portrait=previous_portrait,
+            facts_bullets=bullets,
+            journal_snippets=recent_reflections,
+            student=student,
+        )
+
+    if folded_portrait:
+        portrait_text = folded_portrait
+    else:
+        if prev_open_threads:
+            bullets.append("Открытые нити:")
+            for th in prev_open_threads[:2]:
+                bullets.append(f"• {th}")
+        elif recent_reflections:
+            bullets.append("Открытые нити:")
+            bullets.append(f"• {recent_reflections[0]['text']}")
+        portrait_text = "\n".join(bullets)
     patterns_json = json.dumps(patterns, ensure_ascii=False)
     await repo.update_profile_memory(
         db,
@@ -463,6 +598,7 @@ async def build_user_day_snapshot(
         "week_workouts": week_workouts,
         "equipment": equipment,
         "portrait_text": memory.get("portrait_text") or "",
+        "open_thread": extract_open_thread(memory.get("portrait_text") or ""),
         "patterns": patterns,
         "active_ideas": active_ideas,
         "today_diary": today_diary[:3],
@@ -705,6 +841,9 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
         lines.append(f"Последнее событие кармы: {last_ev}.")
     if snapshot.get("portrait_text"):
         lines.append("Портрет привычек:\n" + str(snapshot["portrait_text"]))
+    open_thread = str(snapshot.get("open_thread") or "").strip()
+    if open_thread:
+        lines.append(f"Открытая нить для бережного вопроса: {open_thread}")
     if snapshot.get("active_ideas"):
         lines.append("Активные идеи и цели пользователя: " + "; ".join(snapshot["active_ideas"][:6]) + ".")
     if snapshot.get("last_assistant_turn"):

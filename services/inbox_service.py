@@ -579,13 +579,15 @@ def render_inbox_summary(
             "сделай спокойный выдох и дай себе немного бережности."
         )
         lines.append(warm)
-        if active:
-            if len(active) == 1 and active[0].get("item_kind") == "diary":
-                lines.append("Бережно сохранила мысль в 📓 Дневник.")
-            else:
-                lines.append("Бережно сохранила:")
-                for act in active:
-                    lines.append(_format_action_line(act))
+        structured_active = [a for a in active if a.get("item_kind") != "diary"]
+        if structured_active:
+            for act in structured_active:
+                lines.append(_format_action_line(act))
+    elif intent == "chat" and not active and not skipped and not clarifying and not awaiting:
+        if support_reply.strip():
+            lines.append(_esc(support_reply.strip()))
+        else:
+            lines.append("Я здесь. Как ты сегодня?")
     elif active or skipped:
         if intent == "capture" and support_reply.strip():
             lines.append(_esc(support_reply.strip()))
@@ -2499,7 +2501,7 @@ async def _persist_parsed_items(
     return actions, clarifications
 
 
-_DIALOG_TTL_SEC = 20 * 60
+_DIALOG_TTL_SEC = 24 * 3600
 _DIALOG_MAX_TURNS = 12
 _DIALOG_HISTORY: dict[int, list[dict[str, Any]]] = {}
 
@@ -4138,6 +4140,14 @@ async def _handle_chat_intent(
         [("user", raw_text, None), ("assistant", chat_msg, {"query_type": "none"})],
         now_utc=now_utc,
     )
+    chat_kb = build_inbox_keyboard(
+        inbox_id,
+        [],
+        llm_error=parsed.llm_error,
+        intent="chat",
+        raw_text=raw_text,
+        user=user,
+    )
     return InboxProcessOutcome(
         inbox_id=inbox_id,
         status="replied",
@@ -4149,7 +4159,7 @@ async def _handle_chat_intent(
         llm_error=parsed.llm_error,
         used_llm=parsed.used_llm,
         reply_text=reply_text,
-        reply_markup=None,
+        reply_markup=(chat_kb if chat_kb.inline_keyboard else None),
     )
 
 

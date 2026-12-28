@@ -39,6 +39,27 @@ def main_menu_keyboard(user: dict | None = None) -> ReplyKeyboardMarkup:
 
 
 def more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
+    """Спокойный компактный вход в «⚙ Ещё» (до 8 кнопок); остальное — в expanded."""
+    btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
+        InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
+    ]
+    if is_module_enabled(user, "family"):
+        btns.append(InlineKeyboardButton(text="🏠 Наш дом (пара)", callback_data="hh:hub"))
+    if is_module_enabled(user, "home"):
+        btns.append(InlineKeyboardButton(text="🧹 Уборка и быт", callback_data="more:home"))
+    btns.extend([
+        InlineKeyboardButton(text="🔔 Напоминания", callback_data="rem:list"),
+        InlineKeyboardButton(text="⚙ Настройки", callback_data="settings:main"),
+        InlineKeyboardButton(text="⋯ Остальные разделы", callback_data="more:expand"),
+        InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
+    ])
+    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def more_menu_expanded_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
+    """Полный список включённых разделов «⚙ Ещё» с кнопкой свернуть."""
     btns: list[InlineKeyboardButton] = [
         InlineKeyboardButton(text="🧭 Мой день", callback_data="agent:hub"),
         InlineKeyboardButton(text="📅 План на день", callback_data="dplan:list"),
@@ -68,6 +89,7 @@ def more_menu_keyboard(user: dict | None = None) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🆘 Помощь сейчас", callback_data="help:menu"),
     ])
     rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows.append([InlineKeyboardButton(text="⬆️ Свернуть", callback_data="more:collapse")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

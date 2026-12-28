@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from db import repositories as repo
 from llm_client import LLMClient, client as default_llm_client
-from services import antiparalysis_service, day_agent_service, fitness_nutrition, pulse_service
+from services import antiparalysis_service, context_builder, day_agent_service, fitness_nutrition, pulse_service
 from utils.profile import TOGGLEABLE_PULSE_SLOTS, get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.time import format_date_display, local_date_str, utc_now
@@ -425,6 +425,19 @@ async def build_weekly_review(
             next_hints.append("выбрать одно спокойное дело на понедельник без перегруза")
 
     lines.append(f"\n💡 <b>Фокус на новую неделю:</b> {html.escape('; '.join(next_hints[:2]))}.")
+
+    if has_meaningful_activity:
+        try:
+            await context_builder.refresh_user_portrait_if_needed(
+                db,
+                user,
+                now_utc=now,
+                force=True,
+                use_llm=bool(use_llm),
+                llm_client_instance=llm_client_instance or default_llm_client,
+            )
+        except Exception:
+            pass
 
     return {
         "ok": True,

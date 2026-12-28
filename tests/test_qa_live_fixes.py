@@ -10,7 +10,7 @@ from aiogram.methods import AnswerCallbackQuery
 from db import repositories as repo
 from db.database import connect, init_db
 from handlers import finance, home_supplies, home_tasks, kitchen, pause, pulse, schedule
-from keyboards.common import food_menu_keyboard, money_menu_keyboard, more_menu_keyboard
+from keyboards.common import food_menu_keyboard, money_menu_keyboard, more_menu_expanded_keyboard, more_menu_keyboard
 from middlewares.error_log import ErrorLogMiddleware
 from services import advice_service, context_builder, inbox_service, kitchen_ai
 from services.inbox_parser import (
@@ -241,7 +241,7 @@ class QALiveFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("main:menu", _all_callback_datas(pause._pause_menu_keyboard()))
 
         # 4. more menu sick prompt returns to more:menu
-        self.assertIn("pulse:sick:prompt:more", _all_callback_datas(more_menu_keyboard()))
+        self.assertIn("pulse:sick:prompt:more", _all_callback_datas(more_menu_expanded_keyboard()))
         cb_sick, msg_sick = self._make_callback("pulse:sick:prompt:more")
         await pulse.cb_pulse_sick_prompt(cb_sick, self.db)
         sick_datas = _all_callback_datas(msg_sick.edit_text.call_args.kwargs["reply_markup"])

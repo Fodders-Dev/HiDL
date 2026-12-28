@@ -367,10 +367,10 @@ _INBOX_SYSTEM_PROMPT = """Ты — HiDL, тёплая, живая и любоп�
 - "done": то, что пользователь уже сделал или просит отметить/закрыть выполненную задачу ("закрой задачу ...", "отметь задачу ...", "я уже купил билеты").
 
 Строгие правила:
-1. Приветствия / "спасибо" / "как дела" / "скучно" / "ок" -> intent="chat", items=[], query_type="none", живой тёплый reply (2–4 предложения по-русски в женском роде; если уместно, опирайся на снимок дня/недавние записи дневника и задай 1 искренний конкретный вопрос).
+1. Приветствия / "спасибо" / "как дела" / "скучно" / "ок" -> intent="chat", items=[], query_type="none", живой тёплый reply (2–4 предложения по-русски в женском роде; если в снимке дня есть раздел «Открытые нити:» или «Открытая нить для бережного вопроса:», можно естественно и бережно вспомнить ОДНУ такую нить и задать 1 живой конкретный вопрос — без навязчивости, без чувства «досье» и без нотаций).
 2. Вопросы о плане на сегодня / списке покупок / что приготовить / карме / холодильнике / совете / заметках / КБЖУ / примерке еды ("думаю съесть...") -> intent="query", соответствующий query_type (и query_term), items=[] (НЕ создавай пустую запись в дневнике или meal_log!).
 3. Тревога / бессонница / усталость без явной задачи или напоминания -> intent="support", живой тёплый и конкретный reply (2–4 предложения с учётом «Снимка дня» и без врачебных отписок на обычную усталость; можно задать 1 бережный уточняющий вопрос) И один элемент kind="diary". Если сообщение смешанное (intent="capture"), но человек явно устал — добавь 1 короткое тёплое предложение поддержки в "reply". Если есть маленькая победа (kind="done") — поддержи её без упоминания незакрытых хвостов!
-4. Если передан «Снимок дня пользователя» (время, карма, отбой, задачи, холодильник, диета, цель, недавние записи дневника), опирайся на реальные факты и не выдумывай отсутствующие события.
+4. Если передан «Снимок дня пользователя» (время, карма, отбой, задачи, холодильник, диета, цель, недавние записи дневника, открытые нити), опирайся на реальные факты и не выдумывай отсутствующие события.
 5. Чистые мечты, задумки и долгосрочные дела без ближнего срока ("до конца года", "в этом месяце", "когда-нибудь", "как-нибудь") -> только kind="idea", НИКОГДА "task" или "reminder".
 6. Сохраняй "source_quote" дословным фрагментом исходного текста. В "model_note" пиши только пометку-гипотезу, не выдумывай факты.
 7. Для "shopping", "shopping_remove", "pantry_add", "pantry_remove", "task_delete", "reminder_delete" в "title" пиши чистое название объекта.
@@ -2563,13 +2563,52 @@ _FOOD_FILTER_FOLLOWUP_RE = re.compile(
 )
 
 
-def _latest_assistant_query_type(recent_context: Optional[list[dict[str, Any]]]) -> Optional[str]:
+_SHORTCUT_TTL_SEC = 20 * 60
+
+
+def _is_turn_fresh_for_shortcut(
+    turn: dict[str, Any],
+    now_utc: Optional[datetime.datetime],
+) -> bool:
+    """Проверить, что ход диалога свежий (<= 20 мин) для быстрых food/recipe/yes/no шорткатов."""
+    if now_utc is None:
+        return True
+    raw_ts = turn.get("ts")
+    if raw_ts is None:
+        return True
+    ts_dt: Optional[datetime.datetime] = None
+    if isinstance(raw_ts, datetime.datetime):
+        ts_dt = raw_ts
+    else:
+        try:
+            ts_dt = datetime.datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+        except Exception:
+            return True
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=datetime.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(datetime.timezone.utc)
+    now_norm = (
+        now_utc.replace(tzinfo=datetime.timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(datetime.timezone.utc)
+    )
+    return (now_norm - ts_dt).total_seconds() <= _SHORTCUT_TTL_SEC
+
+
+def _latest_assistant_query_type(
+    recent_context: Optional[list[dict[str, Any]]],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
+) -> Optional[str]:
     if not recent_context:
         return None
     for turn in reversed(recent_context):
         if turn.get("is_reply_context"):
             continue
         if turn.get("role") == "assistant":
+            if not _is_turn_fresh_for_shortcut(turn, now_utc):
+                return None
             meta = turn.get("meta") if isinstance(turn.get("meta"), dict) else {}
             qt = str(meta.get("query_type") or "").strip().lower()
             if qt in {"food", "shopping", "today", "calendar", "diary", "karma", "pantry", "advice"}:
@@ -2691,12 +2730,16 @@ def _is_negative_followup(clean_text: str) -> bool:
 
 def _has_open_assistant_context(
     recent_context: Optional[list[dict[str, Any]]],
+    *,
+    now_utc: Optional[datetime.datetime] = None,
 ) -> tuple[bool, str]:
     if not recent_context:
         return False, ""
     for turn in reversed(recent_context):
         if turn.get("role") != "assistant":
             continue
+        if not turn.get("is_reply_context") and not _is_turn_fresh_for_shortcut(turn, now_utc):
+            return False, ""
         meta = turn.get("meta") if isinstance(turn.get("meta"), dict) else {}
         qt = str(meta.get("query_type") or "").strip().lower()
         txt = str(turn.get("text") or "").strip()
@@ -3170,9 +3213,9 @@ async def analyze_inbox_text(
     if food_vocab:
         clean_text, _ = normalize_text_with_vocab(clean_text, food_vocab)
 
-    # Короткие контекстные продолжения «А ещё?» обрабатываем мгновенно.
+    # Короткие контекстные продолжения «А ещё?» обрабатываем мгновенно (только в пределах 20 мин).
     stripped_punct = _TRAILING_PUNCT_RE.sub("", clean_text).strip()
-    prev_qt = _latest_assistant_query_type(recent_context)
+    prev_qt = _latest_assistant_query_type(recent_context, now_utc=now_utc)
     if prev_qt and _MORE_FOLLOWUP_RE.fullmatch(stripped_punct):
         return InboxParseResult(
             items=[],
@@ -3190,7 +3233,7 @@ async def analyze_inbox_text(
             query_term=stripped_punct,
         )
 
-    has_open_ctx, open_qt = _has_open_assistant_context(recent_context)
+    has_open_ctx, open_qt = _has_open_assistant_context(recent_context, now_utc=now_utc)
     is_aff_or_choice = _is_affirmative_or_choice_followup(clean_text)
     if has_open_ctx and _is_negative_followup(clean_text):
         return InboxParseResult(

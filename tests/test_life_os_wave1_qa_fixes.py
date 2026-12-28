@@ -9,7 +9,7 @@ from db.database import init_db
 from db import repositories as repo
 from handlers import finance as finance_handler
 from handlers import pulse as pulse_handler
-from keyboards.common import more_menu_keyboard
+from keyboards.common import more_menu_expanded_keyboard, more_menu_keyboard
 from llm_client import LLMResult
 from services import fitness_nutrition, inbox_parser, inbox_service, karma_service, kitchen_ai
 from utils.user import ensure_user
@@ -145,7 +145,7 @@ class Wave1QAFixesTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cd_res["reason"], "cooldown")
 
     def test_more_menu_has_wardrobe_vault_and_renamed_home(self) -> None:
-        kb = more_menu_keyboard()
+        kb = more_menu_expanded_keyboard()
         labels = [b.text for row in kb.inline_keyboard for b in row]
         cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
         self.assertIn("👗 Гардероб", labels)

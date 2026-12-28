@@ -12,7 +12,7 @@ import aiosqlite
 from db import repositories as repo
 from db.database import init_db
 from handlers import day_agent, day_plan, settings, start
-from keyboards.common import main_menu_keyboard, more_menu_keyboard
+from keyboards.common import main_menu_keyboard, more_menu_expanded_keyboard, more_menu_keyboard
 from services import day_agent_service
 from utils.profile import ALL_MODULES, get_enabled_modules, is_karma_enabled, is_module_enabled
 from utils.time import local_date_str, utc_now
@@ -132,7 +132,7 @@ class Sprint23CalmModularTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🎯 План на день", reply_texts)
         self.assertNotIn("🌙 Сон и карма", reply_texts)
 
-        more_kb = more_menu_keyboard(user)
+        more_kb = more_menu_expanded_keyboard(user)
         more_texts = [b.text for row in more_kb.inline_keyboard for b in row]
         self.assertIn("🧩 Модули", more_texts)
         self.assertNotIn("👗 Гардероб", more_texts)

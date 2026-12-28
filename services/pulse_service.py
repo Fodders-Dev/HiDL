@@ -330,10 +330,53 @@ def _confirmed_sleep_active(
     return now_utc < (next_wake - datetime.timedelta(minutes=15))
 
 
+def _extract_open_thread(portrait_text: str, max_len: int = 120) -> str:
+    """Извлечь первую незакрытую нить из секции «Открытые нити:» портрета пользователя."""
+    raw = str(portrait_text or "").strip()
+    if not raw:
+        return ""
+    in_section = False
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean:
+            if in_section:
+                continue
+            continue
+        low = clean.lower().replace("*", "").strip()
+        if low.startswith("открытые нити"):
+            in_section = True
+            _, sep, tail = clean.partition(":")
+            if sep:
+                tail_clean = tail.strip(" \t•-*—–")
+                if tail_clean and not tail_clean.lower().startswith(("пока нет", "нет")):
+                    return tail_clean[:max_len].rstrip() if len(tail_clean) <= max_len else tail_clean[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+            continue
+        if in_section:
+            if low.endswith(":") and not clean.startswith(("-", "•", "*")):
+                break
+            item = clean.lstrip("•-*—– ").strip()
+            if not item or item.lower().startswith(("пока нет", "нет")):
+                continue
+            if len(item) > max_len:
+                cut = item[: max_len - 1].rstrip()
+                item = (cut.rsplit(" ", 1)[0].rstrip(" ,;:-") or cut) + "…"
+            return item
+    return ""
+
+
 async def _gather_slot_context(
     db, user: Dict[str, Any], local_date: str, slot_key: str
 ) -> Dict[str, Any]:
     ctx: Dict[str, Any] = {}
+    if slot_key == "wake" and not is_student_mode(user):
+        try:
+            mem = await repo.get_or_create_profile_memory(db, int(user["id"]))
+            portrait = str((dict(mem) if mem else {}).get("portrait_text") or "")
+            thread = _extract_open_thread(portrait)
+            if thread:
+                ctx["open_thread"] = thread
+        except Exception:
+            pass
     if slot_key in {"wake", "winddown", "afternoon"}:
         await repo.sync_overdue_day_plan_items(db, int(user["id"]), local_date)
         plan_items = await repo.list_day_plan_items(db, int(user["id"]), local_date)
@@ -420,26 +463,34 @@ def _build_pulse_slot_text(
     ctx = context or {}
     debt_note = "" if is_student_mode(user) else karma_service.domain_debt_callout(karma_state, domain=domain)
 
-    header_badge = f"{mode['emoji']} Карма {score}/100"
+    karma_on = is_karma_enabled(user) if user is not None else True
+    header_badge = f"{mode['emoji']} Карма {score}/100" if karma_on else ""
+    badge_suffix = f" ({header_badge})" if header_badge else ""
     pending_titles = ctx.get("pending_titles") or []
     pending_count = int(ctx.get("pending_count") or 0)
     unbought_count = int(ctx.get("unbought_count") or 0)
+    open_thread = "" if is_student_mode(user) else str(ctx.get("open_thread") or "").strip()
 
     if is_snooze_reminder:
         base_title = html.escape(str(meta.get("title") or SLOT_TITLES.get(slot_key, "Дело")))
         if is_direct:
             return (
-                f"⏰ <b>Напоминаю по переносу: {base_title}</b> ({header_badge})\n"
+                f"⏰ <b>Напоминаю по переносу: {base_title}</b>{badge_suffix}\n"
                 "Время пришло — давай закроем это сейчас или честно перенесём на другой момент."
             )
         return (
-            f"⏰ <b>Напоминаю по переносу: {base_title}</b> ({header_badge})\n"
+            f"⏰ <b>Напоминаю по переносу: {base_title}</b>{badge_suffix}\n"
             "Как будешь готов — сделай маленький шаг или перенеси, если сейчас не до этого."
         )
 
     if slot_key == "wake":
         if level == 1:
-            if mode_code == "proud":
+            if not karma_on or tone == "soft" or is_student_mode(user):
+                if mode_code == "alarm":
+                    intro = "☀️ <b>Доброе утро.</b> Как спалось? Не нужно спасать весь день сразу — можно просто написать пару слов."
+                else:
+                    intro = "☀️ <b>Доброе утро.</b> Как спалось — бодро или тяжко? Можно просто надиктовать пару слов."
+            elif mode_code == "proud":
                 intro = "☀️ <b>Доброе утро!</b> Держишь хороший ритм — начинаем день спокойно, со стакана воды."
             elif mode_code == "alarm":
                 intro = "☀️ <b>Доброе утро.</b> Сейчас не нужно спасать весь день сразу — просто вода, умывание и один спокойный шаг."
@@ -447,9 +498,13 @@ def _build_pulse_slot_text(
                 intro = "☀️ <b>Доброе утро!</b> Подъём: вода, зубы и сразу в ритм — давай закроем утро чётко."
             else:
                 intro = "☀️ <b>Доброе утро!</b> Как спалось? Начни мягко: стакан воды, зубы и пару минут без спешки."
-            lines = [intro, f"{header_badge} · {mode['label']}"]
-            # На карточку подъёма не тащим чужие вчерашние игноры — только сон, если нужно.
-            if debt_note and int(karma_state.get("sleep_debt") or 0) >= 2 and mode_code != "alarm":
+            lines = [intro]
+            if karma_on and mode_code != "alarm":
+                lines.append(f"{header_badge} · {mode['label']}")
+            if open_thread:
+                lines.append(f"Кстати, вчера в голове крутилось: «{html.escape(open_thread)}» — как это сегодня?")
+            # На карточку подъёма не тащим чужие вчерашние игноры — только сон, если карма включена.
+            if karma_on and debt_note and int(karma_state.get("sleep_debt") or 0) >= 2 and mode_code != "alarm":
                 lines.append(f"💬 {html.escape(debt_note)}")
             if pending_titles:
                 shown = ", ".join(html.escape(t) for t in pending_titles[:3])
@@ -462,20 +517,20 @@ def _build_pulse_slot_text(
         if level == 2:
             if is_direct:
                 return (
-                    f"☀️ <b>Просыпайся — утренний чек-ин ждёт.</b> ({header_badge})\n"
+                    f"☀️ <b>Просыпайся — утренний чек-ин ждёт.</b>{badge_suffix}\n"
                     "Вода, умыться и отметка в один тап, чтобы день не размазался."
                 )
             return (
-                f"☀️ <b>Просыпайся потихоньку</b> — утренний чек-ин ещё без отметки. ({header_badge})\n"
+                f"☀️ <b>Просыпайся потихоньку</b> — утренний чек-ин ещё без отметки.{badge_suffix}\n"
                 "Пара глотков воды и кнопка ниже, когда вылезешь из-под одеяла."
             )
         if is_direct:
             return (
-                f"🌅 <b>Подъём, последнее напоминание на утро.</b> ({header_badge})\n"
+                f"🌅 <b>Подъём, последнее напоминание на утро.</b>{badge_suffix}\n"
                 "Нажми кнопку, если уже на ногах, или перенеси — иначе слот уйдёт в пропуск."
             )
         return (
-            f"🌤 <b>Утро уже в разгаре</b> — просто проверяю, всё ли в порядке. ({header_badge})\n"
+            f"🌤 <b>Утро уже в разгаре</b> — просто проверяю, всё ли в порядке.{badge_suffix}\n"
             "Если ещё отдыхаешь или спишь, можно пропустить; если уже встал — отметься, и пойдём дальше."
         )
 
