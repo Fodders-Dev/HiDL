@@ -143,6 +143,25 @@ class LLMResult:
     usage: Optional[dict[str, Any]] = None
 
 
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str = ""
+
+
+@dataclass
+class ToolCompletionResult:
+    text: str
+    tool_calls: list[ToolCall]
+    provider: str = ""
+    model: str = ""
+    raw_message: dict[str, Any] | None = None
+    latency_ms: int = 0
+    error: str = ""
+
+
 def strip_json_fence(text: str) -> str:
     raw = str(text or "").strip()
     raw = re.sub(r"^\s*(?:```|~~~)[a-zA-Z0-9_-]*\s*", "", raw, count=1)
@@ -452,6 +471,296 @@ def _parse_success_payload(route: LLMRoute, payload: Any) -> LLMResult:
         )
 
 
+def _apply_provider_body_options(route: LLMRoute, body: dict[str, Any]) -> dict[str, Any]:
+    provider = (route.provider or "").lower()
+    if provider == "openai":
+        body["max_completion_tokens"] = body.pop("max_tokens")
+        effort = (route.reasoning_effort or "none").lower()
+        body["reasoning_effort"] = effort
+        if effort != "none":
+            body.pop("temperature", None)
+        body["store"] = False
+    elif provider == "deepseek":
+        body["thinking"] = {"type": "disabled"}
+    elif provider == "qwen":
+        body["enable_thinking"] = False
+    return body
+
+
+def _build_tool_request_body(
+    route: LLMRoute,
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str = "auto",
+    temperature: float = 0.2,
+    max_tokens: int = 900,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": route.model,
+        "messages": list(messages),
+        "temperature": max(0.0, min(1.5, float(temperature))),
+        "max_tokens": max(64, int(max_tokens)),
+        "stream": False,
+    }
+    if tools:
+        body["tools"] = list(tools)
+        body["tool_choice"] = tool_choice
+    return _apply_provider_body_options(route, body)
+
+
+def _parse_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
+    if not isinstance(raw_tool_calls, list):
+        return []
+    parsed_calls: list[ToolCall] = []
+    for idx, item in enumerate(raw_tool_calls):
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        call_id = str(item.get("id") or f"call_{idx}").strip() or f"call_{idx}"
+        raw_args = fn.get("arguments")
+        args_dict: dict[str, Any] = {}
+        raw_args_str = ""
+        if isinstance(raw_args, dict):
+            args_dict = dict(raw_args)
+            try:
+                raw_args_str = json.dumps(raw_args, ensure_ascii=False)
+            except Exception:
+                raw_args_str = ""
+        elif isinstance(raw_args, str):
+            raw_args_str = raw_args
+            stripped = raw_args.strip()
+            if stripped:
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, dict):
+                        args_dict = loaded
+                except Exception:
+                    recovered = extract_json_object(stripped)
+                    if isinstance(recovered, dict):
+                        args_dict = recovered
+        elif raw_args is not None:
+            raw_args_str = str(raw_args)
+        parsed_calls.append(
+            ToolCall(id=call_id, name=name, arguments=args_dict, raw_arguments=raw_args_str)
+        )
+    return parsed_calls
+
+
+def _parse_tool_success_payload(
+    route: LLMRoute,
+    payload: Any,
+    latency_ms: int,
+) -> ToolCompletionResult:
+    try:
+        choice = payload["choices"][0]
+        msg = choice["message"]
+        if not isinstance(msg, dict):
+            raise TypeError("message is not a dict")
+        content = msg.get("content")
+        if content is None:
+            text = ""
+        elif isinstance(content, list):
+            text = "".join(
+                str(part.get("text") or "") for part in content if isinstance(part, dict)
+            ).strip()
+        else:
+            text = str(content).strip()
+        tool_calls = _parse_tool_calls(msg.get("tool_calls"))
+        raw_message = dict(msg)
+        if not raw_message.get("role"):
+            raw_message["role"] = "assistant"
+        if not text and not tool_calls:
+            return ToolCompletionResult(
+                text="",
+                tool_calls=[],
+                provider=route.provider,
+                model=route.model,
+                raw_message=raw_message,
+                latency_ms=latency_ms,
+                error="empty_content",
+            )
+        return ToolCompletionResult(
+            text=text,
+            tool_calls=tool_calls,
+            provider=route.provider,
+            model=route.model,
+            raw_message=raw_message,
+            latency_ms=latency_ms,
+            error="",
+        )
+    except Exception:
+        return ToolCompletionResult(
+            text="",
+            tool_calls=[],
+            provider=route.provider,
+            model=route.model,
+            latency_ms=latency_ms,
+            error="bad_response",
+        )
+
+
+async def _attempt_tool_completion(
+    route: LLMRoute,
+    *,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str = "auto",
+    temperature: float = 0.2,
+    max_tokens: int = 900,
+    timeout_sec: float = 20.0,
+    attempts: int = ATTEMPTS,
+) -> ToolCompletionResult:
+    url = f"{route.base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {route.api_key}",
+        "Content-Type": "application/json",
+    }
+    body = _build_tool_request_body(
+        route,
+        messages=messages,
+        tools=tools,
+        tool_choice=tool_choice,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    timeout = aiohttp.ClientTimeout(total=max(1.0, float(timeout_sec)))
+    request_options: dict[str, Any] = {"proxy": route.proxy_url} if route.proxy_url else {}
+    last_error = "unknown_error"
+    max_attempts = max(1, int(attempts))
+    t_start = time.monotonic()
+
+    for attempt in range(max_attempts):
+        try:
+            async with _http_session_scope(timeout) as (session, pass_timeout):
+                post_opts = dict(request_options)
+                if pass_timeout:
+                    post_opts["timeout"] = timeout
+                async with session.post(url, headers=headers, json=body, **post_opts) as resp:
+                    status = resp.status
+                    try:
+                        payload = await resp.json(content_type=None)
+                    except Exception:
+                        payload = None
+                        if status == 200:
+                            ms = int((time.monotonic() - t_start) * 1000)
+                            logger.info(
+                                "[llm-tools] provider=%s model=%s ok=False calls=0 err=bad_response ms=%d",
+                                route.provider,
+                                route.model,
+                                ms,
+                            )
+                            return ToolCompletionResult(
+                                text="",
+                                tool_calls=[],
+                                provider=route.provider,
+                                model=route.model,
+                                latency_ms=ms,
+                                error="bad_response",
+                            )
+                    if status == 200:
+                        ms = int((time.monotonic() - t_start) * 1000)
+                        parsed_res = _parse_tool_success_payload(route, payload, ms)
+                        logger.info(
+                            "[llm-tools] provider=%s model=%s ok=%s calls=%d err=%s ms=%d",
+                            route.provider,
+                            route.model,
+                            not parsed_res.error,
+                            len(parsed_res.tool_calls),
+                            parsed_res.error or "-",
+                            ms,
+                        )
+                        return parsed_res
+                    last_error = f"http_{status}"
+                    if not _retryable_status(status):
+                        ms = int((time.monotonic() - t_start) * 1000)
+                        logger.info(
+                            "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
+                            route.provider,
+                            route.model,
+                            last_error,
+                            ms,
+                        )
+                        return ToolCompletionResult(
+                            text="",
+                            tool_calls=[],
+                            provider=route.provider,
+                            model=route.model,
+                            latency_ms=ms,
+                            error=last_error,
+                        )
+        except asyncio.TimeoutError:
+            ms = int((time.monotonic() - t_start) * 1000)
+            logger.info(
+                "[llm-tools] provider=%s model=%s ok=False calls=0 err=timeout ms=%d",
+                route.provider,
+                route.model,
+                ms,
+            )
+            return ToolCompletionResult(
+                text="",
+                tool_calls=[],
+                provider=route.provider,
+                model=route.model,
+                latency_ms=ms,
+                error="timeout",
+            )
+        except aiohttp.ClientError as exc:
+            last_error = exc.__class__.__name__
+        except Exception as exc:  # noqa: BLE001
+            ms = int((time.monotonic() - t_start) * 1000)
+            logger.info(
+                "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
+                route.provider,
+                route.model,
+                exc.__class__.__name__,
+                ms,
+            )
+            return ToolCompletionResult(
+                text="",
+                tool_calls=[],
+                provider=route.provider,
+                model=route.model,
+                latency_ms=ms,
+                error=exc.__class__.__name__,
+            )
+
+        if attempt + 1 >= max_attempts:
+            ms = int((time.monotonic() - t_start) * 1000)
+            logger.info(
+                "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
+                route.provider,
+                route.model,
+                last_error,
+                ms,
+            )
+            return ToolCompletionResult(
+                text="",
+                tool_calls=[],
+                provider=route.provider,
+                model=route.model,
+                latency_ms=ms,
+                error=last_error,
+            )
+        backoff = RETRY_BACKOFF_SEC[min(attempt, len(RETRY_BACKOFF_SEC) - 1)]
+        await asyncio.sleep(backoff)
+
+    ms = int((time.monotonic() - t_start) * 1000)
+    return ToolCompletionResult(
+        text="",
+        tool_calls=[],
+        provider=route.provider,
+        model=route.model,
+        latency_ms=ms,
+        error=last_error,
+    )
+
+
 class LLMClient:
     """Async chat-completions client with env-driven routing and failover."""
 
@@ -515,6 +824,28 @@ class LLMClient:
         enabled, routes, _, _ = self._resolve_routes()
         return enabled and bool(routes)
 
+    def _consume_daily_quota_if_needed(self, explicit_user_id: Optional[int] = None) -> bool:
+        """Return True if request is allowed, False if daily per-user LLM quota is exceeded."""
+        if self._explicit_route is not None:
+            return True
+        tg_uid = _CURRENT_LLM_TG_USER_ID.get()
+        if tg_uid is None and explicit_user_id is not None:
+            tg_uid = int(explicit_user_id)
+        if tg_uid is None:
+            return True
+        limit = get_llm_daily_limit()
+        owner_id = get_owner_telegram_id()
+        if limit > 0 and (not owner_id or int(tg_uid) != owner_id):
+            today_utc = _today_utc_str()
+            _prune_old_quota_days(today_utc)
+            key = (today_utc, int(tg_uid))
+            used = _DAILY_USER_COUNTS.get(key, 0)
+            if used >= limit:
+                log_info(f"[llm] daily quota exceeded tg_user_id={tg_uid} limit={limit}")
+                return False
+            _DAILY_USER_COUNTS[key] = used + 1
+        return True
+
     async def complete_text(
         self,
         system_prompt: str,
@@ -529,20 +860,8 @@ class LLMClient:
         if not enabled or not routes:
             return LLMResult(ok=False, error="llm_not_configured")
 
-        if self._explicit_route is None:
-            tg_uid = _CURRENT_LLM_TG_USER_ID.get()
-            if tg_uid is not None:
-                limit = get_llm_daily_limit()
-                owner_id = get_owner_telegram_id()
-                if limit > 0 and (not owner_id or int(tg_uid) != owner_id):
-                    today_utc = _today_utc_str()
-                    _prune_old_quota_days(today_utc)
-                    key = (today_utc, int(tg_uid))
-                    used = _DAILY_USER_COUNTS.get(key, 0)
-                    if used >= limit:
-                        log_info(f"[llm] daily quota exceeded tg_user_id={tg_uid} limit={limit}")
-                        return LLMResult(ok=False, error="daily_quota_exceeded")
-                    _DAILY_USER_COUNTS[key] = used + 1
+        if not self._consume_daily_quota_if_needed():
+            return LLMResult(ok=False, error="daily_quota_exceeded")
 
         effective_tokens = max_tokens or default_max_tokens
         last_result = LLMResult(ok=False, error="llm_not_configured")
@@ -605,6 +924,47 @@ class LLMClient:
             model=res.model,
             usage=res.usage,
         )
+
+    async def complete_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        tool_choice: str = "auto",
+        temperature: float = 0.2,
+        max_tokens: int = 900,
+        timeout_sec: float = 20.0,
+        user_id: int | None = None,
+    ) -> ToolCompletionResult:
+        enabled, routes, _default_timeout, _default_max_tokens = self._resolve_routes()
+        if not enabled or not routes:
+            return ToolCompletionResult(text="", tool_calls=[], error="llm_not_configured")
+
+        if not self._consume_daily_quota_if_needed(explicit_user_id=user_id):
+            return ToolCompletionResult(text="", tool_calls=[], error="daily_quota_exceeded")
+
+        last_result = ToolCompletionResult(text="", tool_calls=[], error="llm_not_configured")
+        for idx, route in enumerate(routes):
+            res = await _attempt_tool_completion(
+                route,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_sec=timeout_sec,
+            )
+            if not res.error:
+                if idx > 0:
+                    log_info(
+                        f"[llm-tools] served by failover provider={route.provider} model={route.model}"
+                    )
+                return res
+            last_result = res
+            log_error(
+                f"[llm-tools] attempt failed provider={route.provider} model={route.model} err={res.error}"
+            )
+        return last_result
 
     async def search_web_json(
         self,

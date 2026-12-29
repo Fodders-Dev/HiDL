@@ -284,6 +284,13 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Непрерывный диалог и память (`services/{inbox_service,inbox_parser,context_builder,weekly_review_service}.py`):** `_DIALOG_TTL_SEC` увеличен до `24 * 3600` (короткие шорткаты по-прежнему ограничены `_SHORTCUT_TTL_SEC = 20 * 60` по `ts`); на живых `chat`/`support` убраны квитанции `«Бережно сохранила мысль в 📓 Дневник.»`; `refresh_user_portrait_if_needed` накопительно складывает 3 секции (`Что важно:`, `Паттерны (силы и триггеры):`, `Открытые нити:`) в `user_profile_memory.portrait_text` (0 новых таблиц, офлайн-фолбэк сохраняет открытые нити, owner-only + `student` изоляция), а `weekly_review_service` обновляет портрет best-effort после недельного обзора.
 - **Тёплый `wake`, единое меню и быстрый выход (`services/pulse_service.py`, `keyboards/common.py`, `handlers/menu.py`, `main.py`):** утренний слот `wake` подтягивает `open_thread` через `repo.get_or_create_profile_memory` (без карма-бейджа при `karma_enabled=0`/`soft`/`alarm`, пропущено для `student`); `more_menu_keyboard` (8 кнопок) и `more_menu_expanded_keyboard` сведены в `keyboards/common.py` (дубли в `handlers/menu.py` удалены); `_find_lingering_threads` ловит daemon-потоки пула и завершает процесс после flush/shutdown без 20-с `SIGKILL`, обновлена команда `BotCommand("agent", "Мой день и расписание")`.
 
+## Tool-calling EA-агент (Спринт 30)
+
+- **LLM tool-calling (`llm_client.py`):** `ToolCall`, `ToolCompletionResult` и `LLMClient.complete_with_tools(...)` (OpenAI + DeepSeek/Qwen failover, восстановление битого JSON аргументов, проверка квоты по `telegram_id`, ретраи).
+- **Поиск и перенос календаря (`db/repos/calendar_repo.py`, `db/repositories.py`, `services/calendar_service.py`):** 6 новых owner-scoped repo-хелперов со 100% паритетом реэкспорта (сброс `pre_alert_sent = 0`), `search_events` (русский стемминг по `calendar_events` и `schedule_events`) и `reschedule_unified_event` (сохранение длительности, локальный SQLite + GCal `PATCH`).
+- **Многошаговый EA-цикл (`services/ea_agent_service.py`, `services/inbox_service.py`):** ограниченный цикл (`MAX_STEPS = 5`, `TOTAL_TIMEOUT_SEC = 25.0`), маршрутизация `should_use_ea_agent` (простые логи остаются на быстром пути), read-инструменты (`get_today_snapshot`, `search_calendar_events`, `list_tasks`, `search_journal`, `search_pantry_and_recipes` скрыт/заблокирован для `student`, `web_search`), безопасные записи (`create_reminder`, `create_task`, `create_calendar_event`, честный `draft_message` с `sent: False`) и действия через подтверждение (`ea_reschedule_event`, `ea_delete_event`, `ea_replan_week` → `status='awaiting_confirm'`, подключены к `confirm_inbox_action`/`reject_inbox_action`).
+
+
 
 
 

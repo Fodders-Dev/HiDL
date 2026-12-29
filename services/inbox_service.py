@@ -22,6 +22,7 @@ from services import (
     calendar_service,
     context_builder,
     day_agent_service,
+    ea_agent_service,
     fitness_nutrition,
     karma_service,
     kitchen_ai,
@@ -128,6 +129,9 @@ KIND_LABELS = {
     "idea": ("💡", "Идея"),
     "done": ("✔", "Сделано"),
     "pending_clarification": ("❓", "Уточнить"),
+    "ea_reschedule_event": ("📅", "Перенос встречи"),
+    "ea_delete_event": ("🗑", "Удаление встречи"),
+    "ea_replan_week": ("🗓", "Перекройка недели"),
 }
 
 
@@ -4390,6 +4394,79 @@ async def _analyze_and_persist_inner(
         ctx_for_parser.append(
             {"role": "assistant", "text": str(reply_context).strip()[:400], "is_reply_context": True}
         )
+
+    # Sprint 30: многошаговые EA-поручения идут в bounded tool-calling агент,
+    # при ошибке/таймауте/пустом ответе (если ничего ещё не создано) мягко откатываемся на классический пайплайн.
+    ea_client = llm_client_instance or default_llm_client
+    if (
+        not is_explicit_recipe_capture(effective_text)
+        and not applied_slot_items
+        and ea_client.is_configured()
+        and hasattr(ea_client, "complete_with_tools")
+        and ea_agent_service.should_use_ea_agent(effective_text)
+    ):
+        ea_reply, ea_actions, ea_err = await ea_agent_service.run_ea_agent(
+            db,
+            user,
+            effective_text,
+            inbox_id=inbox_id,
+            dialog_history=ctx_for_parser,
+            llm_client_instance=ea_client,
+            now_utc=now_utc,
+        )
+        if (not ea_err and ea_reply.strip()) or ea_actions:
+            if not ea_reply.strip():
+                ea_reply = "Я подготовила часть шагов — проверь ниже и подтверди, если всё ок."
+            has_awaiting = any(a.get("status") == "awaiting_confirm" for a in ea_actions)
+            ea_status = "processed" if ea_actions else "replied"
+            await repo.update_inbox_message(
+                db,
+                inbox_id,
+                status=ea_status,
+                llm_provider="ea_agent",
+                llm_model="",
+                llm_raw_json="",
+                llm_error="",
+            )
+            updated_row = await repo.get_inbox_message(db, user["id"], inbox_id) or inbox_row
+            ea_kb = build_inbox_keyboard(
+                inbox_id,
+                ea_actions,
+                intent="capture" if ea_actions else "chat",
+                raw_text=raw_text,
+                user=user,
+            )
+            voice_line = _voice_prefix_line(updated_row)
+            final_reply = _esc(ea_reply.strip())
+            if voice_line:
+                final_reply = f"{voice_line}\n\n{final_reply}"
+            if preface_note:
+                final_reply = preface_note + final_reply
+            if has_awaiting:
+                awaiting_lines = [_format_action_line(a) for a in ea_actions if a.get("status") == "awaiting_confirm"]
+                if awaiting_lines:
+                    final_reply = final_reply + "\n\n" + "\n".join(awaiting_lines)
+            final_reply = clamp_telegram_text(final_reply, limit=3900)
+            await _persist_dialog_turns(
+                db,
+                uid,
+                [("user", raw_text, None), ("assistant", final_reply, {"query_type": "none"})],
+                now_utc=now_utc,
+            )
+            return InboxProcessOutcome(
+                inbox_id=inbox_id,
+                status=ea_status,
+                is_duplicate=False,
+                source=updated_row.get("source") or "text",
+                raw_text=raw_text,
+                actions=ea_actions,
+                clarifications=[],
+                llm_error=None,
+                used_llm=True,
+                reply_text=final_reply,
+                reply_markup=(ea_kb if ea_kb.inline_keyboard else None),
+            )
+
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now_utc)
     if is_explicit_recipe_capture(effective_text):
         parsed = InboxParseResult(
@@ -5116,6 +5193,9 @@ async def confirm_inbox_action(
         await _sync_parent_inbox_status(db, user["id"], inbox_id)
         return True, f"🌙 Отбой сдвинут на <b>{target_hhmm}</b>, Пульс на вечер обновлён."
 
+    if kind in ea_agent_service.EA_CONFIRM_KINDS:
+        return await ea_agent_service.execute_confirmed_ea_action(db, user, action, now_utc=now)
+
     return False, "Неизвестный тип подтверждения."
 
 
@@ -5124,6 +5204,10 @@ async def reject_inbox_action(db, user: dict[str, Any], action_id: int) -> bool:
     action = await repo.get_inbox_action(db, user["id"], action_id)
     if not action or action.get("status") != "awaiting_confirm":
         return False
+    payload = _load_payload(action)
+    kind = str(payload.get("kind") or action.get("item_kind") or "")
+    if kind in ea_agent_service.EA_CONFIRM_KINDS:
+        return await ea_agent_service.reject_ea_action(db, user, action)
     await repo.update_inbox_action(db, user["id"], action_id, status="undone")
     await _sync_parent_inbox_status(db, user["id"], int(action["inbox_message_id"]))
     return True

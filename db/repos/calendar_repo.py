@@ -438,3 +438,159 @@ async def mark_schedule_event_alert_sent(
     )
     await conn.commit()
 
+
+async def get_calendar_event(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    event_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Получить событие внешнего календаря строго по владельцу."""
+    cur = await conn.execute(
+        "SELECT * FROM calendar_events WHERE id = ? AND user_id = ?",
+        (int(event_id), int(user_id)),
+    )
+    row = await cur.fetchone()
+    return row_to_dict(row) if row else None
+
+
+async def get_schedule_event(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    event_id: int,
+) -> Optional[Dict[str, Any]]:
+    """Получить локальное событие расписания строго по владельцу."""
+    cur = await conn.execute(
+        "SELECT * FROM schedule_events WHERE id = ? AND user_id = ?",
+        (int(event_id), int(user_id)),
+    )
+    row = await cur.fetchone()
+    return row_to_dict(row) if row else None
+
+
+async def list_calendar_events_for_search(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Список событий calendar_events пользователя для поиска (опциональный диапазон дат)."""
+    clauses = ["user_id = ?"]
+    params: List[Any] = [int(user_id)]
+    if start_date:
+        clauses.append("event_date >= ?")
+        params.append(str(start_date))
+    if end_date:
+        clauses.append("event_date <= ?")
+        params.append(str(end_date))
+    sql = (
+        "SELECT * FROM calendar_events "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY event_date ASC, is_all_day DESC, start_time ASC, id ASC"
+    )
+    cur = await conn.execute(sql, tuple(params))
+    return rows_to_dicts(await cur.fetchall())
+
+
+async def list_schedule_events_for_search(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Список локальных schedule_events пользователя для поиска (опциональный диапазон дат)."""
+    clauses = ["user_id = ?"]
+    params: List[Any] = [int(user_id)]
+    if start_date:
+        clauses.append("event_date >= ?")
+        params.append(str(start_date))
+    if end_date:
+        clauses.append("event_date <= ?")
+        params.append(str(end_date))
+    sql = (
+        "SELECT * FROM schedule_events "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY event_date ASC, start_time ASC, id ASC"
+    )
+    cur = await conn.execute(sql, tuple(params))
+    return rows_to_dicts(await cur.fetchall())
+
+
+async def update_calendar_event_fields(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    event_id: int,
+    *,
+    event_date: str,
+    start_time: str,
+    end_time: str,
+    title: Optional[str] = None,
+    location: Optional[str] = None,
+    description: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Обновить время/метаданные события calendar_events строго по владельцу."""
+    fields = [
+        "event_date = ?",
+        "start_time = ?",
+        "end_time = ?",
+        "is_all_day = 0",
+        "pre_alert_sent = 0",
+        "alert_chat_id = NULL",
+        "alert_message_id = NULL",
+        "alert_end_utc = NULL",
+        "updated_at = ?",
+    ]
+    params: List[Any] = [str(event_date), str(start_time), str(end_time), utc_now_str()]
+    if title is not None:
+        fields.append("title = ?")
+        params.append(str(title).strip() or "Событие")
+    if location is not None:
+        fields.append("location = ?")
+        params.append(str(location).strip())
+    if description is not None:
+        fields.append("description = ?")
+        params.append(str(description).strip())
+    params.extend([int(event_id), int(user_id)])
+    cur = await conn.execute(
+        f"UPDATE calendar_events SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    if (cur.rowcount or 0) <= 0:
+        return None
+    return await get_calendar_event(conn, int(user_id), int(event_id))
+
+
+async def update_schedule_event_fields(
+    conn: aiosqlite.Connection,
+    user_id: int,
+    event_id: int,
+    *,
+    event_date: str,
+    start_time: str,
+    end_time: str,
+    title: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Обновить время/название локального schedule_events строго по владельцу."""
+    fields = [
+        "event_date = ?",
+        "start_time = ?",
+        "end_time = ?",
+        "pre_alert_sent = 0",
+        "updated_at = ?",
+    ]
+    params: List[Any] = [str(event_date), str(start_time), str(end_time), utc_now_str()]
+    if title is not None:
+        fields.append("title = ?")
+        params.append(str(title).strip() or "Событие")
+    params.extend([int(event_id), int(user_id)])
+    cur = await conn.execute(
+        f"UPDATE schedule_events SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
+        tuple(params),
+    )
+    await conn.commit()
+    if (cur.rowcount or 0) <= 0:
+        return None
+    return await get_schedule_event(conn, int(user_id), int(event_id))
+
