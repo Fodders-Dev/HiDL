@@ -1,6 +1,6 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 34 (`Гигиена ошибок, raw SQL → db/repos/*, консолидация утилит, ускорение test_sprint33`), финализация и деплой на `rodnya`.
+- **Релиз / Спринт:** Sprint 34 (`Гигиена ошибок, raw SQL → db/repos/*, консолидация утилит, ускорение test_sprint33`), выкачен на `rodnya` (`9766f33`).
 - **Инварианты:** 0 `utcnow(`, 0 bare `except:`, 0 `repo._ru_stem`, 0 `.execute(` в `desk`/`oauth`/`analytics`, 100% паритет `db/repositories.py`, `aiogram`-free импорт (`pulse_*`, `mcp_server.oauth`).
 
 ## Что сделано в Sprint 34
@@ -16,5 +16,5 @@
    - `tests/test_sprint33_monolith_decomposition.py`: 90 холодных сабпроцессов → 11 (`~10.8s` локально).
 
 ## Проверки
-- Локально: полный сьют → **Ran 410 tests in 159.737s -> OK**; `tests.smoke` → **`[SMOKE] OK`**.
-- На `rodnya`: бэкап `hidl_pre_sprint34.db`, `rm -f debug_aiogram.py`, `RESTART_MS` (проверка `os._exit(0)`), `test_sprint33` speedup, 6 целевых сьютов, `tests.smoke`, `PROD_DB_QUICK_CHECK: ok` и сохранность `u1`/`u7` — ожидает деплоя.
+- Локально (`9766f33`): полный сьют → **Ran 410 tests in 159.737s -> OK**; `tests.smoke` → **`[SMOKE] OK`**.
+- На `rodnya` (`9766f33`, Python 3.12): бэкап `/var/lib/hidl/backups/hidl_pre_sprint34.db` (`BACKUP_QUICK_CHECK: ok`); `DEBUG_AIOGRAM_REMOVED: ok`; **`RESTART_MS: 2483`** (`shutdown complete in 0.392s`, `Deactivated successfully.`, 0 `SIGKILL`!); `test_sprint33_monolith_decomposition` → **Ran 10 tests in 100.472s -> OK** (`SPRINT33_PROD_MS: 157966`, было `464.7s`); 6 целевых сьютов → **Ran 47 tests in 33.764s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `PROD_DB_QUICK_CHECK: ok`; профили `u1`/`u7` сохранены; `SERVICES_FINAL: active / active` (`Run polling for bot @HiDL_bot`, 0 tracebacks).
