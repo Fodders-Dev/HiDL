@@ -1,6 +1,6 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 31 (`Свободные окна, цены, люди/факты и настройки из чата`), финализация и деплой на `rodnya`.
+- **Релиз / Спринт:** Sprint 31 (`Свободные окна, цены, люди/факты и настройки из чата`), выкачен на `rodnya` (`a62f758`).
 - **Прод (`rodnya`, `2026-12-30`):** ночная проверка после Sprint 30 — `active / active`, uptime `2w 2d 20h`, RAM `915/5924 MB`, 0 трейсбеков, активность `0` (`u1` до `2027-01-03`, `u7` до `2027-01-19`; заглушки `u4`/`u5` на авто-паузе до `2027-01-27`).
 
 ## Что сделано в Sprint 31
@@ -13,5 +13,5 @@
    - Итого **17 adult / 15 `student`**: `find_free_slots`, `compare_shopping_prices` (`ordered: False`, блок для `student`), `remember_contact_or_fact` (обогащает `draft_message`), `propose_update_preference` (`ea_update_pref`, через `awaiting_confirm`: `tone`, `meal_profile`, `disabled_pulse_slots`, `pause_days`, `goal`).
 
 ## Проверки
-- Локально: полный сьют **400** тестов (`399/400` до правки имени ключа в `test_sprint31`; после правки `test_sprint31_ea_free_slots_prices_contacts` → **Ran 6 tests in 1.112s -> OK**); `tests.smoke` → **`[SMOKE] OK`**.
-- На `rodnya`: бэкап `hidl_pre_sprint31.db`, целевые тесты Python 3.12, `tests.smoke`, `PROD_DB_QUICK_CHECK: ok`, `RESTART_MS` и сохранность `u1`/`u7` — ожидает деплоя.
+- Локально (`a62f758`): полный сьют **400** тестов (`399/400` до правки имени ключа в `test_sprint31`; после правки `test_sprint31_ea_free_slots_prices_contacts` → **Ran 6 tests in 1.112s -> OK**); `tests.smoke` → **`[SMOKE] OK`**.
+- На `rodnya` (`a62f758`, Python 3.12): бэкап `/var/lib/hidl/backups/hidl_pre_sprint31.db` (`BACKUP_QUICK_CHECK: ok`); `RESTART_MS: 30633` (уходящий процесс Sprint 30 `pid 225179` снова поймал `stop-sigterm` timeout / `SIGKILL` без лога о lingering-потоках — отдельная техзадача); 5 целевых сьютов → **Ran 33 tests in 64.548s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `PROD_DB_QUICK_CHECK: ok`; профили `u1`/`u7` сохранены (`soft`, `omnivore`, `karma_enabled=0`, `affirm_enabled=0`, `anchors`, `u7.lunch`); `SERVICES_FINAL: active / active` (`Run polling for bot @HiDL_bot`, 0 tracebacks).
