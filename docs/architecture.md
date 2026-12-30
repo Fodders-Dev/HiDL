@@ -290,6 +290,13 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Поиск и перенос календаря (`db/repos/calendar_repo.py`, `db/repositories.py`, `services/calendar_service.py`):** 6 новых owner-scoped repo-хелперов со 100% паритетом реэкспорта (сброс `pre_alert_sent = 0`), `search_events` (русский стемминг по `calendar_events` и `schedule_events`) и `reschedule_unified_event` (сохранение длительности, локальный SQLite + GCal `PATCH`).
 - **Многошаговый EA-цикл (`services/ea_agent_service.py`, `services/inbox_service.py`):** ограниченный цикл (`MAX_STEPS = 5`, `TOTAL_TIMEOUT_SEC = 25.0`), маршрутизация `should_use_ea_agent` (простые логи остаются на быстром пути), read-инструменты (`get_today_snapshot`, `search_calendar_events`, `list_tasks`, `search_journal`, `search_pantry_and_recipes` скрыт/заблокирован для `student`, `web_search`), безопасные записи (`create_reminder`, `create_task`, `create_calendar_event`, честный `draft_message` с `sent: False`) и действия через подтверждение (`ea_reschedule_event`, `ea_delete_event`, `ea_replan_week` → `status='awaiting_confirm'`, подключены к `confirm_inbox_action`/`reject_inbox_action`).
 
+## Свободные окна, цены, люди/факты и настройки из чата (Спринт 31)
+
+- **Календарь и счета (`db/repos/planning_repo.py`, `services/calendar_service.py`):** фикс конца месяца в `bills_due_soon` (`calendar.monthrange` вместо `min(28, ...)`); `is_all_day`/`is_busy` в `search_events` и owner-scoped `find_free_slots` (таймзона, `wake_up_time`..`sleep_time`, слияние занятых интервалов).
+- **Память людей и фактов (`services/context_builder.py`):** `save_user_contact_or_fact` и `list_user_contacts_and_facts` хранят секцию `Люди и факты:` (макс. 20 записей, `owner_id`) в `user_profile_memory.portrait_text` (0 новых таблиц, сохраняется при LLM-свёртке и в офлайн-фолбэке).
+- **Новые EA-инструменты (`services/ea_agent_service.py`, `services/inbox_service.py`):** 17 adult / 15 `student` инструментов — добавлены `find_free_slots`, `compare_shopping_prices` (`ordered: False`, блок для `student`), `remember_contact_or_fact` (обогащает `draft_message`) и `propose_update_preference` (`ea_update_pref`, через `awaiting_confirm`: `tone`, `meal_profile`, `disabled_pulse_slots`, `pause_days`, `goal`, с проверками `owner_id` и `student`).
+
+
 
 
 

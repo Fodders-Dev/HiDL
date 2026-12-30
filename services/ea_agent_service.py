@@ -17,18 +17,22 @@ from typing import Any, Optional
 
 from db import repositories as repo
 from llm_client import LLMClient, ToolCall, client as default_llm_client
-from services import calendar_service, context_builder
+from services import calendar_service, context_builder, kitchen_ai
 from services.inbox_parser import compute_one_time_last_sent
-from utils.profile import is_module_enabled, is_student_mode
+from utils.profile import TOGGLEABLE_PULSE_SLOTS, is_module_enabled, is_student_mode
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.time import format_date_display, local_date_str, parse_hhmm, tzinfo_from_string, utc_now
+from utils.tone import tone_label
 
 MAX_STEPS = 5
 TOTAL_TIMEOUT_SEC = 25.0
 
 EA_CONFIRM_KINDS = frozenset(
-    {"ea_reschedule_event", "ea_delete_event", "ea_replan_week"}
+    {"ea_reschedule_event", "ea_delete_event", "ea_replan_week", "ea_update_pref"}
 )
+
+_EA_FOOD_SLOTS = frozenset({"breakfast", "lunch", "dinner"})
+_EA_PREF_FIELDS = frozenset({"tone", "meal_profile", "disabled_pulse_slots", "pause_days", "goal"})
 
 _FAST_SIMPLE_LOG_RE = re.compile(
     r"(?iu)^(?:"
@@ -52,7 +56,7 @@ _EA_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?iu)\b(?:встреч\w*|созвон\w*|событ\w*|календар\w*)\b.{0,45}"
         r"\b(?:перенес\w*|сдвин\w*|отмен\w*|удал\w*|на\s+четверг|на\s+пятниц|на\s+понедель|на\s+вторник|на\s+сред|на\s+завтра|свобод\w*)"
     ),
-    re.compile(r"(?iu)\b(?:свобод(?:ен|на|ное\s+время|ные\s+окна)|окна\s+в\s+календар\w*|что\s+в\s+календар\w*)\b"),
+    re.compile(r"(?iu)\b(?:свобод(?:ен|на|ное\s+время|ные\s+окна)|окна\s+в\s+календар\w*|что\s+в\s+календар\w*|есть\s+ли\s+окн\w*)\b"),
     # Перекройка недели / балансировка нагрузки / дедлайны
     re.compile(
         r"(?iu)\b(?:перекрой\w*|перекроить|перепланир\w*|разгруз\w*|перераспредел\w*|раздвин\w*|раскида\w*)\b.{0,40}"
@@ -66,10 +70,22 @@ _EA_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:маме|папе|жене|мужу|другу|коллеге|начальник\w*|васе|саше|диме|ане|маше|наташе|арт[её]му))\b"
     ),
     re.compile(r"(?iu)\bчерновик\s+(?:сообщен\w*|письм\w*|ответ\w*)"),
-    # Внешний веб-поиск / сравнение цен
+    # Внешний веб-поиск / сравнение цен / доставка продуктов
     re.compile(
         r"(?iu)\b(?:найди\s+в\s+(?:сети|интернете|гугле)|погугл\w*|поищи\s+в\s+(?:сети|интернете)|"
-        r"сравни\s+цен\w*|сколько\s+стоит|актуальн\w*\s+цен\w*|закажи\s+доставк\w*|поищи\s+в\s+веб\w*)"
+        r"сравни\s+цен\w*|где\s+дешевле|сколько\s+стоит|актуальн\w*\s+цен\w*|"
+        r"закажи\s+доставк\w*|доставк\w*\s+продукт\w*|поищи\s+в\s+веб\w*)"
+    ),
+    # Запоминание людей / контактов / долговечных фактов
+    re.compile(
+        r"(?iu)\b(?:запомни|запиши\s+про|добавь\s+контакт|сохрани\s+контакт)\b.{0,80}"
+        r"|\bу\s+(?:мамы|папы|жены|мужа|васи|саши|димы|ани|маши|наташи|друга|коллеги)\s+"
+    ),
+    # Явные изменения настроек / предпочтений через EA
+    re.compile(
+        r"(?iu)\b(?:поменяй|смени|измени|переключи)\s+(?:тон|стиль\s+общения|профиль\s+питания|питание|цель)\b"
+        r"|\b(?:выключи|отключи|убери)\s+(?:слот\s+)?(?:обед|ужин|завтрак|утренний\s+пульс)\b"
+        r"|\bпоставь\s+(?:меня\s+)?на\s+паузу\b|\bпоставь\s+паузу\s+(?:на|до)\b"
     ),
     # Глубокий поиск по дневнику/прошлым мыслям/сомнениям
     re.compile(
@@ -103,12 +119,13 @@ _EA_SYSTEM_PROMPT = """Ты — HiDL, живая, тёплая и толкова
 У тебя есть реальные инструменты для чтения данных пользователя, создания задач/напоминаний/событий, поиска в вебе, подготовки черновиков сообщений и ПРЕДЛОЖЕНИЙ (с подтверждением кнопкой) для переноса/удаления встреч и перекройки недели.
 
 Строгие правила честности и заботы:
-1. Сначала проверяй реальные факты инструментами (например, найди встречу через `search_calendar_events`, прежде чем предлагать её перенести; посмотри `list_tasks` перед перекройкой недели; проверь `search_journal`, если человек ссылается на прошлые мысли/сомнения).
-2. НИКОГДА не ври, что отправила сообщение/письмо другому человеку, заказала доставку или оплатила счёт! Для сообщений людям вызывай `draft_message` и честно отдай готовый черновик со словами, что отправить его нужно самому (кнопки отправки в личку другим людям у тебя пока нет).
-3. Перенос встречи (`propose_reschedule_event`), удаление встречи (`propose_delete_event`) и перекройка недели (`propose_replan_week`) НЕ применяются молча — они создают предложение с кнопкой «Подтвердить». Всегда честно говори: «Я подготовила перенос / план — нажми кнопку подтверждения ниже, если всё ок».
-4. Если нашлось несколько похожих встреч или время двусмысленно — задай 1 короткий конкретный вопрос вместо угадывания.
-5. Отвечай по-русски в женском роде, тепло, кратко и по делу (без канцелярита, КАПСА, нотаций и врачебных отписок на обычную усталость).
-6. Используй только данные из инструментов и контекста пользователя. Ничего не выдумывай."""
+1. Сначала проверяй реальные факты инструментами (например, найди встречу через `search_calendar_events` и свободные окна через `find_free_slots`, прежде чем предлагать перенос или бронь; посмотри `list_tasks` перед перекройкой недели; проверь `search_journal`, если человек ссылается на прошлые мысли/сомнения).
+2. НИКОГДА не ври, что отправила сообщение/письмо другому человеку, заказала доставку или оплатила счёт! Для сообщений людям вызывай `draft_message` и честно отдай готовый черновик со словами, что отправить его нужно самому (при наличии контакта из памяти — подставь его). Для сравнения цен и доставки используй `compare_shopping_prices` (только сравнение цен и ссылок, заказ руками!).
+3. Перенос встречи (`propose_reschedule_event`), удаление встречи (`propose_delete_event`), перекройка недели (`propose_replan_week`) и изменение настроек (`propose_update_preference`) НЕ применяются молча — они создают предложение с кнопкой «Подтвердить». Всегда честно говори: «Я подготовила предложение — нажми кнопку подтверждения ниже, если всё ок».
+4. Когда пользователь сообщает полезный контакт или долговечный факт о человеке/себе (например, «Вася — @vasya_dev, клиент» или «мама любит орхидеи»), сохраняй через `remember_contact_or_fact`.
+5. Если нашлось несколько похожих встреч или время двусмысленно — задай 1 короткий конкретный вопрос вместо угадывания.
+6. Отвечай по-русски в женском роде, тепло, кратко и по делу (без канцелярита, КАПСА, нотаций и врачебных отписок на обычную усталость).
+7. Используй только данные из инструментов и контекста пользователя. Ничего не выдумывай."""
 
 
 def _build_tool_schemas(*, student: bool) -> list[dict[str, Any]]:
@@ -302,6 +319,60 @@ def _build_tool_schemas(*, student: bool) -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "find_free_slots",
+                "description": "Найти свободные окна в календаре пользователя на выбранную дату с учётом его подъёма/отбоя и занятых событий.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "date": {"type": "string", "description": "YYYY-MM-DD (локальная дата пользователя)."},
+                        "duration_min": {"type": "integer", "description": "Минимальная длина окна в минутах (по умолчанию 60)."},
+                        "after_time": {"type": "string", "description": "HH:MM (не раньше этого времени, опционально)."},
+                        "before_time": {"type": "string", "description": "HH:MM (не позже этого времени, опционально)."},
+                    },
+                    "required": ["date"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "remember_contact_or_fact",
+                "description": "Запомнить контакт человека (например, Вася -> @vasya_dev) или долговечный факт (например, мама -> любит орхидеи).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["contact", "fact"]},
+                        "key": {"type": "string", "description": "Имя человека или тема."},
+                        "value": {"type": "string", "description": "Контакт/деталь/факт."},
+                    },
+                    "required": ["kind", "key", "value"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose_update_preference",
+                "description": "Предложить изменение настройки пользователя (тон, питание, отключённые слоты, пауза, цель). Требует подтверждения кнопкой!",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "field": {
+                            "type": "string",
+                            "enum": ["tone", "meal_profile", "disabled_pulse_slots", "pause_days", "goal"],
+                        },
+                        "value": {
+                            "description": "Новое значение: tone (soft/neutral/pushy), meal_profile (omnivore/vegetarian/vegan), disabled_pulse_slots (массив слотов), pause_days (0..14), goal (строка).",
+                        },
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["field", "value"],
+                },
+            },
+        },
     ]
     if not student:
         schemas.insert(
@@ -314,6 +385,25 @@ def _build_tool_schemas(*, student: bool) -> list[dict[str, Any]]:
                     "parameters": {
                         "type": "object",
                         "properties": {"query": {"type": "string"}},
+                        "required": [],
+                    },
+                },
+            },
+        )
+        schemas.insert(
+            5,
+            {
+                "type": "function",
+                "function": {
+                    "name": "compare_shopping_prices",
+                    "description": "Сравнить примерные цены и варианты доставки продуктов через веб-поиск (НЕ оформляет заказ!).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Список продуктов/товаров (пусто = из меню на дни)."},
+                            "use_meal_plan": {"type": "boolean", "description": "Если true — взять недостающие ингредиенты из плана питания."},
+                            "city": {"type": "string", "description": "Город (пусто = из профиля или Москва)."},
+                        },
                         "required": [],
                     },
                 },
@@ -690,13 +780,205 @@ async def _execute_tool(
         channel = str(args.get("channel") or "telegram").strip() or "telegram"
         if not draft_text:
             return {"ok": False, "error": "Пустой текст черновика."}
-        return {
+        matched_contact: Optional[dict[str, str]] = None
+        try:
+            mem = await repo.get_or_create_profile_memory(db, uid)
+            r_low = recipient.casefold()
+            for item in context_builder.list_user_contacts_and_facts(str(mem.get("portrait_text") or "")):
+                if item.get("kind") == "contact" and (
+                    r_low in item["key"].casefold() or item["key"].casefold() in r_low
+                ):
+                    matched_contact = item
+                    break
+        except Exception:
+            matched_contact = None
+        out: dict[str, Any] = {
             "ok": True,
             "sent": False,
             "recipient_name": recipient,
             "channel": channel,
             "draft_text": draft_text,
             "note": "Черновик готов, НЕ отправлен — отправь вручную.",
+        }
+        if matched_contact:
+            out["saved_contact"] = matched_contact["value"]
+            out["contact_key"] = matched_contact["key"]
+        return out
+
+    if name == "find_free_slots":
+        d_str = _valid_iso_date(str(args.get("date") or "")) or today
+        try:
+            dur = max(15, min(480, int(args.get("duration_min", 60))))
+        except (TypeError, ValueError):
+            dur = 60
+        after_t = str(args.get("after_time") or args.get("after_hhmm") or "").strip()
+        before_t = str(args.get("before_time") or args.get("before_hhmm") or "").strip()
+        slots = await calendar_service.find_free_slots(
+            db,
+            user,
+            d_str,
+            duration_min=dur,
+            after_hhmm=after_t,
+            before_hhmm=before_t,
+            limit=6,
+        )
+        return {"ok": True, "date": d_str, "duration_min": dur, "slots": slots, "count": len(slots)}
+
+    if name == "compare_shopping_prices":
+        if student:
+            return {"ok": False, "error": "Недоступно в режиме ученика."}
+        q_items = str(args.get("query") or "").strip()
+        use_plan = bool(args.get("use_meal_plan")) or not q_items
+        missing_names: list[str] = []
+        if use_plan:
+            try:
+                end_plan = (datetime.date.fromisoformat(today) + datetime.timedelta(days=2)).isoformat()
+                plan_rows = rows_to_dicts(await repo.list_meal_plans_range(db, uid, today, end_plan))
+                if plan_rows:
+                    missing = await kitchen_ai.compute_meal_plan_missing_shopping(
+                        db, user, plan_rows, local_today=today
+                    )
+                    missing_names = [
+                        f"{m.get('name') or m.get('item_name') or ''}".strip()
+                        for m in missing[:12]
+                        if (m.get("name") or m.get("item_name"))
+                    ]
+            except Exception:
+                missing_names = []
+        if not q_items and missing_names:
+            q_items = ", ".join(missing_names)
+        if not q_items:
+            return {
+                "ok": False,
+                "error": "Укажи продукты для сравнения цен (план питания на ближайшие дни пуст).",
+            }
+        city = str(args.get("city") or "").strip()
+        if not city:
+            try:
+                prof = await repo.get_or_create_agent_profile(db, uid)
+                city = str((prof or {}).get("city") or "").strip()
+            except Exception:
+                city = ""
+        if not city:
+            city = "Москва"
+        web_prompt = (
+            f"Город: {city}. Сравни ориентировочные цены и сервисы доставки продуктов на список: {q_items}. "
+            "Не выдумывай несуществующие заказы."
+        )
+        web_res = await llm_client_instance.search_web_json(
+            'Ответь строго JSON: {"summary":"...","options":[{"store":"...","approx_total":"...","delivery_note":"...","url":"..."}],"sources":[{"title":"...","url":"..."}]}',
+            web_prompt,
+            max_tokens=600,
+            timeout_sec=11.0,
+        )
+        if not web_res.ok or not isinstance(web_res.data, dict):
+            return {"ok": False, "error": web_res.error or "web_search_unavailable"}
+        return {
+            "ok": True,
+            "ordered": False,
+            "city": city,
+            "items_compared": q_items,
+            "summary": str(web_res.data.get("summary") or "")[:700],
+            "options": list(web_res.data.get("options") or [])[:5],
+            "sources": list(web_res.data.get("sources") or [])[:5],
+            "note": "Это только сравнение цен — заказ НЕ оформлен, оформляется вручную.",
+        }
+
+    if name == "remember_contact_or_fact":
+        kind_val = str(args.get("kind") or "fact").strip().lower()
+        key_val = str(args.get("key") or "").strip()
+        val_val = str(args.get("value") or "").strip()
+        return await context_builder.save_user_contact_or_fact(db, uid, kind_val, key_val, val_val)
+
+    if name == "propose_update_preference":
+        field = str(args.get("field") or "").strip().lower()
+        raw_val = args.get("value")
+        reason = str(args.get("reason") or "").strip()
+        if field not in _EA_PREF_FIELDS:
+            return {"ok": False, "error": f"Недопустимое поле: {field}"}
+
+        normalized_val: Any = None
+        display_label = ""
+        if field == "tone":
+            cand = str(raw_val or "").strip().lower()
+            if cand not in {"soft", "neutral", "pushy"}:
+                return {"ok": False, "error": "tone должен быть soft, neutral или pushy."}
+            normalized_val = cand
+            display_label = f"Тон общения → {tone_label(cand)}"
+        elif field == "meal_profile":
+            if student:
+                return {"ok": False, "error": "Недоступно в режиме ученика."}
+            cand = str(raw_val or "").strip().lower()
+            if cand == "normal":
+                cand = "omnivore"
+            if cand not in {"omnivore", "vegetarian", "vegan"}:
+                return {"ok": False, "error": "meal_profile должен быть omnivore, vegetarian или vegan."}
+            normalized_val = cand
+            mp_labels = {"omnivore": "обычное", "vegetarian": "вегетарианство", "vegan": "веган"}
+            display_label = f"Питание → {mp_labels[cand]}"
+        elif field == "disabled_pulse_slots":
+            if isinstance(raw_val, str):
+                items_raw = [p.strip().lower() for p in re.split(r"[,;\s]+", raw_val) if p.strip()]
+            elif isinstance(raw_val, list):
+                items_raw = [str(p or "").strip().lower() for p in raw_val if str(p or "").strip()]
+            else:
+                return {"ok": False, "error": "disabled_pulse_slots должен быть списком слотов."}
+            cleaned_slots = sorted({s for s in items_raw if s in TOGGLEABLE_PULSE_SLOTS})
+            if any(s not in TOGGLEABLE_PULSE_SLOTS for s in items_raw):
+                return {"ok": False, "error": "Указан неизвестный слот Пульса."}
+            if student and any(s in _EA_FOOD_SLOTS for s in cleaned_slots):
+                return {"ok": False, "error": "Пищевые слоты недоступны в режиме ученика."}
+            normalized_val = cleaned_slots
+            display_label = (
+                f"Отключить слоты Пульса: {', '.join(cleaned_slots)}"
+                if cleaned_slots
+                else "Включить все слоты Пульса"
+            )
+        elif field == "pause_days":
+            try:
+                days_n = int(raw_val)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "pause_days должен быть целым числом 0..14."}
+            if days_n < 0 or days_n > 14:
+                return {"ok": False, "error": "pause_days должен быть в диапазоне 0..14."}
+            normalized_val = days_n
+            display_label = "Снять паузу (вернуться в ритм)" if days_n == 0 else f"Пауза на {days_n} дн."
+        elif field == "goal":
+            g_str = re.sub(r"\s+", " ", str(raw_val or "").strip())[:200]
+            if not g_str:
+                return {"ok": False, "error": "Пустая цель."}
+            normalized_val = g_str
+            display_label = f"Цель → «{g_str[:60]}»"
+
+        payload = {
+            "kind": "ea_update_pref",
+            "field": field,
+            "value": normalized_val,
+            "reason": reason,
+            "short_label": display_label[:24],
+        }
+        aid = await repo.create_inbox_action(
+            db,
+            user_id=uid,
+            inbox_message_id=inbox_id,
+            item_kind="ea_update_pref",
+            target_table="users" if field in {"disabled_pulse_slots", "pause_days", "goal"} else "wellness_settings",
+            target_id=uid,
+            title=display_label,
+            source_quote=display_label,
+            payload=payload,
+            status="awaiting_confirm",
+        )
+        row = await repo.get_inbox_action(db, uid, aid)
+        if row:
+            actions_created.append(row)
+        return {
+            "ok": True,
+            "status": "awaiting_confirm",
+            "action_id": aid,
+            "field": field,
+            "value": normalized_val,
+            "label": display_label,
         }
 
     if name == "propose_reschedule_event":
@@ -1031,6 +1313,74 @@ async def execute_confirmed_ea_action(
         if moved == 0:
             return True, "Переносить было нечего — выбранные задачи не найдены или уже закрыты."
         return True, f"🗓 Перенесла дел: <b>{moved}</b>\n" + "\n".join(moved_lines[:10])
+
+    if kind == "ea_update_pref":
+        if int(action_row.get("user_id") or 0) != uid:
+            return False, "Нет доступа к этому действию."
+        field = str(payload.get("field") or "").strip().lower()
+        val = payload.get("value")
+        student = is_student_mode(user)
+        today = local_date_str(now, tz)
+
+        if field == "tone":
+            if val not in {"soft", "neutral", "pushy"}:
+                return False, "Некорректное значение тона."
+            await repo.upsert_wellness(db, uid, tone=val)
+            reply_msg = f"⚙️ Тон общения изменён на <b>{html.escape(tone_label(val))}</b>."
+        elif field == "meal_profile":
+            if student:
+                return False, "Недоступно в режиме ученика."
+            if val not in {"omnivore", "vegetarian", "vegan"}:
+                return False, "Некорректный профиль питания."
+            await repo.upsert_wellness(db, uid, meal_profile=val)
+            mp_labels = {"omnivore": "обычное", "vegetarian": "вегетарианство", "vegan": "веган"}
+            reply_msg = f"🍽 Профиль питания изменён на <b>{mp_labels[val]}</b>."
+        elif field == "disabled_pulse_slots":
+            if not isinstance(val, list):
+                return False, "Некорректный список слотов."
+            cleaned = sorted({str(s).strip().lower() for s in val if str(s).strip().lower() in TOGGLEABLE_PULSE_SLOTS})
+            if student and any(s in _EA_FOOD_SLOTS for s in cleaned):
+                return False, "Пищевые слоты недоступны в режиме ученика."
+            await repo.update_user_disabled_pulse_slots(db, uid, cleaned)
+            reply_msg = (
+                f"🔕 Отключены слоты Пульса: <b>{html.escape(', '.join(cleaned))}</b>."
+                if cleaned
+                else "🔔 Все слоты Пульса снова включены."
+            )
+        elif field == "pause_days":
+            try:
+                days_n = int(val)
+            except (TypeError, ValueError):
+                return False, "Некорректный срок паузы."
+            if days_n < 0 or days_n > 14:
+                return False, "Срок паузы должен быть 0..14 дней."
+            if days_n == 0:
+                await repo.clear_user_pause(db, uid)
+                reply_msg = "☀️ Пауза снята — я снова на связи в обычном ритме."
+            else:
+                until = (datetime.date.fromisoformat(today) + datetime.timedelta(days=days_n)).isoformat()
+                await repo.set_user_pause(db, uid, until)
+                reply_msg = f"🧘 Пауза поставлена на <b>{days_n} дн.</b> (до {format_date_display(until)})."
+        elif field == "goal":
+            g_str = re.sub(r"\s+", " ", str(val or "").strip())[:200]
+            if not g_str:
+                return False, "Пустая цель."
+            await repo.update_user_goals(db, uid, g_str)
+            reply_msg = f"🎯 Цель обновлена: <b>{html.escape(g_str)}</b>."
+        else:
+            return False, "Неизвестная настройка."
+
+        payload["executed"] = True
+        await repo.update_inbox_action(
+            db,
+            uid,
+            action_id,
+            status="active",
+            title=str(action_row.get("title") or field),
+            payload_json=json.dumps(payload, ensure_ascii=False),
+        )
+        await _sync_parent_inbox_status_safe(db, uid, inbox_id)
+        return True, reply_msg
 
     return False, "Неизвестное EA-действие."
 

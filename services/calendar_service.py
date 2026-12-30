@@ -1236,11 +1236,123 @@ async def search_events(
                 "source": src,
                 "google_event_id": g_id,
                 "storage": row_storage,
+                "is_all_day": int(row.get("is_all_day") or 0),
+                "is_busy": int(row.get("is_busy", 1) if row.get("is_busy") is not None else 1),
             }
         )
 
     results.sort(key=lambda x: (x["start_utc"], x["title"].casefold(), x["id"]))
     return results[: max(1, int(limit))]
+
+
+async def find_free_slots(
+    db,
+    user: Dict[str, Any],
+    date_str: str,
+    *,
+    duration_min: int = 60,
+    after_hhmm: str = "",
+    before_hhmm: str = "",
+    limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """Найти свободные окна на дату строго для владельца (учитывает wake/sleep, TZ и занятые события)."""
+    raw_date = str(date_str or "").strip()[:10]
+    try:
+        d_obj = datetime.date.fromisoformat(raw_date)
+    except ValueError:
+        return []
+
+    min_dur = max(15, int(duration_min or 60))
+    tz = str(user.get("timezone") or "UTC")
+    tzinfo = tzinfo_from_string(tz)
+
+    wake_t = parse_hhmm(str(user.get("wake_up_time") or "08:00")) or datetime.time(8, 0)
+    sleep_t = parse_hhmm(str(user.get("sleep_time") or "23:00")) or datetime.time(23, 0)
+    overnight = sleep_t <= wake_t
+
+    win_start_local = datetime.datetime.combine(d_obj, wake_t, tzinfo)
+    win_end_local = datetime.datetime.combine(d_obj, sleep_t, tzinfo)
+    if overnight:
+        win_end_local += datetime.timedelta(days=1)
+
+    if str(after_hhmm or "").strip():
+        after_t = parse_hhmm(str(after_hhmm).strip())
+        if after_t is not None:
+            after_local = datetime.datetime.combine(d_obj, after_t, tzinfo)
+            if overnight and after_t < wake_t and after_t <= sleep_t:
+                after_local += datetime.timedelta(days=1)
+            win_start_local = max(win_start_local, after_local)
+
+    if str(before_hhmm or "").strip():
+        before_t = parse_hhmm(str(before_hhmm).strip())
+        if before_t is not None:
+            before_local = datetime.datetime.combine(d_obj, before_t, tzinfo)
+            if overnight and before_t <= sleep_t:
+                before_local += datetime.timedelta(days=1)
+            win_end_local = min(win_end_local, before_local)
+
+    win_start_utc = _naive_utc(win_start_local)
+    win_end_utc = _naive_utc(win_end_local)
+    if (win_end_utc - win_start_utc) < datetime.timedelta(minutes=min_dur):
+        return []
+
+    events = await search_events(
+        db,
+        user,
+        "",
+        start_utc=win_start_utc,
+        end_utc=win_end_utc,
+        limit=200,
+    )
+
+    busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+    for ev in events:
+        if ev.get("is_all_day") or not ev.get("is_busy", 1):
+            continue
+        s_raw = str(ev.get("start_utc") or "").rstrip("Z")
+        e_raw = str(ev.get("end_utc") or "").rstrip("Z")
+        try:
+            ev_s = _naive_utc(datetime.datetime.fromisoformat(s_raw))
+            ev_e = _naive_utc(datetime.datetime.fromisoformat(e_raw))
+        except ValueError:
+            continue
+        clip_s = max(win_start_utc, ev_s)
+        clip_e = min(win_end_utc, ev_e)
+        if clip_e > clip_s:
+            busy.append((clip_s, clip_e))
+
+    busy.sort(key=lambda pair: (pair[0], pair[1]))
+    merged: List[Tuple[datetime.datetime, datetime.datetime]] = []
+    for s_dt, e_dt in busy:
+        if merged and s_dt <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_dt))
+        else:
+            merged.append((s_dt, e_dt))
+
+    free_slots: List[Dict[str, Any]] = []
+    cursor = win_start_utc
+    for b_s, b_e in [*merged, (win_end_utc, win_end_utc)]:
+        if b_s > cursor:
+            gap_min = int((b_s - cursor).total_seconds() // 60)
+            if gap_min >= min_dur:
+                gap_s_loc = cursor.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo)
+                gap_e_loc = b_s.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo)
+                free_slots.append(
+                    {
+                        "date": d_obj.isoformat(),
+                        "start_hhmm": gap_s_loc.strftime("%H:%M"),
+                        "end_hhmm": gap_e_loc.strftime("%H:%M"),
+                        "duration_min": gap_min,
+                        "start_utc": _fmt_utc_iso_z(cursor),
+                        "end_utc": _fmt_utc_iso_z(b_s),
+                    }
+                )
+                if len(free_slots) >= max(1, int(limit)):
+                    break
+        if b_e > cursor:
+            cursor = b_e
+
+    return free_slots
 
 
 async def reschedule_unified_event(

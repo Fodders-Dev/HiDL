@@ -132,6 +132,7 @@ KIND_LABELS = {
     "ea_reschedule_event": ("📅", "Перенос встречи"),
     "ea_delete_event": ("🗑", "Удаление встречи"),
     "ea_replan_week": ("🗓", "Перекройка недели"),
+    "ea_update_pref": ("⚙️", "Изменение настройки"),
 }
 
 

@@ -109,7 +109,138 @@ def _extract_meaningful_journal_snippets(
 
 
 _OPEN_THREADS_EMPTY_MARKERS = {"нет", "пока нет", "пусто", "-", "—"}
-_PORTRAIT_SECTION_HEADERS = ("что важно:", "паттерны", "открытые нити:")
+_PORTRAIT_SECTION_HEADERS = ("что важно:", "паттерны", "открытые нити:", "люди и факты:")
+_MAX_CONTACTS_AND_FACTS = 20
+_CONTACTS_SECTION_HEADER = "Люди и факты:"
+
+
+def list_user_contacts_and_facts(portrait_text: str) -> List[Dict[str, str]]:
+    """Распарсить долговечные контакты и факты пользователя из секции «Люди и факты:»."""
+    raw = str(portrait_text or "").strip()
+    if not raw:
+        return []
+    in_section = False
+    items: List[Dict[str, str]] = []
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        low = stripped.casefold()
+        if low.startswith("люди и факты:"):
+            in_section = True
+            continue
+        if in_section:
+            if not stripped:
+                continue
+            if any(low.startswith(h) for h in _PORTRAIT_SECTION_HEADERS if h != "люди и факты:"):
+                break
+            body = stripped.lstrip("•-*— ").strip()
+            if not body or body.casefold() in _OPEN_THREADS_EMPTY_MARKERS:
+                continue
+            kind = "fact"
+            if body.startswith("[contact]"):
+                kind = "contact"
+                body = body[len("[contact]") :].strip()
+            elif body.startswith("[fact]"):
+                kind = "fact"
+                body = body[len("[fact]") :].strip()
+            if ":" in body:
+                k_raw, v_raw = body.split(":", 1)
+            elif "—" in body:
+                k_raw, v_raw = body.split("—", 1)
+            else:
+                continue
+            k_clean = re.sub(r"\s+", " ", k_raw.strip())[:60]
+            v_clean = re.sub(r"\s+", " ", v_raw.strip())[:180]
+            if k_clean and v_clean:
+                items.append({"kind": kind, "key": k_clean, "value": v_clean})
+    return items
+
+
+def _strip_contacts_section(portrait_text: str) -> str:
+    """Убрать секцию «Люди и факты:» из текста портрета, чтобы сохранить остальное без потерь."""
+    raw = str(portrait_text or "").strip()
+    if not raw:
+        return ""
+    kept: List[str] = []
+    in_section = False
+    for raw_line in raw.splitlines():
+        low = raw_line.strip().casefold()
+        if low.startswith("люди и факты:"):
+            in_section = True
+            continue
+        if in_section:
+            if any(low.startswith(h) for h in _PORTRAIT_SECTION_HEADERS if h != "люди и факты:"):
+                in_section = False
+                kept.append(raw_line)
+            continue
+        kept.append(raw_line)
+    return "\n".join(kept).strip()
+
+
+def _format_contacts_section(items: List[Dict[str, str]]) -> str:
+    if not items:
+        return ""
+    lines = [_CONTACTS_SECTION_HEADER]
+    for it in items[:_MAX_CONTACTS_AND_FACTS]:
+        kind = "contact" if it.get("kind") == "contact" else "fact"
+        lines.append(f"• [{kind}] {it['key']}: {it['value']}")
+    return "\n".join(lines)
+
+
+async def save_user_contact_or_fact(
+    db,
+    user_id: int,
+    kind: str,
+    key: str,
+    value: str,
+) -> Dict[str, Any]:
+    """Сохранить или обновить контакт/факт владельца внутри user_profile_memory.portrait_text."""
+    eff_kind = str(kind or "").strip().lower()
+    if eff_kind not in {"contact", "fact"}:
+        return {"ok": False, "error": "kind должен быть 'contact' или 'fact'."}
+    k_clean = re.sub(r"[\r\n:]+", " ", str(key or "").strip())
+    k_clean = re.sub(r"\s+", " ", k_clean)[:60]
+    v_clean = re.sub(r"[\r\n]+", " ", str(value or "").strip())
+    v_clean = re.sub(r"\s+", " ", v_clean)[:180]
+    if not k_clean or not v_clean:
+        return {"ok": False, "error": "Нужны непустые key и value."}
+
+    uid = int(user_id)
+    memory = await repo.get_or_create_profile_memory(db, uid)
+    portrait = str(memory.get("portrait_text") or "").strip()
+    existing = list_user_contacts_and_facts(portrait)
+    norm_key = k_clean.casefold()
+
+    updated = False
+    new_items: List[Dict[str, str]] = []
+    for it in existing:
+        if it["kind"] == eff_kind and it["key"].casefold() == norm_key:
+            new_items.append({"kind": eff_kind, "key": k_clean, "value": v_clean})
+            updated = True
+        else:
+            new_items.append(it)
+    if not updated:
+        new_items.append({"kind": eff_kind, "key": k_clean, "value": v_clean})
+    if len(new_items) > _MAX_CONTACTS_AND_FACTS:
+        new_items = new_items[-_MAX_CONTACTS_AND_FACTS:]
+
+    base_portrait = _strip_contacts_section(portrait)
+    contacts_block = _format_contacts_section(new_items)
+    combined = f"{base_portrait}\n\n{contacts_block}".strip() if base_portrait else contacts_block
+
+    await repo.update_profile_memory(
+        db,
+        uid,
+        portrait_text=combined,
+        patterns_json=str(memory.get("patterns_json") or "[]"),
+        last_refreshed_at=str(memory.get("last_refreshed_at") or utc_now().isoformat()),
+        events_seen_count=int(memory.get("events_seen_count") or 0),
+    )
+    return {
+        "ok": True,
+        "updated": updated,
+        "entry": {"kind": eff_kind, "key": k_clean, "value": v_clean},
+        "total": len(new_items),
+    }
 
 
 def _extract_open_thread_lines(portrait_text: str) -> List[str]:
@@ -357,7 +488,9 @@ async def refresh_user_portrait_if_needed(
             "• Состояние: в последних заметках проскакивает усталость/напряжение — лучше предлагать простые шаги до 10–15 мин."
         )
     previous_portrait = str(memory.get("portrait_text") or "").strip()
-    prev_open_threads = _extract_open_thread_lines(previous_portrait)
+    prev_contacts = list_user_contacts_and_facts(previous_portrait)
+    previous_portrait_no_contacts = _strip_contacts_section(previous_portrait)
+    prev_open_threads = _extract_open_thread_lines(previous_portrait_no_contacts)
     recent_reflections = _extract_meaningful_journal_snippets(journal_rows, max_items=6, max_len=140)
     if recent_reflections:
         theme_lines = [
@@ -371,14 +504,14 @@ async def refresh_user_portrait_if_needed(
         client = llm_client_instance or default_llm_client
         folded_portrait = await _fold_cumulative_portrait_llm(
             client,
-            previous_portrait=previous_portrait,
+            previous_portrait=previous_portrait_no_contacts,
             facts_bullets=bullets,
             journal_snippets=recent_reflections,
             student=student,
         )
 
     if folded_portrait:
-        portrait_text = folded_portrait
+        base_portrait_text = _strip_contacts_section(folded_portrait)
     else:
         if prev_open_threads:
             bullets.append("Открытые нити:")
@@ -387,7 +520,14 @@ async def refresh_user_portrait_if_needed(
         elif recent_reflections:
             bullets.append("Открытые нити:")
             bullets.append(f"• {recent_reflections[0]['text']}")
-        portrait_text = "\n".join(bullets)
+        base_portrait_text = "\n".join(bullets)
+
+    contacts_block = _format_contacts_section(prev_contacts)
+    portrait_text = (
+        f"{base_portrait_text}\n\n{contacts_block}".strip()
+        if contacts_block
+        else base_portrait_text
+    )
     patterns_json = json.dumps(patterns, ensure_ascii=False)
     await repo.update_profile_memory(
         db,
@@ -599,6 +739,7 @@ async def build_user_day_snapshot(
         "equipment": equipment,
         "portrait_text": memory.get("portrait_text") or "",
         "open_thread": extract_open_thread(memory.get("portrait_text") or ""),
+        "contacts_and_facts": list_user_contacts_and_facts(memory.get("portrait_text") or ""),
         "patterns": patterns,
         "active_ideas": active_ideas,
         "today_diary": today_diary[:3],
@@ -840,7 +981,13 @@ def format_context_for_llm(snapshot: Dict[str, Any]) -> str:
     if last_ev:
         lines.append(f"Последнее событие кармы: {last_ev}.")
     if snapshot.get("portrait_text"):
-        lines.append("Портрет привычек:\n" + str(snapshot["portrait_text"]))
+        portrait_clean = _strip_contacts_section(str(snapshot["portrait_text"]))
+        if portrait_clean:
+            lines.append("Портрет привычек:\n" + portrait_clean)
+    contacts_and_facts = snapshot.get("contacts_and_facts") or []
+    if contacts_and_facts:
+        c_parts = [f"{it['key']} — {it['value']}" for it in contacts_and_facts[:12]]
+        lines.append("Сохранённые контакты и факты: " + "; ".join(c_parts) + ".")
     open_thread = str(snapshot.get("open_thread") or "").strip()
     if open_thread:
         lines.append(f"Открытая нить для бережного вопроса: {open_thread}")

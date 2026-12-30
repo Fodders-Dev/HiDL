@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import datetime
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -497,12 +498,9 @@ async def bills_due_soon(
     current_month = today.strftime("%Y-%m")
     due = []
     for b in bills:
-        day = max(1, min(28, int(b["day_of_month"] or 1)))
-        try:
-            due_date = today.replace(day=day)
-        except ValueError:
-            last_day = (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1) - datetime.timedelta(days=1)
-            due_date = last_day
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        day = max(1, min(last_day, int(b["day_of_month"] or 1)))
+        due_date = today.replace(day=day)
         if b["last_paid_month"] == current_month:
             continue
         if today <= due_date <= window:
