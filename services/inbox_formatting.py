@@ -18,6 +18,7 @@ from services.inbox_parser import (
 from utils.pantry import format_quantity
 from utils.profile import MODULE_META, is_karma_enabled, is_module_enabled, is_student_mode
 from utils.sender import clamp_telegram_text
+from utils.texts import safe_json_dict
 from utils.time import format_date_display, local_date_str, utc_now
 
 _ITEM_KIND_TO_MODULE: dict[str, str] = {
@@ -84,16 +85,7 @@ def _esc(value: Any) -> str:
 
 
 def _load_payload(action: dict[str, Any]) -> dict[str, Any]:
-    raw = action.get("payload_json")
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    return safe_json_dict(action.get("payload_json"))
 
 
 def _format_amount(amount: Any) -> str:

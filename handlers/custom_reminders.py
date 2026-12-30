@@ -3,6 +3,7 @@ import datetime
 import re
 
 from aiogram import Router, types
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -75,7 +76,7 @@ def list_keyboard(reminders, with_add: bool = True) -> InlineKeyboardMarkup:
         if tw is not None:
             try:
                 wd = f", {['пн','вт','ср','чт','пт','сб','вс'][int(tw)]}"
-            except Exception:
+            except (ValueError, TypeError, IndexError):
                 wd = ""
         freq = row.get("frequency_days", 1)
         freq_label = "один раз" if freq and freq >= 9999 else f"каждые {freq} д"
@@ -102,7 +103,7 @@ def _weekday_label(wd: int | None) -> str:
     labels = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
     try:
         return labels[int(wd)]
-    except Exception:
+    except (ValueError, TypeError, IndexError):
         return ""
 
 
@@ -124,7 +125,7 @@ def _compute_last_sent(freq: int, day_offset: int, tz: str) -> str | None:
         return None
     try:
         today = datetime.date.fromisoformat(local_date_str(utc_now(), tz))
-    except Exception:
+    except ValueError:
         return None
     back_days = max(freq - day_offset, 0)
     return (today - datetime.timedelta(days=back_days)).isoformat()
@@ -140,7 +141,7 @@ def _render_pending_summary(pending: dict, tz: str) -> str:
             base = datetime.date.fromisoformat(local_date_str(utc_now(), tz))
             target_date = base + datetime.timedelta(days=int(pending["day_offset"]))
             lines.append(f"• День: через {pending['day_offset']} д. ({target_date.isoformat()})")
-        except Exception:
+        except (ValueError, TypeError):
             lines.append(f"• День: через {pending.get('day_offset')} д.")
     if pending.get("target_weekday") is not None:
         wd_label = _weekday_label(pending.get("target_weekday"))
@@ -216,8 +217,8 @@ async def _refresh_pending_preview(bot, chat_id: int, state: FSMContext, text: s
         try:
             await bot(EditMessageText(chat_id=chat_id, message_id=msg_id, text=text, reply_markup=kb))
             return
-        except Exception:
-            pass
+        except TelegramAPIError as exc:
+            log_debug(f"[custom_reminders] preview edit fallback chat={chat_id}: {exc}")
     sent = await bot(SendMessage(chat_id=chat_id, text=text, reply_markup=kb))
     await state.update_data(pending_summary_id=sent.message_id)
 
@@ -419,8 +420,8 @@ async def reminder_when(callback: types.CallbackQuery, state: FSMContext, db) ->
             due = datetime.date.fromisoformat(target_date)
             baseline = (due - datetime.timedelta(days=9999)).isoformat()
             await repo.set_custom_reminder_sent(db, reminder_id, baseline)
-        except Exception:
-            pass
+        except ValueError as exc:
+            log_debug(f"[custom_reminders] invalid target_date={target_date!r}: {exc}")
         await state.clear()
         await callback.message.answer(
             ack(f"{data['title']} в {hhmm} (один раз).\n\nПосмотреть и удалить старые можно в разделе ⏰ Напоминания."),
@@ -584,7 +585,7 @@ async def add_reminder_frequency(message: types.Message, state: FSMContext, db) 
         freq = int(raw)
         if freq < 1:
             raise ValueError
-    except Exception:
+    except ValueError:
         from utils import texts
         await message.answer(
              texts.error("не поняла число. Напиши цифрами, например 7 (раз в неделю) или 1 (каждый день).")
@@ -657,7 +658,7 @@ async def _save_reminder_with_frequency(
         try:
             due = datetime.date.fromisoformat(tdate)
             effective_last_sent = (due - datetime.timedelta(days=9999)).isoformat()
-        except Exception:
+        except ValueError:
             effective_last_sent = last_sent
     title = data.get("title", "Напоминание")
     reminder_id = await repo.create_custom_reminder(
@@ -685,7 +686,7 @@ async def _save_reminder_with_frequency(
     elif target_weekday is not None:
         try:
             desc += f", раз в неделю ({['пн','вт','ср','чт','пт','сб','вс'][int(target_weekday)]})"
-        except Exception:
+        except (ValueError, TypeError, IndexError):
             desc += ", раз в неделю"
     else:
         desc += f", каждые {freq} д."
@@ -919,7 +920,7 @@ async def reminder_edit_freq(message: types.Message, state: FSMContext, db) -> N
         freq = int(raw)
         if freq < 1:
             raise ValueError
-    except Exception:
+    except ValueError:
         from utils import texts
 
         await message.answer(
@@ -1002,8 +1003,8 @@ def _try_resolve_missing_time(raw: str, user: dict, pending: dict) -> dict | Non
                     updated["last_sent"] = compute_one_time_last_sent(sched.resolved_date, today_iso, freq)
                 else:
                     updated["last_sent"] = _compute_last_sent(freq, delta, tz)
-            except Exception:
-                pass
+            except (ValueError, TypeError) as exc:
+                log_debug(f"[custom_reminders] temporal update skipped: {exc}")
         return updated
 
     m_hour = re.match(r"^\s*(\d{1,2})\s*$", raw)
@@ -1119,7 +1120,7 @@ async def reminder_parsed_callbacks(callback: types.CallbackQuery, state: FSMCon
         else:
             try:
                 freq = int(value)
-            except Exception:
+            except (ValueError, TypeError):
                 await callback.answer("Не поняла частоту.")
                 return
         pending["frequency_days"] = freq
@@ -1202,7 +1203,7 @@ async def reminder_parsed_edit_freq(message: types.Message, state: FSMContext, d
         freq = int(raw)
         if freq < 1:
             raise ValueError
-    except Exception:
+    except ValueError:
         await message.answer("Нужно целое число дней, минимум 1.")
         return
     urow = await repo.get_user_by_telegram_id(db, message.from_user.id)
@@ -1349,8 +1350,8 @@ async def custom_action(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Уже отмечено ✔")
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except TelegramAPIError as exc:
+            log_debug(f"[custom_reminders] clear markup skipped: {exc}")
         return
 
     await repo.log_custom_task(
@@ -1367,14 +1368,14 @@ async def custom_action(callback: types.CallbackQuery, db) -> None:
         await callback.answer("Отмечено ✔ (+3 очка)")
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except TelegramAPIError as exc:
+            log_debug(f"[custom_reminders] clear markup skipped: {exc}")
     elif action == "skip":
         await callback.answer("Пропущено.")
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except TelegramAPIError as exc:
+            log_debug(f"[custom_reminders] clear markup skipped: {exc}")
     elif action == "later":
         from services import pulse_service
 
@@ -1384,8 +1385,8 @@ async def custom_action(callback: types.CallbackQuery, db) -> None:
         await callback.answer(f"Напомню в {snooze['next_local_hhmm']} (+30 мин)")
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except TelegramAPIError as exc:
+            log_debug(f"[custom_reminders] clear markup skipped: {exc}")
     else:
         await callback.answer("Обновлено")
 

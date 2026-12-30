@@ -51,8 +51,8 @@ async def close_shared_sessions() -> None:
         if sess is not None and not sess.closed:
             try:
                 await sess.close()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[llm] failed to close shared session: %s", exc.__class__.__name__)
 
 
 @asynccontextmanager
@@ -248,7 +248,7 @@ def extract_json_object(text: str) -> Optional[dict[str, Any]]:
         for candidate in candidates:
             try:
                 parsed = json.loads(candidate)
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError):
                 continue
             if isinstance(parsed, dict):
                 return parsed
@@ -288,20 +288,74 @@ def _build_request_body(
     }
     if response_format is not None:
         body["response_format"] = response_format
+    return _apply_provider_body_options(route, body)
 
-    provider = (route.provider or "").lower()
-    if provider == "openai":
-        body["max_completion_tokens"] = body.pop("max_tokens")
-        effort = (route.reasoning_effort or "none").lower()
-        body["reasoning_effort"] = effort
-        if effort != "none":
-            body.pop("temperature", None)
-        body["store"] = False
-    elif provider == "deepseek":
-        body["thinking"] = {"type": "disabled"}
-    elif provider == "qwen":
-        body["enable_thinking"] = False
-    return body
+
+async def _post_chat_completion_with_retry(
+    route: LLMRoute,
+    body: dict[str, Any],
+    *,
+    timeout_sec: float,
+    attempts: int = ATTEMPTS,
+    log_tag: str = "[llm]",
+    measure_total: bool = False,
+) -> tuple[bool, Any, str, int]:
+    """POST /chat/completions with backoff retry on 429/5xx/ClientError.
+
+    Returns (ok, payload, error_code, latency_ms). Never logs secrets.
+    """
+    url = f"{route.base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {route.api_key}",
+        "Content-Type": "application/json",
+    }
+    timeout = aiohttp.ClientTimeout(total=max(1.0, float(timeout_sec)))
+    request_options: dict[str, Any] = {"proxy": route.proxy_url} if route.proxy_url else {}
+    last_error = "unknown_error"
+    max_attempts = max(1, int(attempts))
+    t_start = time.monotonic()
+
+    for attempt in range(max_attempts):
+        t_ref = t_start if measure_total else time.monotonic()
+        try:
+            async with _http_session_scope(timeout) as (session, pass_timeout):
+                post_opts = dict(request_options)
+                if pass_timeout:
+                    post_opts["timeout"] = timeout
+                async with session.post(url, headers=headers, json=body, **post_opts) as resp:
+                    status = resp.status
+                    try:
+                        payload = await resp.json(content_type=None)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "%s provider=%s model=%s non-json status=%s err=%s",
+                            log_tag,
+                            route.provider,
+                            route.model,
+                            status,
+                            exc.__class__.__name__,
+                        )
+                        payload = None
+                        if status == 200:
+                            return False, None, "bad_response", int((time.monotonic() - t_ref) * 1000)
+                    if status == 200:
+                        return True, payload, "", int((time.monotonic() - t_ref) * 1000)
+                    last_error = f"http_{status}"
+                    if not _retryable_status(status):
+                        return False, None, last_error, int((time.monotonic() - t_ref) * 1000)
+        except asyncio.TimeoutError:
+            return False, None, "timeout", int((time.monotonic() - t_ref) * 1000)
+        except aiohttp.ClientError as exc:
+            last_error = exc.__class__.__name__
+        except Exception as exc:  # noqa: BLE001
+            return False, None, exc.__class__.__name__, int((time.monotonic() - t_ref) * 1000)
+
+        if attempt + 1 >= max_attempts:
+            return False, None, last_error, int((time.monotonic() - t_ref) * 1000)
+        backoff = RETRY_BACKOFF_SEC[min(attempt, len(RETRY_BACKOFF_SEC) - 1)]
+        await asyncio.sleep(backoff)
+
+    return False, None, last_error, int((time.monotonic() - t_start) * 1000)
 
 
 async def _attempt_completion(
@@ -316,11 +370,6 @@ async def _attempt_completion(
     image_data_urls: Optional[list[str]] = None,
     attempts: int = ATTEMPTS,
 ) -> LLMResult:
-    url = f"{route.base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {route.api_key}",
-        "Content-Type": "application/json",
-    }
     body = _build_request_body(
         route,
         system_prompt=system_prompt,
@@ -330,111 +379,33 @@ async def _attempt_completion(
         response_format=response_format,
         image_data_urls=image_data_urls,
     )
-    timeout = aiohttp.ClientTimeout(total=max(1.0, float(timeout_sec)))
-    request_options: dict[str, Any] = {"proxy": route.proxy_url} if route.proxy_url else {}
-    last_error = "unknown_error"
-    max_attempts = max(1, int(attempts))
-
-    for attempt in range(max_attempts):
-        t0 = time.monotonic()
-        try:
-            async with _http_session_scope(timeout) as (session, pass_timeout):
-                post_opts = dict(request_options)
-                if pass_timeout:
-                    post_opts["timeout"] = timeout
-                async with session.post(url, headers=headers, json=body, **post_opts) as resp:
-                    status = resp.status
-                    try:
-                        payload = await resp.json(content_type=None)
-                    except Exception:
-                        payload = None
-                        if status == 200:
-                            logger.info(
-                                "[llm] provider=%s model=%s ok=False err=bad_response ms=%d",
-                                route.provider,
-                                route.model,
-                                int((time.monotonic() - t0) * 1000),
-                            )
-                            return LLMResult(
-                                ok=False,
-                                provider=route.provider,
-                                model=route.model,
-                                error="bad_response",
-                            )
-                    if status == 200:
-                        parsed_res = _parse_success_payload(route, payload)
-                        logger.info(
-                            "[llm] provider=%s model=%s ok=%s err=%s ms=%d",
-                            route.provider,
-                            route.model,
-                            parsed_res.ok,
-                            parsed_res.error or "-",
-                            int((time.monotonic() - t0) * 1000),
-                        )
-                        return parsed_res
-                    last_error = f"http_{status}"
-                    if not _retryable_status(status):
-                        logger.info(
-                            "[llm] provider=%s model=%s ok=False err=%s ms=%d",
-                            route.provider,
-                            route.model,
-                            last_error,
-                            int((time.monotonic() - t0) * 1000),
-                        )
-                        return LLMResult(
-                            ok=False,
-                            provider=route.provider,
-                            model=route.model,
-                            error=last_error,
-                        )
-        except asyncio.TimeoutError:
-            logger.info(
-                "[llm] provider=%s model=%s ok=False err=timeout ms=%d",
-                route.provider,
-                route.model,
-                int((time.monotonic() - t0) * 1000),
-            )
-            return LLMResult(
-                ok=False,
-                provider=route.provider,
-                model=route.model,
-                error="timeout",
-            )
-        except aiohttp.ClientError as exc:
-            last_error = exc.__class__.__name__
-        except Exception as exc:  # noqa: BLE001
-            logger.info(
-                "[llm] provider=%s model=%s ok=False err=%s ms=%d",
-                route.provider,
-                route.model,
-                exc.__class__.__name__,
-                int((time.monotonic() - t0) * 1000),
-            )
-            return LLMResult(
-                ok=False,
-                provider=route.provider,
-                model=route.model,
-                error=exc.__class__.__name__,
-            )
-
-        if attempt + 1 >= max_attempts:
-            logger.info(
-                "[llm] provider=%s model=%s ok=False err=%s ms=%d",
-                route.provider,
-                route.model,
-                last_error,
-                int((time.monotonic() - t0) * 1000),
-            )
-            return LLMResult(
-                ok=False,
-                provider=route.provider,
-                model=route.model,
-                error=last_error,
-            )
-        backoff = RETRY_BACKOFF_SEC[min(attempt, len(RETRY_BACKOFF_SEC) - 1)]
-        await asyncio.sleep(backoff)
-
-    return LLMResult(ok=False, provider=route.provider, model=route.model, error=last_error)
+    ok, payload, err, ms = await _post_chat_completion_with_retry(
+        route,
+        body,
+        timeout_sec=timeout_sec,
+        attempts=attempts,
+        log_tag="[llm]",
+        measure_total=False,
+    )
+    if not ok:
+        logger.info(
+            "[llm] provider=%s model=%s ok=False err=%s ms=%d",
+            route.provider,
+            route.model,
+            err,
+            ms,
+        )
+        return LLMResult(ok=False, provider=route.provider, model=route.model, error=err)
+    parsed_res = _parse_success_payload(route, payload)
+    logger.info(
+        "[llm] provider=%s model=%s ok=%s err=%s ms=%d",
+        route.provider,
+        route.model,
+        parsed_res.ok,
+        parsed_res.error or "-",
+        ms,
+    )
+    return parsed_res
 
 
 def _parse_success_payload(route: LLMRoute, payload: Any) -> LLMResult:
@@ -462,7 +433,8 @@ def _parse_success_payload(route: LLMRoute, payload: Any) -> LLMResult:
             model=route.model,
             usage=usage,
         )
-    except Exception:
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        logger.debug("[llm] bad response payload provider=%s err=%s", route.provider, exc.__class__.__name__)
         return LLMResult(
             ok=False,
             provider=route.provider,
@@ -530,7 +502,7 @@ def _parse_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
             args_dict = dict(raw_args)
             try:
                 raw_args_str = json.dumps(raw_args, ensure_ascii=False)
-            except Exception:
+            except (TypeError, ValueError):
                 raw_args_str = ""
         elif isinstance(raw_args, str):
             raw_args_str = raw_args
@@ -540,7 +512,7 @@ def _parse_tool_calls(raw_tool_calls: Any) -> list[ToolCall]:
                     loaded = json.loads(stripped)
                     if isinstance(loaded, dict):
                         args_dict = loaded
-                except Exception:
+                except (json.JSONDecodeError, ValueError, TypeError):
                     recovered = extract_json_object(stripped)
                     if isinstance(recovered, dict):
                         args_dict = recovered
@@ -594,7 +566,8 @@ def _parse_tool_success_payload(
             latency_ms=latency_ms,
             error="",
         )
-    except Exception:
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        logger.debug("[llm-tools] bad response payload provider=%s err=%s", route.provider, exc.__class__.__name__)
         return ToolCompletionResult(
             text="",
             tool_calls=[],
@@ -616,11 +589,6 @@ async def _attempt_tool_completion(
     timeout_sec: float = 20.0,
     attempts: int = ATTEMPTS,
 ) -> ToolCompletionResult:
-    url = f"{route.base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {route.api_key}",
-        "Content-Type": "application/json",
-    }
     body = _build_tool_request_body(
         route,
         messages=messages,
@@ -629,136 +597,41 @@ async def _attempt_tool_completion(
         temperature=temperature,
         max_tokens=max_tokens,
     )
-    timeout = aiohttp.ClientTimeout(total=max(1.0, float(timeout_sec)))
-    request_options: dict[str, Any] = {"proxy": route.proxy_url} if route.proxy_url else {}
-    last_error = "unknown_error"
-    max_attempts = max(1, int(attempts))
-    t_start = time.monotonic()
-
-    for attempt in range(max_attempts):
-        try:
-            async with _http_session_scope(timeout) as (session, pass_timeout):
-                post_opts = dict(request_options)
-                if pass_timeout:
-                    post_opts["timeout"] = timeout
-                async with session.post(url, headers=headers, json=body, **post_opts) as resp:
-                    status = resp.status
-                    try:
-                        payload = await resp.json(content_type=None)
-                    except Exception:
-                        payload = None
-                        if status == 200:
-                            ms = int((time.monotonic() - t_start) * 1000)
-                            logger.info(
-                                "[llm-tools] provider=%s model=%s ok=False calls=0 err=bad_response ms=%d",
-                                route.provider,
-                                route.model,
-                                ms,
-                            )
-                            return ToolCompletionResult(
-                                text="",
-                                tool_calls=[],
-                                provider=route.provider,
-                                model=route.model,
-                                latency_ms=ms,
-                                error="bad_response",
-                            )
-                    if status == 200:
-                        ms = int((time.monotonic() - t_start) * 1000)
-                        parsed_res = _parse_tool_success_payload(route, payload, ms)
-                        logger.info(
-                            "[llm-tools] provider=%s model=%s ok=%s calls=%d err=%s ms=%d",
-                            route.provider,
-                            route.model,
-                            not parsed_res.error,
-                            len(parsed_res.tool_calls),
-                            parsed_res.error or "-",
-                            ms,
-                        )
-                        return parsed_res
-                    last_error = f"http_{status}"
-                    if not _retryable_status(status):
-                        ms = int((time.monotonic() - t_start) * 1000)
-                        logger.info(
-                            "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
-                            route.provider,
-                            route.model,
-                            last_error,
-                            ms,
-                        )
-                        return ToolCompletionResult(
-                            text="",
-                            tool_calls=[],
-                            provider=route.provider,
-                            model=route.model,
-                            latency_ms=ms,
-                            error=last_error,
-                        )
-        except asyncio.TimeoutError:
-            ms = int((time.monotonic() - t_start) * 1000)
-            logger.info(
-                "[llm-tools] provider=%s model=%s ok=False calls=0 err=timeout ms=%d",
-                route.provider,
-                route.model,
-                ms,
-            )
-            return ToolCompletionResult(
-                text="",
-                tool_calls=[],
-                provider=route.provider,
-                model=route.model,
-                latency_ms=ms,
-                error="timeout",
-            )
-        except aiohttp.ClientError as exc:
-            last_error = exc.__class__.__name__
-        except Exception as exc:  # noqa: BLE001
-            ms = int((time.monotonic() - t_start) * 1000)
-            logger.info(
-                "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
-                route.provider,
-                route.model,
-                exc.__class__.__name__,
-                ms,
-            )
-            return ToolCompletionResult(
-                text="",
-                tool_calls=[],
-                provider=route.provider,
-                model=route.model,
-                latency_ms=ms,
-                error=exc.__class__.__name__,
-            )
-
-        if attempt + 1 >= max_attempts:
-            ms = int((time.monotonic() - t_start) * 1000)
-            logger.info(
-                "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
-                route.provider,
-                route.model,
-                last_error,
-                ms,
-            )
-            return ToolCompletionResult(
-                text="",
-                tool_calls=[],
-                provider=route.provider,
-                model=route.model,
-                latency_ms=ms,
-                error=last_error,
-            )
-        backoff = RETRY_BACKOFF_SEC[min(attempt, len(RETRY_BACKOFF_SEC) - 1)]
-        await asyncio.sleep(backoff)
-
-    ms = int((time.monotonic() - t_start) * 1000)
-    return ToolCompletionResult(
-        text="",
-        tool_calls=[],
-        provider=route.provider,
-        model=route.model,
-        latency_ms=ms,
-        error=last_error,
+    ok, payload, err, ms = await _post_chat_completion_with_retry(
+        route,
+        body,
+        timeout_sec=timeout_sec,
+        attempts=attempts,
+        log_tag="[llm-tools]",
+        measure_total=True,
     )
+    if not ok:
+        logger.info(
+            "[llm-tools] provider=%s model=%s ok=False calls=0 err=%s ms=%d",
+            route.provider,
+            route.model,
+            err,
+            ms,
+        )
+        return ToolCompletionResult(
+            text="",
+            tool_calls=[],
+            provider=route.provider,
+            model=route.model,
+            latency_ms=ms,
+            error=err,
+        )
+    parsed_res = _parse_tool_success_payload(route, payload, ms)
+    logger.info(
+        "[llm-tools] provider=%s model=%s ok=%s calls=%d err=%s ms=%d",
+        route.provider,
+        route.model,
+        not parsed_res.error,
+        len(parsed_res.tool_calls),
+        parsed_res.error or "-",
+        ms,
+    )
+    return parsed_res
 
 
 class LLMClient:
@@ -1016,7 +889,12 @@ class LLMClient:
                         status = resp.status
                         try:
                             payload = await resp.json(content_type=None)
-                        except Exception:
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "[llm-web] non-json response status=%s err=%s",
+                                status,
+                                exc.__class__.__name__,
+                            )
                             payload = None
                     if (
                         attempt == 0

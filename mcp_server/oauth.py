@@ -169,14 +169,7 @@ async def authenticate_bearer_request(
         )
 
     token_hash = _hash_secret(raw_token)
-    cursor = await db.execute(
-        """
-        SELECT expires_at, revoked, user_id, client_id FROM mcp_oauth_tokens
-        WHERE token_hash = ? AND token_type = 'access'
-        """,
-        (token_hash,),
-    )
-    row = await cursor.fetchone()
+    row = await repo.get_mcp_oauth_token_by_hash(db, token_hash, "access")
     if not row or int(row["revoked"] or 0) != 0:
         return MCPAuthContext(authenticated=False)
     try:
@@ -273,14 +266,14 @@ async def handle_oauth_register(request: web.Request) -> web.Response:
         secret_hash = _hash_secret(client_secret)
 
     now_dt = _utc_now()
-    await db.execute(
-        """
-        INSERT INTO mcp_oauth_clients (client_id, client_secret_hash, client_name, redirect_uris_json, created_at)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (client_id, secret_hash, client_name, json.dumps(redirect_uris), now_dt.isoformat()),
+    await repo.create_mcp_oauth_client(
+        db,
+        client_id=client_id,
+        client_secret_hash=secret_hash,
+        client_name=client_name,
+        redirect_uris_json=json.dumps(redirect_uris),
+        created_at=now_dt.isoformat(),
     )
-    await db.commit()
 
     resp_data: dict[str, Any] = {
         "client_id": client_id,
@@ -314,11 +307,7 @@ async def _load_and_validate_authorize_params(
     if not client_id or not redirect_uri:
         return None, "Не переданы client_id или redirect_uri."
 
-    cur = await db.execute(
-        "SELECT client_id, client_name, redirect_uris_json FROM mcp_oauth_clients WHERE client_id = ?",
-        (client_id,),
-    )
-    client_row = await cur.fetchone()
+    client_row = await repo.get_mcp_oauth_client(db, client_id)
     if not client_row:
         return None, "Неизвестный client_id. Сначала зарегистрируйте клиент через /oauth/register."
 
@@ -514,26 +503,19 @@ async def handle_oauth_authorize_post(request: web.Request) -> web.Response:
     raw_code = secrets.token_urlsafe(32)
     now_dt = _utc_now()
     expires_dt = now_dt + datetime.timedelta(minutes=5)
-    await db.execute(
-        """
-        INSERT INTO mcp_oauth_codes
-        (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, user_id, expires_at, used, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-        """,
-        (
-            _hash_secret(raw_code),
-            auth_req["client_id"],
-            auth_req["redirect_uri"],
-            auth_req["code_challenge"],
-            auth_req["code_challenge_method"],
-            auth_req["resource"],
-            auth_req["scope"],
-            bound_user_id,
-            expires_dt.isoformat(),
-            now_dt.isoformat(),
-        ),
+    await repo.create_mcp_oauth_code(
+        db,
+        code_hash=_hash_secret(raw_code),
+        client_id=auth_req["client_id"],
+        redirect_uri=auth_req["redirect_uri"],
+        code_challenge=auth_req["code_challenge"],
+        code_challenge_method=auth_req["code_challenge_method"],
+        resource=auth_req["resource"],
+        scope=auth_req["scope"],
+        user_id=bound_user_id,
+        expires_at=expires_dt.isoformat(),
+        created_at=now_dt.isoformat(),
     )
-    await db.commit()
 
     redir_params = {"code": raw_code}
     if auth_req["state"]:
@@ -580,19 +562,25 @@ async def _issue_token_pair(
     access_exp = now_dt + datetime.timedelta(seconds=settings.access_token_ttl_sec)
     refresh_exp = now_dt + datetime.timedelta(seconds=settings.refresh_token_ttl_sec)
 
-    for ttype, raw, exp in (
-        ("access", access_raw, access_exp),
-        ("refresh", refresh_raw, refresh_exp),
-    ):
-        await db.execute(
-            """
-            INSERT INTO mcp_oauth_tokens
-            (token_hash, token_type, client_id, resource, scope, user_id, expires_at, revoked, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-            """,
-            (_hash_secret(raw), ttype, client_id, resource, scope, user_id, exp.isoformat(), now_dt.isoformat()),
-        )
-    await db.commit()
+    await repo.create_mcp_oauth_token_pair(
+        db,
+        [
+            {
+                "token_hash": _hash_secret(raw),
+                "token_type": ttype,
+                "client_id": client_id,
+                "resource": resource,
+                "scope": scope,
+                "user_id": user_id,
+                "expires_at": exp.isoformat(),
+                "created_at": now_dt.isoformat(),
+            }
+            for ttype, raw, exp in (
+                ("access", access_raw, access_exp),
+                ("refresh", refresh_raw, refresh_exp),
+            )
+        ],
+    )
     return {
         "access_token": access_raw,
         "token_type": "Bearer",
@@ -619,11 +607,7 @@ async def handle_oauth_token(request: web.Request) -> web.Response:
     if not client_id:
         return _oauth_error_json(400, "invalid_client", "Missing client_id.")
 
-    cur = await db.execute(
-        "SELECT client_id, client_secret_hash FROM mcp_oauth_clients WHERE client_id = ?",
-        (client_id,),
-    )
-    client_row = await cur.fetchone()
+    client_row = await repo.get_mcp_oauth_client(db, client_id)
     if not client_row:
         return _oauth_error_json(401, "invalid_client", "Unknown client_id.")
 
@@ -641,8 +625,7 @@ async def handle_oauth_token(request: web.Request) -> web.Response:
             return _oauth_error_json(400, "invalid_request", "Missing code, redirect_uri, or code_verifier.")
 
         code_hash = _hash_secret(code)
-        c_cur = await db.execute("SELECT * FROM mcp_oauth_codes WHERE code_hash = ?", (code_hash,))
-        code_row = await c_cur.fetchone()
+        code_row = await repo.get_mcp_oauth_code_by_hash(db, code_hash)
         if not code_row or int(code_row["used"] or 0) != 0:
             return _oauth_error_json(400, "invalid_grant", "Invalid or already used authorization code.")
         if code_row["client_id"] != client_id or code_row["redirect_uri"] != redirect_uri:
@@ -664,12 +647,7 @@ async def handle_oauth_token(request: web.Request) -> web.Response:
         if not hmac.compare_digest(computed, code_row["code_challenge"]):
             return _oauth_error_json(400, "invalid_grant", "PKCE verification failed.")
 
-        upd = await db.execute(
-            "UPDATE mcp_oauth_codes SET used = 1 WHERE code_hash = ? AND used = 0",
-            (code_hash,),
-        )
-        await db.commit()
-        if int(upd.rowcount or 0) != 1:
+        if not await repo.mark_mcp_oauth_code_used(db, code_hash):
             return _oauth_error_json(400, "invalid_grant", "Authorization code already consumed.")
 
         pair = await _issue_token_pair(
@@ -688,11 +666,7 @@ async def handle_oauth_token(request: web.Request) -> web.Response:
             return _oauth_error_json(400, "invalid_request", "Missing refresh_token.")
 
         rt_hash = _hash_secret(refresh_token)
-        t_cur = await db.execute(
-            "SELECT * FROM mcp_oauth_tokens WHERE token_hash = ? AND token_type = 'refresh'",
-            (rt_hash,),
-        )
-        rt_row = await t_cur.fetchone()
+        rt_row = await repo.get_mcp_oauth_token_by_hash(db, rt_hash, "refresh")
         if not rt_row or int(rt_row["revoked"] or 0) != 0 or rt_row["client_id"] != client_id:
             return _oauth_error_json(400, "invalid_grant", "Invalid refresh_token.")
         try:
@@ -704,12 +678,7 @@ async def handle_oauth_token(request: web.Request) -> web.Response:
         if exp <= now_dt:
             return _oauth_error_json(400, "invalid_grant", "refresh_token expired.")
 
-        rev = await db.execute(
-            "UPDATE mcp_oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
-            (rt_hash,),
-        )
-        await db.commit()
-        if int(rev.rowcount or 0) != 1:
+        if not await repo.revoke_mcp_oauth_token_by_hash(db, rt_hash):
             return _oauth_error_json(400, "invalid_grant", "refresh_token already rotated.")
 
         pair = await _issue_token_pair(

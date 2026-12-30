@@ -7,7 +7,7 @@ import html
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import repositories as repo
-from utils.time import format_time_local, local_date_str, utc_now
+from utils.time import format_time_local, local_date_str, naive_utc as _naive_utc, utc_now
 from utils.profile import is_karma_enabled, is_student_mode
 
 SICK_FREEZE_MONTHLY_LIMIT = 2
@@ -52,14 +52,6 @@ KARMA_MODES: Tuple[Dict[str, Any], ...] = (
         "desc": "Бережный перезапуск: убираем лишнее, возвращаем сон и 1–2 простых опорных шага.",
     },
 )
-
-
-def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
-    if dt is None:
-        return utc_now()
-    if dt.tzinfo is not None:
-        return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return dt
 
 
 def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime.datetime]:

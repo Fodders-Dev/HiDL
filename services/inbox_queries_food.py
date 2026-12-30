@@ -14,6 +14,7 @@ from services.inbox_parser import InboxParseResult
 from utils.pantry import format_quantity
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
+from utils.texts import ru_stem
 from utils.time import format_date_display, local_date_str
 
 if TYPE_CHECKING:
@@ -72,12 +73,11 @@ def _latest_food_meta(recent_context: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _extract_excluded_terms(text: str) -> list[str]:
-    h = _hub()
     terms: list[str] = []
     for m in _EXCLUDED_TERM_RE.finditer(text or ""):
         raw = m.group(1).strip().lower()
         if len(raw) >= 3:
-            terms.append(h.repo._ru_stem(raw) or raw)
+            terms.append(ru_stem(raw) or raw)
     return terms
 
 

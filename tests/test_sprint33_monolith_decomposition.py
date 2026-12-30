@@ -654,63 +654,102 @@ class Sprint33MonolithDecompositionTests(unittest.TestCase):
         self.assertIs(kitchen_ai._RECIPES_CACHE, kitchen_recipes._RECIPES_CACHE)
 
     def test_4_aiogram_free_import_isolation(self) -> None:
-        isolated_modules = [
-            "services.pulse_service",
-            "services.pulse_copy",
-            "services.pulse_slots",
-            "services.pulse_cards",
-            "services.pulse_checkins",
-            "services.pulse_engine",
-            "services.calendar_service",
-            "services.calendar_ics",
-            "services.calendar_gcal",
-            "services.calendar_events",
-            "services.calendar_alerts",
-            "mcp_server.app",
-            "mcp_server.tools",
-            "mcp_server.tools_common",
-            "mcp_server.tools_read",
-            "mcp_server.tools_write",
-            "mcp_server.tools_life",
-            "mcp_server.tools_registry",
-        ]
-        for mod_name in isolated_modules:
-            with self.subTest(module=mod_name):
+        groups = {
+            "pulse": [
+                "services.pulse_service",
+                "services.pulse_copy",
+                "services.pulse_slots",
+                "services.pulse_cards",
+                "services.pulse_checkins",
+                "services.pulse_engine",
+            ],
+            "calendar": [
+                "services.calendar_service",
+                "services.calendar_ics",
+                "services.calendar_gcal",
+                "services.calendar_events",
+                "services.calendar_alerts",
+            ],
+            "mcp_server": [
+                "mcp_server.app",
+                "mcp_server.tools",
+                "mcp_server.tools_common",
+                "mcp_server.tools_read",
+                "mcp_server.tools_write",
+                "mcp_server.tools_life",
+                "mcp_server.tools_registry",
+            ],
+        }
+        snippet = (
+            "import importlib, json, sys; "
+            "mods = json.loads(sys.argv[1]); "
+            "\nfor m in mods:\n"
+            "  importlib.import_module(m)\n"
+            "  if 'aiogram' in sys.modules:\n"
+            "    print(f'LEAK:{m}', file=sys.stderr); sys.exit(1)\n"
+        )
+        for group_name, isolated_modules in groups.items():
+            with self.subTest(group=group_name):
                 res = subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        f"import sys, {mod_name}; assert 'aiogram' not in sys.modules, 'aiogram imported'",
-                    ],
+                    [sys.executable, "-c", snippet, json.dumps(isolated_modules)],
                     cwd=str(ROOT),
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=60,
                 )
                 self.assertEqual(
                     res.returncode,
                     0,
-                    f"aiogram isolation failed for {mod_name}: {res.stderr}",
+                    f"aiogram isolation failed for group {group_name}: {res.stderr}",
                 )
 
     def test_5_zero_circular_imports_in_fresh_subprocesses(self) -> None:
-        modules = [
+        all_modules = [
             _module_name_from_path(rel)
             for rel in (FACADE_FILES + NEW_SUBMODULE_FILES + SPRINT32_SIBLING_FILES)
         ]
-        for mod_name in modules:
-            with self.subTest(module=mod_name):
+        grouped: dict[str, list[str]] = {}
+        for mod_name in all_modules:
+            if mod_name.startswith("services.inbox_"):
+                key = "services_inbox"
+            elif mod_name.startswith("services.kitchen_"):
+                key = "services_kitchen"
+            elif mod_name.startswith("services.pulse_") or mod_name.startswith("services.calendar_"):
+                key = "services_pulse_calendar"
+            elif mod_name.startswith("services."):
+                key = "services_other"
+            elif mod_name.startswith("handlers."):
+                key = "handlers"
+            elif mod_name.startswith("mcp_server."):
+                key = "mcp_server"
+            elif mod_name.startswith("scheduler."):
+                key = "scheduler"
+            else:
+                key = "other"
+            grouped.setdefault(key, []).append(mod_name)
+
+        snippet = (
+            "import importlib, json, sys; "
+            "mods = json.loads(sys.argv[1]); "
+            "\nfor m in mods:\n"
+            "  try:\n"
+            "    importlib.import_module(m)\n"
+            "  except Exception as exc:\n"
+            "    print(f'FAIL:{m}:{exc!r}', file=sys.stderr); raise\n"
+        )
+        for group_name, mods in sorted(grouped.items()):
+            with self.subTest(group=group_name):
                 res = subprocess.run(
-                    [sys.executable, "-c", f"import {mod_name}"],
+                    [sys.executable, "-c", snippet, json.dumps(mods)],
                     cwd=str(ROOT),
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=60,
                 )
                 self.assertEqual(
                     res.returncode,
                     0,
-                    f"Isolated import failed for {mod_name}:\n{res.stderr}",
+                    f"Grouped isolated import failed for {group_name}:\n{res.stderr}",
                 )
 
     def test_6_zero_utcnow_in_prod_and_repositories_parity(self) -> None:

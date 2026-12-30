@@ -11,7 +11,7 @@ from services.calendar_gcal import _GCAL_API_GETTER
 from services.calendar_ics import _ICS_FETCHER, _naive_utc
 from utils.rows import rows_to_dicts
 from utils.sender import safe_delete_or_clear_markup
-from utils.time import format_time_local, local_date_str, parse_hhmm
+from utils.time import format_time_local, hhmm_to_min, local_date_str, min_to_hhmm
 
 
 def _hub():
@@ -36,13 +36,11 @@ def _effective_user_schedule(user: Dict[str, Any], local_date: str) -> Tuple[str
 
 
 def _hhmm_min(hhmm: str, default_min: int) -> int:
-    t = parse_hhmm(hhmm)
-    return (t.hour * 60 + t.minute) if t else default_min
+    res = hhmm_to_min(hhmm, fallback=default_min)
+    return default_min if res is None else res
 
 
-def _min_hhmm(minutes: int) -> str:
-    m = int(minutes) % (24 * 60)
-    return f"{m // 60:02d}:{m % 60:02d}"
+_min_hhmm = min_to_hhmm
 
 
 async def compute_early_wake_shift(

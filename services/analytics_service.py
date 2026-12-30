@@ -8,34 +8,14 @@ from typing import Any, Dict, List, Optional
 
 import aiosqlite
 
+from db import repositories as repo
 from utils.profile import ALL_MODULES, MODULE_META, get_enabled_modules, is_karma_enabled, is_student_mode
 from utils.time import local_date_str, utc_now
 
 
 async def _collect_user_activity_dates(conn: aiosqlite.Connection) -> Dict[int, set[str]]:
     """Собрать множество дат YYYY-MM-DD активности по каждому user_id."""
-    activity: Dict[int, set[str]] = {}
-    queries = (
-        "SELECT user_id, substr(updated_at, 1, 10) AS d FROM day_plan_items WHERE done = 1",
-        "SELECT user_id, substr(created_at, 1, 10) AS d FROM day_plan_items",
-        "SELECT user_id, plan_date AS d FROM agent_day_blocks WHERE status IN ('in_progress', 'done')",
-        "SELECT user_id, entry_date AS d FROM journal_entries WHERE is_deleted = 0",
-        "SELECT user_id, local_date AS d FROM meal_logs",
-        "SELECT user_id, local_date AS d FROM pulse_checkins WHERE status = 'done'",
-        "SELECT user_id, substr(updated_at, 1, 10) AS d FROM pantry_items",
-    )
-    for sql in queries:
-        try:
-            cur = await conn.execute(sql)
-            rows = await cur.fetchall()
-        except Exception:
-            continue
-        for row in rows:
-            uid = int(row["user_id"])
-            d_str = str(row["d"] or "").strip()[:10]
-            if len(d_str) == 10 and d_str[4] == "-" and d_str[7] == "-":
-                activity.setdefault(uid, set()).add(d_str)
-    return activity
+    return await repo.list_activity_dates_for_retention(conn)
 
 
 async def build_retention_report(
@@ -49,10 +29,8 @@ async def build_retention_report(
     d7_start = (today_utc - datetime.timedelta(days=6)).isoformat()
     d30_start = (today_utc - datetime.timedelta(days=29)).isoformat()
 
-    users_cur = await conn.execute("SELECT * FROM users ORDER BY id")
-    users = [dict(r) for r in await users_cur.fetchall()]
-    profiles_cur = await conn.execute("SELECT user_id, schedule_style FROM agent_profiles")
-    styles_by_uid = {int(r["user_id"]): str(r["schedule_style"] or "timeline") for r in await profiles_cur.fetchall()}
+    users = await repo.list_users_for_analytics(conn)
+    styles_by_uid = await repo.list_agent_schedule_styles(conn)
     activity_map = await _collect_user_activity_dates(conn)
 
     total_users = len(users)
@@ -126,25 +104,7 @@ async def build_retention_report(
         else:
             timeline_cnt += 1
 
-    vol_queries = {
-        "journal_7d": ("SELECT COUNT(*) FROM journal_entries WHERE is_deleted = 0 AND entry_date >= ?", (d7_start,)),
-        "tasks_done_7d": ("SELECT COUNT(*) FROM day_plan_items WHERE done = 1 AND substr(updated_at, 1, 10) >= ?", (d7_start,)),
-        "blocks_done_7d": ("SELECT COUNT(*) FROM agent_day_blocks WHERE status = 'done' AND plan_date >= ?", (d7_start,)),
-        "meals_7d": ("SELECT COUNT(*) FROM meal_logs WHERE local_date >= ?", (d7_start,)),
-        "pantry_updated_7d": ("SELECT COUNT(*) FROM pantry_items WHERE substr(updated_at, 1, 10) >= ?", (d7_start,)),
-        "vault_wardrobe_7d": (
-            "SELECT (SELECT COUNT(*) FROM life_vault_items WHERE substr(created_at, 1, 10) >= ?) + "
-            "(SELECT COUNT(*) FROM wardrobe_items WHERE substr(created_at, 1, 10) >= ?)",
-            (d7_start, d7_start),
-        ),
-    }
-    volume: Dict[str, int] = {}
-    for key, (sql, params) in vol_queries.items():
-        try:
-            row = await (await conn.execute(sql, params)).fetchone()
-            volume[key] = int(row[0] or 0) if row else 0
-        except Exception:
-            volume[key] = 0
+    volume = await repo.get_retention_volume_counts(conn, d7_start)
 
     return {
         "generated_date": today_utc.isoformat(),

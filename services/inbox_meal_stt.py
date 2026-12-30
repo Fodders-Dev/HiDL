@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from services.inbox_pantry_helpers import _build_meal_raw_for_parse, _text_mentions_vocab
 from services.inbox_parser import ParsedInboxItem, normalize_text_with_vocab
+from utils.logger import log_debug
 from utils.profile import is_student_mode
 from utils.rows import rows_to_dicts
 from utils.time import local_date_str
@@ -138,8 +139,8 @@ async def _get_user_food_vocab(
             if nm and k not in seen:
                 seen.add(k)
                 terms.append(nm)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_debug(f"[inbox_meal_stt] pantry vocab skipped uid={user_id}: {exc.__class__.__name__}")
     try:
         recipes = await h.repo.list_user_recipes(db, int(user_id), limit=20)
         for rec in recipes:
@@ -155,8 +156,8 @@ async def _get_user_food_vocab(
                     if iname and ik not in seen:
                         seen.add(ik)
                         terms.append(iname)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_debug(f"[inbox_meal_stt] recipe vocab skipped uid={user_id}: {exc.__class__.__name__}")
     return terms
 
 
@@ -183,7 +184,8 @@ async def _build_stt_prompt_hint(
             if eff_date is None:
                 tz = str(u_dict.get("timezone") or "UTC")
                 eff_date = local_date_str(h.utc_now(), tz)
-        except Exception:
+        except Exception as exc:
+            log_debug(f"[inbox_meal_stt] user lookup fallback uid={uid}: {exc.__class__.__name__}")
             eff_date = eff_date or local_date_str(h.utc_now(), "UTC")
             eff_student = bool(eff_student)
 
@@ -192,18 +194,18 @@ async def _build_stt_prompt_hint(
         try:
             pantry_rows = rows_to_dicts(await h.repo.list_pantry_items(db, uid))
             candidates.extend(str(p.get("name") or "").strip() for p in pantry_rows[:14])
-        except Exception:
-            pass
+        except Exception as exc:
+            log_debug(f"[inbox_meal_stt] pantry hint skipped uid={uid}: {exc.__class__.__name__}")
         try:
             recipes = await h.repo.list_user_recipes(db, uid, limit=12)
             candidates.extend(str(r.get("title") or "").strip() for r in recipes[:10])
-        except Exception:
-            pass
+        except Exception as exc:
+            log_debug(f"[inbox_meal_stt] recipe hint skipped uid={uid}: {exc.__class__.__name__}")
     try:
         plan_rows = rows_to_dicts(await h.repo.list_day_plan_items(db, uid, str(eff_date)))
         candidates.extend(str(p.get("title") or "").strip() for p in plan_rows if not p.get("done"))
-    except Exception:
-        pass
+    except Exception as exc:
+        log_debug(f"[inbox_meal_stt] day plan hint skipped uid={uid}: {exc.__class__.__name__}")
 
     seen: set[str] = set()
     parts: list[str] = []

@@ -120,26 +120,7 @@ async def get_or_create_household(conn: aiosqlite.Connection, user_id: int) -> i
     return household_id
 
 
-_RU_ENDINGS = (
-    "иями", "ями", "ами", "ого", "ему", "ыми", "ими", "ться", "тся",
-    "ее", "ие", "ые", "ое", "ей", "ой", "ий", "ый",
-    "ам", "ям", "ах", "ях", "ом", "ем", "ым", "им",
-    "ую", "юю", "ая", "яя", "ою", "ею",
-    "ть", "ти", "ов", "ев", "ия", "ья", "ье",
-    "ла", "ло", "ли",
-    "а", "я", "у", "ю", "е", "о", "ы", "и", "ь", "й",
-)
-
-
-def _ru_stem(word: str) -> str:
-    """Упрощённый стеммер для русских слов (оставляет не менее 3 символов)."""
-    w = (word or "").strip().casefold().replace("ё", "е")
-    if len(w) < 4:
-        return w
-    for end in _RU_ENDINGS:
-        if w.endswith(end) and len(w) - len(end) >= 3:
-            return w[: -len(end)]
-    return w
+from utils.texts import _RU_ENDINGS, ru_stem as _ru_stem  # noqa: F401
 
 
 def _haystack_matches_query(haystack: str, query: str) -> bool:

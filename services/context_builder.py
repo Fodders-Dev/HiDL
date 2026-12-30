@@ -13,21 +13,13 @@ from llm_client import LLMClient, client as default_llm_client
 from services import calendar_service, fitness_nutrition, karma_service, kitchen_ai, pulse_service
 from utils.rows import rows_to_dicts
 from utils.profile import get_disabled_pulse_slots, is_karma_enabled, is_module_enabled, is_student_mode
-from utils.time import format_time_local, local_date_str, parse_hhmm, utc_now
+from utils.time import format_time_local, local_date_str, naive_utc as _naive_utc, parse_hhmm, utc_now
 
 DIET_LABELS = {
     "vegan": "веган",
     "vegetarian": "вегетарианец",
     "omnivore": "обычное",
 }
-
-
-def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
-    if dt is None:
-        return utc_now()
-    if dt.tzinfo is not None:
-        return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return dt
 
 
 def _parse_iso(raw: Optional[str]) -> Optional[datetime.datetime]:

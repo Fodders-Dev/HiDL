@@ -902,12 +902,10 @@ async def fsm_we_sleep(message: types.Message, state: FSMContext, db) -> None:
 
 def _toggles_payload(user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
     pulse_on = bool(user.get("pulse_enabled", 1))
-    legacy_on = bool(user.get("legacy_pings_enabled", 0))
     text = (
         "<b>🔔 Настройки Пульса дня</b>\n\n"
-        f"• Единый Пульс дня (5 чекпоинтов + эскалация + карма): {'✅ Включён' if pulse_on else '⏸ Выключен'}\n"
-        f"• Старые авто-пинги (аффирмации, щётка, отдельные вода/еда): {'✅ Включены' if legacy_on else '🔕 Выключены'}\n\n"
-        "<i>Личные /custom напоминания, лекарства, счета и фокус-сессии работают всегда независимо от этих флагов.</i>"
+        f"• Единый Пульс дня (чекпоинты + мягкие напоминания): {'✅ Включён' if pulse_on else '⏸ Выключен'}\n\n"
+        "<i>Личные напоминания, лекарства, счета и фокус-сессии работают независимо от этого флага.</i>"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -915,12 +913,6 @@ def _toggles_payload(user: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton(
                     text=f"{'⏸ Выключить' if pulse_on else '✅ Включить'} Пульс дня",
                     callback_data="pulse:toggle:pulse",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{'🔕 Выключить' if legacy_on else '🔔 Включить'} старые пинги",
-                    callback_data="pulse:toggle:legacy",
                 )
             ],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="pulse:hub")],
@@ -1051,9 +1043,6 @@ async def cb_pulse_toggle(callback: types.CallbackQuery, db) -> None:
     if which == "pulse":
         new_val = not bool(user.get("pulse_enabled", 1))
         await repo.update_user_pulse_flags(db, int(user["id"]), pulse_enabled=new_val)
-    elif which == "legacy":
-        new_val = not bool(user.get("legacy_pings_enabled", 0))
-        await repo.update_user_pulse_flags(db, int(user["id"]), legacy_pings_enabled=new_val)
     user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
     text, kb = _toggles_payload(user)
     await safe_edit(callback.message, text, reply_markup=kb)

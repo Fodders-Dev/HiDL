@@ -213,3 +213,156 @@ async def revoke_user_mcp_tokens(conn: aiosqlite.Connection, user_id: int) -> in
     await conn.commit()
     return revoked_count
 
+
+async def get_mcp_oauth_token_by_hash(
+    conn: aiosqlite.Connection,
+    token_hash: str,
+    token_type: str,
+) -> Optional[Dict[str, Any]]:
+    """Найти OAuth/Bearer-токен MCP по SHA-256 хэшу и типу ('access' или 'refresh')."""
+    cur = await conn.execute(
+        """
+        SELECT * FROM mcp_oauth_tokens
+        WHERE token_hash = ? AND token_type = ?
+        """,
+        (token_hash, token_type),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def create_mcp_oauth_client(
+    conn: aiosqlite.Connection,
+    *,
+    client_id: str,
+    client_secret_hash: str,
+    client_name: str,
+    redirect_uris_json: str,
+    created_at: str,
+) -> None:
+    """Зарегистрировать OAuth-клиент MCP (RFC 7591)."""
+    await conn.execute(
+        """
+        INSERT INTO mcp_oauth_clients (client_id, client_secret_hash, client_name, redirect_uris_json, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (client_id, client_secret_hash, client_name, redirect_uris_json, created_at),
+    )
+    await conn.commit()
+
+
+async def get_mcp_oauth_client(
+    conn: aiosqlite.Connection,
+    client_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Получить OAuth-клиент MCP по client_id."""
+    cur = await conn.execute(
+        "SELECT client_id, client_secret_hash, client_name, redirect_uris_json FROM mcp_oauth_clients WHERE client_id = ?",
+        (client_id,),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def create_mcp_oauth_code(
+    conn: aiosqlite.Connection,
+    *,
+    code_hash: str,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    resource: str,
+    scope: str,
+    user_id: Optional[int],
+    expires_at: str,
+    created_at: str,
+) -> None:
+    """Сохранить одноразовый authorization code (PKCE S256)."""
+    await conn.execute(
+        """
+        INSERT INTO mcp_oauth_codes
+        (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, user_id, expires_at, used, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            code_hash,
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            resource,
+            scope,
+            user_id,
+            expires_at,
+            created_at,
+        ),
+    )
+    await conn.commit()
+
+
+async def get_mcp_oauth_code_by_hash(
+    conn: aiosqlite.Connection,
+    code_hash: str,
+) -> Optional[Dict[str, Any]]:
+    """Получить запись authorization code по SHA-256 хэшу."""
+    cur = await conn.execute(
+        "SELECT * FROM mcp_oauth_codes WHERE code_hash = ?",
+        (code_hash,),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def mark_mcp_oauth_code_used(
+    conn: aiosqlite.Connection,
+    code_hash: str,
+) -> bool:
+    """Атомарно пометить authorization code использованным."""
+    upd = await conn.execute(
+        "UPDATE mcp_oauth_codes SET used = 1 WHERE code_hash = ? AND used = 0",
+        (code_hash,),
+    )
+    await conn.commit()
+    return int(upd.rowcount or 0) == 1
+
+
+async def create_mcp_oauth_token_pair(
+    conn: aiosqlite.Connection,
+    entries: List[Dict[str, Any]],
+) -> None:
+    """Сохранить пару access/refresh OAuth-токенов одной транзакцией."""
+    for entry in entries:
+        await conn.execute(
+            """
+            INSERT INTO mcp_oauth_tokens
+            (token_hash, token_type, client_id, resource, scope, user_id, expires_at, revoked, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                entry["token_hash"],
+                entry["token_type"],
+                entry["client_id"],
+                entry["resource"],
+                entry["scope"],
+                entry["user_id"],
+                entry["expires_at"],
+                entry["created_at"],
+            ),
+        )
+    await conn.commit()
+
+
+async def revoke_mcp_oauth_token_by_hash(
+    conn: aiosqlite.Connection,
+    token_hash: str,
+) -> bool:
+    """Атомарно отозвать refresh/access токен MCP по SHA-256 хэшу."""
+    rev = await conn.execute(
+        "UPDATE mcp_oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
+        (token_hash,),
+    )
+    await conn.commit()
+    return int(rev.rowcount or 0) == 1
+
+

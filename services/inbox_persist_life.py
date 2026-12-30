@@ -14,6 +14,7 @@ from services.inbox_pantry_helpers import (
 )
 from services.inbox_parser import ParsedInboxItem
 from utils.rows import rows_to_dicts
+from utils.texts import ru_stem
 from utils.time import format_date_display, format_time_local
 
 if TYPE_CHECKING:
@@ -447,13 +448,13 @@ async def _find_pantry_item_fuzzy(
     if not rows:
         return None
     q_tokens = _TOKEN_WORD_RE.findall(stripped or raw)
-    q_stems = [h.repo._ru_stem(t) or t for t in q_tokens if len(t) >= 2]  # noqa: SLF001
+    q_stems = [ru_stem(t) or t for t in q_tokens if len(t) >= 2]
     best_row: Optional[dict[str, Any]] = None
     best_score = 0.0
     for row in rows:
         name_norm = str(row.get("name") or "").strip().casefold().replace("ё", "е")
         n_tokens = _TOKEN_WORD_RE.findall(name_norm)
-        n_stems = [h.repo._ru_stem(t) or t for t in n_tokens if len(t) >= 2]  # noqa: SLF001
+        n_stems = [ru_stem(t) or t for t in n_tokens if len(t) >= 2]
         if q_stems and n_stems and set(q_stems) & set(n_stems):
             return row
         ratio = difflib.SequenceMatcher(None, stripped or raw, name_norm).ratio()

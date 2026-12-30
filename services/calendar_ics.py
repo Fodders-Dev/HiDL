@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from utils.time import tzinfo_from_string
+from utils.time import naive_utc as _naive_utc, tzinfo_from_string
 
 _MAX_ICS_BYTES = 5 * 1024 * 1024
 _MAX_RRULE_OCCURRENCES = 500
@@ -35,14 +35,6 @@ _TZ_ALIASES = {
     "gmt+03:00": "Europe/Moscow",
     "coordinated universal time": "UTC",
 }
-
-
-def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
-    if dt is None:
-        return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-    if dt.tzinfo is not None:
-        return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return dt
 
 
 def validate_ics_url(url: str) -> Tuple[bool, str]:

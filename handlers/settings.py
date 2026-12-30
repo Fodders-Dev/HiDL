@@ -1,8 +1,10 @@
 import datetime
 import html
+import json
 import os
 
 from aiogram import Router, types
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -12,6 +14,7 @@ from db import repositories as repo
 from keyboards.common import main_menu_keyboard
 from services import household_service, inbox_service
 from utils import texts
+from utils.logger import log_debug
 from utils.profile import ALL_MODULES, MODULE_META, format_modules_list, get_enabled_modules, is_karma_enabled
 from utils.sender import safe_edit
 from utils.time import format_date_display, is_valid_timezone, local_date_str, parse_hhmm, utc_now
@@ -320,7 +323,7 @@ def _affirm_keyboard(current_mode: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text=label("evening", "Вечером"), callback_data="settings:affirm:set:evening"),
                 InlineKeyboardButton(text=label("both", "Утром и вечером"), callback_data="settings:affirm:set:both"),
             ],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile_menu")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile")],
         ]
     )
 
@@ -332,44 +335,16 @@ async def settings_entry(message: types.Message, state: FSMContext, db) -> None:
     await message.answer(_settings_main_text(user), reply_markup=settings_keyboard(user))
 
 
-@router.callback_query(
-    lambda c: c.data
-    and c.data.startswith("settings:")
-    and not c.data.startswith("settings:mealprof:set:")
-    and not c.data.startswith("settings:meal_profile:")
-    and not c.data.startswith("settings:affirm:set:")
-    and not c.data.startswith("settings:tone:")
-    and c.data != "settings:tone_menu"
-)
-async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, skip_answer: bool = False) -> None:
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer()
-        return
-    action = parts[1]
-    await state.clear()
-    if action == "profile_mode" and len(parts) == 3 and parts[2] in {"adult", "student"}:
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        await repo.update_user_profile_mode(db, user["id"], parts[2])
-        user = dict(await repo.get_user(db, user["id"]))
-        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
-        await callback.message.answer("Профиль обновлён.", reply_markup=main_menu_keyboard(user))
-        await callback.answer("Готово")
-        return
-    # Возврат в главное меню настроек
-    if action == "main":
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
-        if not skip_answer:
-            await callback.answer()
-        return
+async def _handle_settings_modules(
+    callback: types.CallbackQuery, action: str, parts: list[str], db, skip_answer: bool
+) -> bool:
     if action == "modules":
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
         txt, kb = _render_modules_screen(user)
         await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
         if not skip_answer:
             await callback.answer()
-        return
+        return True
     if action == "mod_toggle" and len(parts) > 2:
         mod_key = parts[2]
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
@@ -384,7 +359,7 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         txt, kb = _render_modules_screen(user)
         await safe_edit(callback.message, txt, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Сохранено")
-        return
+        return True
     if action == "mod_enable" and len(parts) > 2:
         mod_key = parts[2]
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
@@ -401,9 +376,9 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
                 parse_mode="HTML",
             )
             await callback.answer("Модуль подключён ✅")
-            return
+            return True
         await callback.answer()
-        return
+        return True
     if action == "modules_apply":
         user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
         await callback.message.answer(
@@ -411,181 +386,29 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             reply_markup=main_menu_keyboard(user),
         )
         await callback.answer("Меню обновлено ✅")
-        return
-    if action == "karma_toggle":
-        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
-        nxt = not is_karma_enabled(user)
-        await repo.update_user_karma_enabled(db, int(user["id"]), nxt)
-        user = dict(await repo.get_user(db, int(user["id"])))
-        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
-        await callback.answer("🎮 Карма включена" if nxt else "🌿 Карма и строгий тон выключены")
-        return
-    if action == "weekly_digest_toggle":
-        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
-        cur = int(user.get("weekly_digest_enabled", 1) if user.get("weekly_digest_enabled") is not None else 1) != 0
-        nxt = not cur
-        await repo.update_user_weekly_digest_enabled(db, int(user["id"]), nxt)
-        user = dict(await repo.get_user(db, int(user["id"])))
-        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
-        await callback.answer("📊 Воскресные итоги включены" if nxt else "🔕 Воскресные итоги выключены")
-        return
-    # Вложенное меню «Время и режим дня».
-    if action == "time_menu":
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Часовой пояс", callback_data="settings:tz"),
-                ],
-                [
-                    InlineKeyboardButton(text="Подъём", callback_data="settings:wake"),
-                    InlineKeyboardButton(text="Отбой", callback_data="settings:sleep"),
-                ],
-                [
-                    InlineKeyboardButton(text="Время: утро", callback_data="settings:rt:morning"),
-                    InlineKeyboardButton(text="Время: день", callback_data="settings:rt:day"),
-                    InlineKeyboardButton(text="Время: вечер", callback_data="settings:rt:evening"),
-                ],
-                [
-                    InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main"),
-                ],
-            ]
-        )
-        await safe_edit(
-            callback.message,
-            "Время и режим дня:\n"
-            "• Часовой пояс — для правильных дат и времени.\n"
-            "• Подъём/Отбой — для планов и щадящего режима.\n"
-            "• Время рутин — во сколько приходят Утро/День/Вечер.",
-            reply_markup=kb,
-        )
-    # Вложенное меню «Рутины».
-    elif action == "routines_menu":
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Шаги утро/день/вечер", callback_data="settings:rsteps"),
-                ],
-                [
-                    InlineKeyboardButton(text="Время: утро", callback_data="settings:rt:morning"),
-                    InlineKeyboardButton(text="Время: день", callback_data="settings:rt:day"),
-                    InlineKeyboardButton(text="Время: вечер", callback_data="settings:rt:evening"),
-                ],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
-            ]
-        )
-        await safe_edit(
-            callback.message,
-            "Рутины:\n"
-            "Можно настроить шаги и время для утренней, дневной и вечерней рутин.",
-            reply_markup=kb,
-        )
-    elif action == "rsteps":
-        # Показываем меню выбора рутины для редактирования шагов (тот же поток, что /routine_steps).
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Утро", callback_data="rstep:routine:morning"),
-                    InlineKeyboardButton(text="День", callback_data="rstep:routine:day"),
-                    InlineKeyboardButton(text="Вечер", callback_data="rstep:routine:evening"),
-                ],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:routines_menu")],
-            ]
-        )
-        await safe_edit(
-            callback.message,
-            "Выбери рутину, чтобы включить/выключить шаги, переименовать или добавить новые.",
-            reply_markup=kb,
-        )
-    # Вложенное меню «Питание и аффирмации».
-    elif action == "profile_menu":
-        # Legacy redirect or keep as separate if needed, but we are moving to settings:profile
-        # For now, let's redirect to main profile
-        await settings_select(
-            callback.model_copy(update={"data": "settings:profile"}),
-            state,
-            db,
-            skip_answer=skip_answer,
-        )
-        return
+        return True
+    return False
 
-    # Вложенное меню «Мой профиль»
-    elif action == "profile":
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        wellness = await repo.get_wellness(db, user["id"])
 
-        gender = user.get("gender", "neutral")
-        g_label = {
-            "male": "👨 Мужчина",
-            "female": "👩 Женщина",
-            "neutral": "🙂 Не указан",
-        }.get(gender, "🙂 Не указан")
-
-        diet = (wellness or {}).get("meal_profile", "omnivore")
-        d_label = {
-            "omnivore": "🥩 Обычный",
-            "vegetarian": "🥗 Вегетарианец",
-            "vegan": "🌱 Веган",
-        }.get(diet, diet)
-
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=f"Пол: {g_label}", callback_data="settings:gender")],
-                *([] if user.get("profile_mode", "adult") == "student" else [
-                    [InlineKeyboardButton(text=f"Питание: {d_label}", callback_data="settings:mealprof")]
-                ]),
-                [InlineKeyboardButton(text="Цель/Приоритет", callback_data="settings:goals")],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
-            ]
-        )
-        await safe_edit(
-            callback.message,
-            "👤 <b>Мой профиль</b>\n\n"
-            "Здесь хранится информация о тебе для персонализации бота.",
-            reply_markup=kb,
-        )
-    # Старые действия — оставляем для совместимости и прямых переходов.
-    elif action == "tz":
-        await state.set_state(SettingsState.timezone)
-        await callback.message.answer(
-            "Сколько у тебя сейчас времени? Напиши в формате HH:MM (я сама посчитаю смещение).\n"
-            "Если хочешь задать вручную — пришли таймзону вроде Europe/Moscow или UTC+3.",
-            reply_markup=_cancel_settings_keyboard(),
-        )
-    elif action == "wake":
-        await state.set_state(SettingsState.wake)
-        await callback.message.answer(
-            "Новый подъём? Формат HH:MM, например 07:30.",
-            reply_markup=_cancel_settings_keyboard(),
-        )
-    elif action == "sleep":
-        await state.set_state(SettingsState.sleep)
-        await callback.message.answer(
-            "Новый отбой? Формат HH:MM, например 23:30.",
-            reply_markup=_cancel_settings_keyboard(),
-        )
-    elif action == "goals":
-        await state.set_state(SettingsState.goals)
-        await callback.message.answer(
-            "Коротко опиши приоритет или цель (одно сообщение).",
-            reply_markup=_cancel_settings_keyboard(),
-        )
-    elif action == "household":
+async def _handle_settings_household(
+    callback: types.CallbackQuery, state: FSMContext, action: str, parts: list[str], db, skip_answer: bool
+) -> bool:
+    if action in {"household", "household_create"}:
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         text, kb = await _render_household_screen(db, user)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
-    elif action == "household_create":
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        text, kb = await _render_household_screen(db, user)
-        await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
-    elif action == "household_regen":
+        if not skip_answer:
+            await callback.answer()
+        return True
+    if action == "household_regen":
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         hid = await repo.get_or_create_household(db, user["id"])
         await repo.regenerate_household_invite_code(db, hid)
         text, kb = await _render_household_screen(db, user)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Обновила код приглашения 🔄")
-        return
-    elif action == "household_toggle" and len(parts) >= 3:
+        return True
+    if action == "household_toggle" and len(parts) >= 3:
         key = parts[2]
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         hid = await repo.get_or_create_household(db, user["id"])
@@ -600,15 +423,15 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         text, kb = await _render_household_screen(db, user)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Сохранено")
-        return
-    elif action == "household_leave":
+        return True
+    if action == "household_leave":
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         await repo.leave_household(db, user["id"])
         text, kb = await _render_household_screen(db, user)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
         await callback.answer("Ты вышел(-а) в свой личный дом.")
-        return
-    elif action == "household_kick_menu":
+        return True
+    if action == "household_kick_menu":
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         hid = await repo.get_or_create_household(db, user["id"])
         members = [m for m in await repo.list_household_members(db, hid) if int(m["id"]) != int(user["id"])]
@@ -616,7 +439,7 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             await callback.answer("В доме сейчас только ты.", show_alert=True)
             text, kb = await _render_household_screen(db, user)
             await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
-            return
+            return True
         kick_rows = [
             [
                 InlineKeyboardButton(
@@ -635,8 +458,8 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             parse_mode="HTML",
         )
         await callback.answer()
-        return
-    elif action == "household_kick_ask" and len(parts) >= 3 and parts[2].isdigit():
+        return True
+    if action == "household_kick_ask" and len(parts) >= 3 and parts[2].isdigit():
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         target_uid = int(parts[2])
         hid = await repo.get_or_create_household(db, user["id"])
@@ -646,7 +469,7 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             await callback.answer("Участник не найден.", show_alert=True)
             text, kb = await _render_household_screen(db, user)
             await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
-            return
+            return True
         t_name = html.escape(str(target.get("name") or f"User {target_uid}"))
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -663,8 +486,8 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
             parse_mode="HTML",
         )
         await callback.answer()
-        return
-    elif action == "household_kick_do" and len(parts) >= 3 and parts[2].isdigit():
+        return True
+    if action == "household_kick_do" and len(parts) >= 3 and parts[2].isdigit():
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         target_uid = int(parts[2])
         res = await repo.remove_household_member(db, user["id"], target_uid)
@@ -679,12 +502,452 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
                         int(target_tg),
                         "🏠 Тебя открепили от общего дома — теперь у тебя свой отдельный дом в HiDL.",
                     )
-                except Exception:
-                    pass
+                except TelegramAPIError as exc:
+                    log_debug(f"[settings] notify removed household member failed: {exc}")
             await callback.answer("Участник убран, код обновлён 🔄")
         text, kb = await _render_household_screen(db, user)
         await safe_edit(callback.message, text, reply_markup=kb, parse_mode="HTML")
+        return True
+    if action == "household_join":
+        await state.set_state(SettingsState.household_join)
+        await callback.message.answer(
+            "Пришли код дома, который дал тебе партнёр. Я попробую подключить тебя к тому же пространству.",
+            reply_markup=_cancel_settings_keyboard(),
+        )
+        if not skip_answer:
+            await callback.answer()
+        return True
+    return False
+
+
+async def _handle_settings_profile_and_gender(
+    callback: types.CallbackQuery, action: str, parts: list[str], db, skip_answer: bool
+) -> bool:
+    if action == "profile":
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        wellness = await repo.get_wellness(db, user["id"])
+        gender = user.get("gender", "neutral")
+        g_label = {
+            "male": "👨 Мужчина",
+            "female": "👩 Женщина",
+            "neutral": "🙂 Не указан",
+        }.get(gender, "🙂 Не указан")
+        diet = (wellness or {}).get("meal_profile", "omnivore")
+        d_label = MEAL_PROFILE_LABELS.get(diet, diet)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"Пол: {g_label}", callback_data="settings:gender")],
+                *([] if user.get("profile_mode", "adult") == "student" else [
+                    [InlineKeyboardButton(text=f"Питание: {d_label}", callback_data="settings:mealprof")]
+                ]),
+                [InlineKeyboardButton(text="Цель/Приоритет", callback_data="settings:goals")],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "👤 <b>Мой профиль</b>\n\n"
+            "Здесь хранится информация о тебе для персонализации бота.",
+            reply_markup=kb,
+        )
+        if not skip_answer:
+            await callback.answer()
+        return True
+    if action == "gender":
+        is_set = len(parts) >= 4 and parts[2] == "set"
+        if is_set and parts[3] in {"male", "female", "neutral"}:
+            user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+            await repo.update_user_gender(db, user["id"], parts[3])
+            await callback.answer("Сохранено")
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        current_gender = user.get("gender", "neutral")
+
+        def g_label(g: str, text: str) -> str:
+            return f"✅ {text}" if current_gender == g else text
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=g_label("female", "👩 Женщина"), callback_data="settings:gender:set:female"),
+                    InlineKeyboardButton(text=g_label("male", "👨 Мужчина"), callback_data="settings:gender:set:male"),
+                ],
+                [
+                    InlineKeyboardButton(text=g_label("neutral", "🙂 Не указывать"), callback_data="settings:gender:set:neutral"),
+                ],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "👤 Выбери пол для персонализации сообщений.\n\n"
+            "Это влияет на окончания слов: «ты поел» / «ты поела».",
+            reply_markup=kb,
+        )
+        if not skip_answer and not is_set:
+            await callback.answer()
+        return True
+    return False
+
+
+def _parse_json_list(raw: object, default: list) -> list:
+    if not raw:
+        return list(default)
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, list) else list(default)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        log_debug(f"[settings] invalid json list {raw!r}: {exc}")
+        return list(default)
+
+
+async def _handle_settings_affirm(
+    callback: types.CallbackQuery, state: FSMContext, action: str, parts: list[str], db, skip_answer: bool
+) -> bool:
+    if action == "affirm_toggle":
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        wellness = await repo.get_wellness(db, user["id"])
+        w = dict(wellness) if wellness else {}
+        cur_mode = str(w.get("affirm_mode") or "off").strip().lower()
+        currently_on = bool(w.get("affirm_enabled", 0)) and cur_mode != "off"
+        if currently_on:
+            await repo.upsert_wellness(db, user["id"], affirm_enabled=0, affirm_mode="off")
+            new_val = 0
+        else:
+            freq = str(w.get("affirm_frequency") or "morning").strip().lower()
+            target_mode = freq if freq in {"morning", "evening", "both"} else "morning"
+            await repo.upsert_wellness(db, user["id"], affirm_enabled=1, affirm_mode=target_mode)
+            new_val = 1
+        await callback.answer("Аффирмации: " + ("вкл" if new_val else "выкл"))
+        await settings_select(
+            callback.model_copy(update={"data": "settings:notify:affirm_menu"}),
+            state,
+            db,
+            skip_answer=True,
+        )
+        return True
+    if action == "affirm_cat" and len(parts) >= 3:
+        cat = parts[2]
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        wellness = await repo.get_wellness(db, user["id"])
+        w = dict(wellness) if wellness else {}
+        categories = _parse_json_list(w.get("affirm_categories"), [])
+        if cat in categories:
+            categories.remove(cat)
+        else:
+            categories.append(cat)
+        await repo.upsert_wellness(db, user["id"], affirm_categories=json.dumps(categories))
+        wellness = await repo.get_wellness(db, user["id"])
+        w = dict(wellness) if wellness else {}
+        affirm_mode_cur = str(w.get("affirm_mode") or "off").strip().lower()
+        affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode_cur != "off"
+        cat_labels = {
+            "motivation": "💪 Мотивация",
+            "calm": "🧘 Спокойствие",
+            "confidence": "🌟 Уверенность",
+            "quotes": "📚 Цитаты",
+        }
+        cat_buttons = [
+            InlineKeyboardButton(
+                text=f"{'☑️' if cat_key in categories else '☐'} {cat_name}",
+                callback_data=f"settings:affirm_cat:{cat_key}",
+            )
+            for cat_key, cat_name in cat_labels.items()
+        ]
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(
+                    text=f"{'✅ Включены' if affirm_enabled else '❌ Выключены'}",
+                    callback_data="settings:affirm_toggle",
+                )],
+                cat_buttons[:2],
+                cat_buttons[2:],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notifications")],
+            ]
+        )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except TelegramAPIError as exc:
+            log_debug(f"[settings] affirm_cat markup update skipped: {exc}")
+        await callback.answer(f"{cat}: {'добавлено' if cat in categories else 'убрано'}")
+        return True
+    if action == "affirm" and len(parts) >= 4 and parts[2] == "set_sched":
+        mode = parts[3]
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        if mode == "custom":
+            await state.set_state(SettingsState.affirm_custom_time)
+            await callback.message.answer(
+                "⚙️ Настройка времени\n\n"
+                "Напиши часы, в которые хочешь получать аффирмации (от 0 до 23), через запятую или пробел.\n"
+                "Например: <code>9 14 20</code> или <code>10</code>.",
+                reply_markup=_cancel_settings_keyboard(),
+            )
+            if not skip_answer:
+                await callback.answer()
+            return True
+        presets = {"morning": [9], "evening": [21], "both": [9, 21], "allday": [9, 13, 17, 21]}
+        new_hours = presets.get(mode, [9])
+        await repo.upsert_wellness(db, user["id"], affirm_hours=json.dumps(new_hours), affirm_frequency=mode)
+        await settings_select(
+            callback.model_copy(update={"data": "settings:notify:affirm_menu"}),
+            state,
+            db,
+            skip_answer=skip_answer,
+        )
+        return True
+    return False
+
+
+async def _handle_settings_notifications(
+    callback: types.CallbackQuery, action: str, parts: list[str], db, skip_answer: bool
+) -> bool:
+    if action == "notifications":
+        await _render_notifications_menu(callback, db)
+        if not skip_answer:
+            await callback.answer()
+        return True
+    if action == "quiet":
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        new_val = 0 if user.get("quiet_mode", 0) else 1
+        await repo.set_quiet_mode(db, user["id"], new_val)
+        await callback.answer("Тихий режим: " + ("вкл" if new_val else "выкл"))
+        await _render_notifications_menu(callback, db)
+        return True
+    if action != "notify" or len(parts) < 3:
+        return False
+
+    notify_type = parts[2]
+    user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+    wellness = await repo.get_wellness(db, user["id"])
+    w = dict(wellness) if wellness else {}
+
+    if notify_type == "meal":
+        new_val = 0 if w.get("meal_enabled", 1) else 1
+        await repo.upsert_wellness(db, user["id"], meal_enabled=new_val)
+        await callback.answer("Еда: " + ("вкл" if new_val else "выкл"))
+        await _render_notifications_menu(callback, db)
+        return True
+    if notify_type == "water":
+        new_val = 0 if w.get("water_enabled", 0) else 1
+        await repo.upsert_wellness(db, user["id"], water_enabled=new_val)
+        await callback.answer("Вода: " + ("вкл" if new_val else "выкл"))
+        await _render_notifications_menu(callback, db)
+        return True
+    if notify_type == "pulse":
+        new_val = not bool(user.get("pulse_enabled", 1))
+        await repo.update_user_pulse_flags(db, int(user["id"]), pulse_enabled=new_val)
+        await callback.answer("Пульс и чек-ины: " + ("вкл" if new_val else "выкл"))
+        await _render_notifications_menu(callback, db)
+        return True
+    if notify_type == "pause_toggle":
+        today_local = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
+        pause_until = str(user.get("pause_until") or "").strip()
+        if pause_until and today_local <= pause_until:
+            await repo.clear_user_pause(db, user["id"])
+            await callback.answer("Пауза снята ▶️")
+        else:
+            await repo.set_user_pause(db, user["id"], today_local)
+            await callback.answer("Пауза на сегодня включена 🧘")
+        await _render_notifications_menu(callback, db)
+        return True
+    if notify_type == "affirm_menu":
+        affirm_mode = str(w.get("affirm_mode") or "off").strip().lower()
+        affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode != "off"
+        affirm_hours = sorted(_parse_json_list(w.get("affirm_hours"), [9]))
+        presets = {"morning": [9], "evening": [21], "both": [9, 21], "allday": [9, 13, 17, 21]}
+        active_mode = next((m for m, hrs in presets.items() if affirm_hours == sorted(hrs)), "custom")
+
+        def btn(label: str, mode: str) -> InlineKeyboardButton:
+            check = "✅ " if active_mode == mode else ""
+            return InlineKeyboardButton(text=f"{check}{label}", callback_data=f"settings:affirm:set_sched:{mode}")
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(
+                    text=f"{'✅ Аффирмации включены' if affirm_enabled else '❌ Аффирмации выключены'}",
+                    callback_data="settings:affirm_toggle",
+                )],
+                [btn("🌤️ Утром (09:00)", "morning")],
+                [btn("🌙 Вечером (21:00)", "evening")],
+                [btn("🌗 Утро и Вечер", "both")],
+                [btn("⚡ Весь день (4 раза)", "allday")],
+                [btn("⚙️ Своё время...", "custom")],
+                [InlineKeyboardButton(text="📝 Категории фраз", callback_data="settings:notify:affirm_cat_menu")],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notifications")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "🌟 Аффирмации\n\n"
+            "Выбери, как часто ты хочешь получать поддержку:",
+            reply_markup=kb,
+        )
+        if not skip_answer:
+            await callback.answer()
+        return True
+    if notify_type == "affirm_cat_menu":
+        categories = _parse_json_list(w.get("affirm_categories"), ["motivation", "calm"])
+        cat_labels = {
+            "motivation": "💪 Мотивация",
+            "calm": "🧘 Спокойствие",
+            "confidence": "🌟 Уверенность",
+            "quotes": "📚 Цитаты",
+        }
+        cat_buttons = [
+            InlineKeyboardButton(
+                text=f"{'☑️' if cat_key in categories else '☐'} {cat_name}",
+                callback_data=f"settings:affirm_cat:{cat_key}",
+            )
+            for cat_key, cat_name in cat_labels.items()
+        ]
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                cat_buttons[:2],
+                cat_buttons[2:],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notify:affirm_menu")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "📝 Категории аффирмаций\n\n"
+            "Отметь темы, которые тебе интересны:",
+            reply_markup=kb,
+        )
+        if not skip_answer:
+            await callback.answer()
+        return True
+    if not skip_answer:
+        await callback.answer()
+    return True
+
+
+@router.callback_query(
+    lambda c: c.data
+    and c.data.startswith("settings:")
+    and not c.data.startswith("settings:mealprof:set:")
+    and not c.data.startswith("settings:meal_profile:")
+    and not c.data.startswith("settings:affirm:set:")
+    and not c.data.startswith("settings:tone:")
+    and c.data != "settings:tone_menu"
+)
+async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, skip_answer: bool = False) -> None:
+    parts = callback.data.split(":")
+    if len(parts) < 2:
+        await callback.answer()
         return
+    action = parts[1]
+    await state.clear()
+    if await _handle_settings_modules(callback, action, parts, db, skip_answer):
+        return
+    if await _handle_settings_household(callback, state, action, parts, db, skip_answer):
+        return
+    if await _handle_settings_profile_and_gender(callback, action, parts, db, skip_answer):
+        return
+    if await _handle_settings_notifications(callback, action, parts, db, skip_answer):
+        return
+    if await _handle_settings_affirm(callback, state, action, parts, db, skip_answer):
+        return
+    if action == "profile_mode" and len(parts) == 3 and parts[2] in {"adult", "student"}:
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        await repo.update_user_profile_mode(db, user["id"], parts[2])
+        user = dict(await repo.get_user(db, user["id"]))
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+        await callback.message.answer("Профиль обновлён.", reply_markup=main_menu_keyboard(user))
+        await callback.answer("Готово")
+        return
+    if action == "main":
+        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+    elif action == "karma_toggle":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        nxt = not is_karma_enabled(user)
+        await repo.update_user_karma_enabled(db, int(user["id"]), nxt)
+        user = dict(await repo.get_user(db, int(user["id"])))
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+        await callback.answer("🎮 Карма включена" if nxt else "🌿 Карма и строгий тон выключены")
+        return
+    elif action == "weekly_digest_toggle":
+        user = dict(await ensure_user(db, callback.from_user.id, callback.from_user.full_name))
+        cur = int(user.get("weekly_digest_enabled", 1) if user.get("weekly_digest_enabled") is not None else 1) != 0
+        nxt = not cur
+        await repo.update_user_weekly_digest_enabled(db, int(user["id"]), nxt)
+        user = dict(await repo.get_user(db, int(user["id"])))
+        await safe_edit(callback.message, _settings_main_text(user), reply_markup=settings_keyboard(user))
+        await callback.answer("📊 Воскресные итоги включены" if nxt else "🔕 Воскресные итоги выключены")
+        return
+    elif action == "time_menu":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Часовой пояс", callback_data="settings:tz")],
+                [
+                    InlineKeyboardButton(text="Подъём", callback_data="settings:wake"),
+                    InlineKeyboardButton(text="Отбой", callback_data="settings:sleep"),
+                ],
+                [
+                    InlineKeyboardButton(text="Время: утро", callback_data="settings:rt:morning"),
+                    InlineKeyboardButton(text="Время: день", callback_data="settings:rt:day"),
+                    InlineKeyboardButton(text="Время: вечер", callback_data="settings:rt:evening"),
+                ],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "Время и режим дня:\n"
+            "• Часовой пояс — для правильных дат и времени.\n"
+            "• Подъём/Отбой — для планов и щадящего режима.\n"
+            "• Время рутин — во сколько приходят Утро/День/Вечер.",
+            reply_markup=kb,
+        )
+    elif action == "routines_menu":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Шаги утро/день/вечер", callback_data="settings:rsteps")],
+                [
+                    InlineKeyboardButton(text="Время: утро", callback_data="settings:rt:morning"),
+                    InlineKeyboardButton(text="Время: день", callback_data="settings:rt:day"),
+                    InlineKeyboardButton(text="Время: вечер", callback_data="settings:rt:evening"),
+                ],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:main")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "Рутины:\n"
+            "Можно настроить шаги и время для утренней, дневной и вечерней рутин.",
+            reply_markup=kb,
+        )
+    elif action == "rsteps":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="Утро", callback_data="rstep:routine:morning"),
+                    InlineKeyboardButton(text="День", callback_data="rstep:routine:day"),
+                    InlineKeyboardButton(text="Вечер", callback_data="rstep:routine:evening"),
+                ],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:routines_menu")],
+            ]
+        )
+        await safe_edit(
+            callback.message,
+            "Выбери рутину, чтобы включить/выключить шаги, переименовать или добавить новые.",
+            reply_markup=kb,
+        )
+    elif action == "tz":
+        await state.set_state(SettingsState.timezone)
+        await callback.message.answer(
+            "Сколько у тебя сейчас времени? Напиши в формате HH:MM (я сама посчитаю смещение).\n"
+            "Если хочешь задать вручную — пришли таймзону вроде Europe/Moscow или UTC+3.",
+            reply_markup=_cancel_settings_keyboard(),
+        )
+    elif action == "wake":
+        await state.set_state(SettingsState.wake)
+        await callback.message.answer("Новый подъём? Формат HH:MM, например 07:30.", reply_markup=_cancel_settings_keyboard())
+    elif action == "sleep":
+        await state.set_state(SettingsState.sleep)
+        await callback.message.answer("Новый отбой? Формат HH:MM, например 23:30.", reply_markup=_cancel_settings_keyboard())
+    elif action == "goals":
+        await state.set_state(SettingsState.goals)
+        await callback.message.answer("Коротко опиши приоритет или цель (одно сообщение).", reply_markup=_cancel_settings_keyboard())
     elif action == "delete_account":
         await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
         kb = InlineKeyboardMarkup(
@@ -720,60 +983,6 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         )
         await callback.answer("Данные удалены")
         return
-    elif action == "household_join":
-        await state.set_state(SettingsState.household_join)
-        await callback.message.answer(
-            "Пришли код дома, который дал тебе партнёр. Я попробую подключить тебя к тому же пространству.",
-            reply_markup=_cancel_settings_keyboard(),
-        )
-
-    # --- Выбор пола ---
-    elif action == "gender":
-        # Если это установка пола
-        if len(parts) >= 4 and parts[2] == "set":
-            gender = parts[3]
-            if gender in {"male", "female", "neutral"}:
-                user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-                await repo.update_user_gender(db, user["id"], gender)
-                await callback.answer("Сохранено")
-        
-        # Отображение меню (обновленного или первичного)
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        current_gender = user.get("gender", "neutral")
-        
-        def g_label(g: str, text: str) -> str:
-            return f"✅ {text}" if current_gender == g else text
-            
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=g_label("female", "👩 Женщина"), callback_data="settings:gender:set:female"),
-                    InlineKeyboardButton(text=g_label("male", "👨 Мужчина"), callback_data="settings:gender:set:male"),
-                ],
-                [
-                    InlineKeyboardButton(text=g_label("neutral", "🙂 Не указывать"), callback_data="settings:gender:set:neutral"),
-                ],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile")],
-            ]
-        )
-        
-        try:
-            await callback.message.edit_text(
-                "👤 Выбери пол для персонализации сообщений.\n\n"
-                "Это влияет на окончания слов: «ты поел» / «ты поела».",
-                reply_markup=kb
-            )
-        except:
-            # Если текст не изменился (пользователь нажал на тот же пол), aiogram может кинуть ошибку
-            pass
-            
-        if not skip_answer and not (len(parts) >= 4 and parts[2] == "set"):
-            # Если мы просто открыли меню, answer нужен, чтобы убрать часики
-            await callback.answer()
-        return
-    # --- Уведомления ---
-    elif action == "notifications":
-        await _render_notifications_menu(callback, db)
     elif action == "sleep_mode":
         from handlers import sleep_mode as sleep_handler
 
@@ -786,278 +995,6 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
         )
         if not skip_answer:
             await callback.answer()
-        return
-    elif action == "quiet":
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        current = user.get("quiet_mode", 0)
-        new_val = 0 if current else 1
-        await repo.set_quiet_mode(db, user["id"], new_val)
-        await callback.answer("Тихий режим: " + ("вкл" if new_val else "выкл"))
-        await _render_notifications_menu(callback, db)
-        return
-    elif action == "affirm_cat_menu":
-        await settings_select(
-            callback.model_copy(update={"data": "settings:notify:affirm_cat_menu"}),
-            state,
-            db,
-            skip_answer=skip_answer,
-        )
-        return
-    elif action == "notify" and len(parts) >= 3:
-        notify_type = parts[2]
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        wellness = await repo.get_wellness(db, user["id"])
-        w = dict(wellness) if wellness else {}
-
-        if notify_type == "meal":
-            new_val = 0 if w.get("meal_enabled", 1) else 1
-            await repo.upsert_wellness(db, user["id"], meal_enabled=new_val)
-            await callback.answer("Еда: " + ("вкл" if new_val else "выкл"))
-        elif notify_type == "water":
-            new_val = 0 if w.get("water_enabled", 0) else 1
-            await repo.upsert_wellness(db, user["id"], water_enabled=new_val)
-            await callback.answer("Вода: " + ("вкл" if new_val else "выкл"))
-        elif notify_type == "pulse":
-            new_val = not bool(user.get("pulse_enabled", 1))
-            await repo.update_user_pulse_flags(db, int(user["id"]), pulse_enabled=new_val)
-            await callback.answer("Пульс и чек-ины: " + ("вкл" if new_val else "выкл"))
-        elif notify_type == "pause_toggle":
-            today_local = local_date_str(utc_now(), str(user.get("timezone") or "UTC"))
-            pause_until = str(user.get("pause_until") or "").strip()
-            if pause_until and today_local <= pause_until:
-                await repo.clear_user_pause(db, user["id"])
-                await callback.answer("Пауза снята ▶️")
-            else:
-                await repo.set_user_pause(db, user["id"], today_local)
-                await callback.answer("Пауза на сегодня включена 🧘")
-        elif notify_type == "affirm_menu":
-            affirm_mode = str(w.get("affirm_mode") or "off").strip().lower()
-            affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode != "off"
-            affirm_hours_raw = w.get("affirm_hours", "[9]")
-            try:
-                import json
-                affirm_hours = json.loads(affirm_hours_raw) if affirm_hours_raw else [9]
-            except:
-                affirm_hours = [9]
-            affirm_hours.sort()
-            
-            # Helper to check active preset
-            def is_preset(target):
-                return affirm_hours == sorted(target)
-                
-            presets = {
-                "morning": [9],
-                "evening": [21],
-                "both": [9, 21],
-                "allday": [9, 13, 17, 21]
-            }
-            
-            # Find active mode
-            active_mode = "custom"
-            for mode, hours in presets.items():
-                if is_preset(hours):
-                    active_mode = mode
-                    break
-            
-            def btn(label, mode):
-                check = "✅ " if active_mode == mode else ""
-                return InlineKeyboardButton(text=f"{check}{label}", callback_data=f"settings:affirm:set_sched:{mode}")
-
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(
-                        text=f"{'✅ Аффирмации включены' if affirm_enabled else '❌ Аффирмации выключены'}",
-                        callback_data="settings:affirm_toggle"
-                    )],
-                    [InlineKeyboardButton(text="--- Частота отправки: ---", callback_data="settings:ignore")],
-                    [btn("🌤️ Утром (09:00)", "morning")],
-                    [btn("🌙 Вечером (21:00)", "evening")],
-                    [btn("🌗 Утро и Вечер", "both")],
-                    [btn("⚡ Весь день (4 раза)", "allday")],
-                    [btn("⚙️ Своё время...", "custom")],
-                    [InlineKeyboardButton(text="--- Настройки: ---", callback_data="settings:ignore")],
-                    [InlineKeyboardButton(text="📝 Категории фраз", callback_data="settings:notify:affirm_cat_menu")],
-                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notifications")],
-                ]
-            )
-            
-            await safe_edit(
-                callback.message,
-                "🌟 Аффирмации\n\n"
-                "Выбери, как часто ты хочешь получать поддержку:",
-                reply_markup=kb,
-            )
-            if not skip_answer:
-                await callback.answer()
-            return
-        elif notify_type == "affirm_cat_menu":
-            # Show category picker (logic moved from affirm_menu)
-            affirm_enabled = w.get("affirm_enabled", 0)
-            categories_raw = w.get("affirm_categories", '["motivation","calm"]')
-            try:
-                import json
-                categories = json.loads(categories_raw) if categories_raw else []
-            except:
-                categories = ["motivation", "calm"]
-            
-            cat_labels = {
-                "motivation": "💪 Мотивация",
-                "calm": "🧘 Спокойствие", 
-                "confidence": "🌟 Уверенность",
-                "quotes": "📚 Цитаты"
-            }
-            
-            cat_buttons = []
-            for cat_key, cat_name in cat_labels.items():
-                check = "☑️" if cat_key in categories else "☐"
-                cat_buttons.append(
-                    InlineKeyboardButton(
-                        text=f"{check} {cat_name}",
-                        callback_data=f"settings:affirm_cat:{cat_key}"
-                    )
-                )
-            
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    cat_buttons[:2],
-                    cat_buttons[2:],
-                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notify:affirm_menu")],
-                ]
-            )
-            await safe_edit(
-                callback.message,
-                "📝 Категории аффирмаций\n\n"
-                "Отметь темы, которые тебе интересны:",
-                reply_markup=kb,
-            )
-            if not skip_answer:
-                await callback.answer()
-            return
-        else:
-            if not skip_answer:
-                await callback.answer()
-            return
-
-        # Обновляем меню уведомлений
-        await _render_notifications_menu(callback, db)
-        return
-    elif action == "affirm_toggle":
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        wellness = await repo.get_wellness(db, user["id"])
-        w = dict(wellness) if wellness else {}
-        cur_mode = str(w.get("affirm_mode") or "off").strip().lower()
-        currently_on = bool(w.get("affirm_enabled", 0)) and cur_mode != "off"
-        if currently_on:
-            await repo.upsert_wellness(db, user["id"], affirm_enabled=0, affirm_mode="off")
-            new_val = 0
-        else:
-            freq = str(w.get("affirm_frequency") or "morning").strip().lower()
-            target_mode = freq if freq in {"morning", "evening", "both"} else "morning"
-            await repo.upsert_wellness(db, user["id"], affirm_enabled=1, affirm_mode=target_mode)
-            new_val = 1
-        await callback.answer("Аффирмации: " + ("вкл" if new_val else "выкл"))
-        await settings_select(
-            callback.model_copy(update={"data": "settings:notify:affirm_menu"}),
-            state,
-            db,
-            skip_answer=True,
-        )
-        return
-    elif action == "affirm_cat" and len(parts) >= 3:
-        cat = parts[2]
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        wellness = await repo.get_wellness(db, user["id"])
-        w = dict(wellness) if wellness else {}
-        
-        categories_raw = w.get("affirm_categories", '["motivation","calm"]')
-        try:
-            import json
-            categories = json.loads(categories_raw) if categories_raw else []
-        except:
-            categories = ["motivation", "calm"]
-        
-        # Toggle category
-        if cat in categories:
-            categories.remove(cat)
-        else:
-            categories.append(cat)
-        
-        import json
-        await repo.upsert_wellness(db, user["id"], affirm_categories=json.dumps(categories))
-        
-        # Обновляем клавиатуру с новыми галочками
-        wellness = await repo.get_wellness(db, user["id"])
-        w = dict(wellness) if wellness else {}
-        affirm_mode_cur = str(w.get("affirm_mode") or "off").strip().lower()
-        affirm_enabled = bool(w.get("affirm_enabled", 0)) and affirm_mode_cur != "off"
-        
-        cat_labels = {
-            "motivation": "💪 Мотивация",
-            "calm": "🧘 Спокойствие", 
-            "confidence": "🌟 Уверенность",
-            "quotes": "📚 Цитаты"
-        }
-        
-        cat_buttons = []
-        for cat_key, cat_name in cat_labels.items():
-            check = "☑️" if cat_key in categories else "☐"
-            cat_buttons.append(
-                InlineKeyboardButton(
-                    text=f"{check} {cat_name}",
-                    callback_data=f"settings:affirm_cat:{cat_key}"
-                )
-            )
-        
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(
-                    text=f"{'✅ Включены' if affirm_enabled else '❌ Выключены'}",
-                    callback_data="settings:affirm_toggle"
-                )],
-                cat_buttons[:2],  # Мотивация, Спокойствие
-                cat_buttons[2:],  # Уверенность, Цитаты
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:notifications")],
-            ]
-        )
-        
-        try:
-            await callback.message.edit_reply_markup(reply_markup=kb)
-        except:
-            pass
-        
-        await callback.answer(f"{cat}: {'добавлено' if cat in categories else 'убрано'}")
-        return
-
-    elif action == "affirm" and len(parts) >= 4 and parts[2] == "set_sched":
-        mode = parts[3]
-        user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
-        
-        if mode == "custom":
-            await state.set_state(SettingsState.affirm_custom_time)
-            await callback.message.answer(
-                "⚙️ Настройка времени\n\n"
-                "Напиши часы, в которые хочешь получать аффирмации (от 0 до 23), через запятую или пробел.\n"
-                "Например: <code>9 14 20</code> или <code>10</code>.",
-                reply_markup=_cancel_settings_keyboard(),
-            )
-            if not skip_answer:
-                await callback.answer()
-            return
-            
-        presets = {
-            "morning": [9],
-            "evening": [21],
-            "both": [9, 21],
-            "allday": [9, 13, 17, 21]
-        }
-        
-        new_hours = presets.get(mode, [9])
-        import json
-        await repo.upsert_wellness(db, user["id"], affirm_hours=json.dumps(new_hours), affirm_frequency=mode)
-        
-        # Refresh menu to show checkmark
-        new_cb = callback.model_copy(update={"data": "settings:notify:affirm_menu"})
-        await settings_select(new_cb, state, db, skip_answer=skip_answer)
         return
     elif action == "expiry":
         user = await ensure_user(db, callback.from_user.id, callback.from_user.full_name)
@@ -1078,7 +1015,7 @@ async def settings_select(callback: types.CallbackQuery, state: FSMContext, db, 
                     InlineKeyboardButton(text="Вегетарианец", callback_data="settings:mealprof:set:vegetarian"),
                     InlineKeyboardButton(text="Веган", callback_data="settings:mealprof:set:vegan"),
                 ],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile")]
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="settings:profile")],
             ]
         )
         await safe_edit(callback.message, "Выбери профиль питания:", reply_markup=kb)
@@ -1223,8 +1160,8 @@ async def settings_timezone(message: types.Message, state: FSMContext, db) -> No
                 if mins:
                     computed_tz += f":{mins:02d}"
                 tz = computed_tz
-            except Exception:
-                pass
+            except (ValueError, TypeError) as exc:
+                log_debug(f"[settings] timezone hhmm parse skipped: {exc}")
         if not computed_tz:
             await message.answer(
                 texts.error(
@@ -1307,7 +1244,7 @@ async def settings_expiry(message: types.Message, state: FSMContext, db) -> None
         days = int(raw)
         if days < 1 or days > 30:
             raise ValueError
-    except Exception:
+    except ValueError:
         await message.answer(
             texts.error("нужно целое число дней от 1 до 30, например 3 или 5."),
             reply_markup=_cancel_settings_keyboard(),
@@ -1414,7 +1351,6 @@ async def settings_affirm_custom_time(message: types.Message, state: FSMContext,
         return
 
     user = await ensure_user(db, message.from_user.id, message.from_user.full_name)
-    import json
     await repo.upsert_wellness(db, user["id"], affirm_hours=json.dumps(hours), affirm_frequency="custom")
 
     await state.clear()

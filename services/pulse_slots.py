@@ -6,7 +6,7 @@ import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils.profile import get_disabled_pulse_slots, is_student_mode
-from utils.time import local_date_str, parse_hhmm, tzinfo_from_string
+from utils.time import hhmm_to_min, local_date_str, min_to_hhmm, naive_utc, parse_hhmm, tzinfo_from_string
 
 
 def _hub():
@@ -16,11 +16,7 @@ def _hub():
 
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
-    if dt is None:
-        return _hub().utc_now()
-    if dt.tzinfo is not None:
-        return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return dt
+    return naive_utc(dt if dt is not None else _hub().utc_now())
 
 
 def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime.datetime]:
@@ -41,15 +37,11 @@ def _normalize_hhmm(raw: Optional[str], fallback: str) -> str:
 
 
 def _hhmm_to_min(hhmm: str) -> int:
-    parsed = parse_hhmm(str(hhmm or "").strip())
-    if parsed is None:
-        return 8 * 60
-    return parsed.hour * 60 + parsed.minute
+    res = hhmm_to_min(hhmm, fallback=8 * 60)
+    return 8 * 60 if res is None else res
 
 
-def _min_to_hhmm(minutes: int) -> str:
-    m = int(minutes) % (24 * 60)
-    return f"{m // 60:02d}:{m % 60:02d}"
+_min_to_hhmm = min_to_hhmm
 
 
 def _local_minutes_to_utc(

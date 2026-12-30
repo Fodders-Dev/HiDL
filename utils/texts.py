@@ -1,3 +1,44 @@
+import json
+from typing import Any
+
+_RU_ENDINGS = (
+    "иями", "ями", "ами", "ого", "ему", "ыми", "ими", "ться", "тся",
+    "ее", "ие", "ые", "ое", "ей", "ой", "ий", "ый",
+    "ам", "ям", "ах", "ях", "ом", "ем", "ым", "им",
+    "ую", "юю", "ая", "яя", "ою", "ею",
+    "ть", "ти", "ов", "ев", "ия", "ья", "ье",
+    "ла", "ло", "ли",
+    "а", "я", "у", "ю", "е", "о", "ы", "и", "ь", "й",
+)
+
+
+def ru_stem(word: str) -> str:
+    """Упрощённый стеммер для русских слов (оставляет не менее 3 символов)."""
+    w = (word or "").strip().casefold().replace("ё", "е")
+    if len(w) < 4:
+        return w
+    for end in _RU_ENDINGS:
+        if w.endswith(end) and len(w) - len(end) >= 3:
+            return w[: -len(end)]
+    return w
+
+
+def safe_json_dict(raw: Any) -> dict[str, Any]:
+    """Безопасно распарсить JSON-строку или вернуть dict копию (иначе {})."""
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    stripped = raw.strip()
+    if not stripped:
+        return {}
+    try:
+        parsed = json.loads(stripped)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def ack(text: str) -> str:
     """Мягкое подтверждение действия."""
     return f"Готово: {text}"

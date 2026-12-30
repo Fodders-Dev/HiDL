@@ -12,6 +12,29 @@ def utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
+    """Normalize any datetime (or now) to a naive UTC datetime."""
+    if dt is None:
+        return utc_now()
+    if dt.tzinfo is not None:
+        return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def hhmm_to_min(hhmm: str, fallback: Optional[int] = 0) -> Optional[int]:
+    """Convert HH:MM string to minutes since midnight (or fallback on invalid input)."""
+    t = parse_hhmm(str(hhmm or "").strip())
+    if t is None:
+        return fallback
+    return t.hour * 60 + t.minute
+
+
+def min_to_hhmm(total_min: int) -> str:
+    """Convert minutes since midnight (mod 1440) to HH:MM string."""
+    m = int(total_min) % (24 * 60)
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
 def parse_hhmm(value: str) -> Optional[datetime.time]:
     """Parse time string HH:MM."""
     try:

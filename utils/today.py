@@ -12,6 +12,7 @@ from utils.formatting import format_money
 from utils.rows import row_to_dict, rows_to_dicts
 from utils.texts import gentle_streak
 from utils.affirmations import random_affirmation_text
+from utils.logger import log_debug
 from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
 
 
@@ -66,7 +67,7 @@ async def _collect_today_state(
     if last_activity:
         try:
             days_away = (today_date - datetime.date.fromisoformat(last_activity)).days
-        except Exception:
+        except ValueError:
             days_away = 0
     show_fresh_start = (
         (not student)
@@ -155,7 +156,7 @@ async def _collect_today_state(
                 try:
                     if datetime.date.fromisoformat(nd[:10]) <= due_cutoff:
                         reg_due.append(r)
-                except Exception:
+                except ValueError:
                     pass
             if r.get("last_done_date") == local_date:
                 reg_done_today.append(r)
@@ -175,7 +176,7 @@ async def _collect_today_state(
                 due_dt = datetime.date.fromisoformat(next_due)
                 if (today_date - due_dt).days <= 7:
                     due_label = f"до {format_date_display(next_due)}"
-            except Exception:
+            except ValueError:
                 due_label = f"до {format_date_display(next_due)}"
         regular_lines.append(f"{icon} {r.get('title')} — {due_label}")
     if reg_done_today:
@@ -191,7 +192,7 @@ async def _collect_today_state(
     if reg_done_str:
         try:
             reg_done_stale = (today_date - datetime.date.fromisoformat(reg_done_str)).days > 14
-        except Exception:
+        except ValueError:
             reg_done_stale = True
     if mod_home and not student and len(reg_due) >= 4 and reg_done_stale and not reg_done_today:
         all_old_due = True
@@ -203,7 +204,7 @@ async def _collect_today_state(
                 if (today_date - datetime.date.fromisoformat(nd_s)).days <= 7:
                     all_old_due = False
                     break
-            except Exception:
+            except ValueError:
                 all_old_due = False
                 break
         if all_old_due:
@@ -240,7 +241,7 @@ async def _collect_today_state(
                 try:
                     if (today_date - datetime.date.fromisoformat(pantry_d_str)).days > 7:
                         expired_pantry_d = []
-                except Exception:
+                except ValueError:
                     pass
         else:
             soon_pantry_d, expired_pantry_d = [], []
@@ -250,7 +251,8 @@ async def _collect_today_state(
     if meds_total and mod_wellness and not student:
         try:
             meds_logs = [dict(l) for l in await repo.list_med_logs_for_date(db, uid, local_date)]
-        except Exception:
+        except Exception as exc:
+            log_debug(f"[today] list_med_logs_for_date failed user={uid}: {exc}")
             meds_logs = []
 
     pts_summary = await repo.points_summary(db, uid, local_date)
@@ -280,7 +282,7 @@ async def _collect_today_state(
         if meals_d_str:
             try:
                 meals_stale = (today_date - datetime.date.fromisoformat(meals_d_str)).days > 7
-            except Exception:
+            except ValueError:
                 meals_stale = False
         has_explicit_kcal_goal = (
             bool((user.get("weight_goal") or "").strip())
@@ -292,7 +294,8 @@ async def _collect_today_state(
             kbju_advice = None
     try:
         agent_blocks_today = await repo.list_agent_blocks(db, uid, local_date)
-    except Exception:
+    except Exception as exc:
+        log_debug(f"[today] list_agent_blocks failed user={uid}: {exc}")
         agent_blocks_today = []
     stale_tasks = await antiparalysis_service.find_stale_tasks(db, uid, min_age_days=5, now_utc=now_utc)
     recent_stale = [s for s in stale_tasks if int(s.get("age_days") or 0) <= 14]
@@ -493,7 +496,7 @@ def _format_today_summary_lines(state: Dict[str, Any]) -> List[str]:
         local_time = format_time_local(now_utc, user["timezone"])
         try:
             hour = int(local_time.split(":")[0])
-        except Exception:
+        except (ValueError, IndexError):
             hour = 12
         show = False
         if affirm_mode in {"morning", "both"} and hour < 12:
@@ -686,7 +689,7 @@ def _build_today_inline_keyboard(state: Dict[str, Any]) -> types.InlineKeyboardM
         try:
             if datetime.date.fromisoformat(str(state.get("local_date") or "")).weekday() == 6:
                 opt_btns.append(types.InlineKeyboardButton(text="📊 Итоги недели", callback_data="stats:week"))
-        except Exception:
+        except ValueError:
             pass
         opt_btns.append(types.InlineKeyboardButton(text="🗜 Коротко", callback_data="today:view:compact"))
         for i in range(0, len(opt_btns), 2):

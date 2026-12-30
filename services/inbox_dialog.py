@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 from typing import Any, Optional
 
+from utils.time import naive_utc
+
 _DIALOG_TTL_SEC = 24 * 3600
 _DIALOG_MAX_TURNS = 12
 _DIALOG_HISTORY: dict[int, list[dict[str, Any]]] = {}
@@ -32,10 +34,7 @@ def _normalize_utc(dt: Optional[datetime.datetime]) -> datetime.datetime:
 
 
 def _naive_utc(dt: Optional[datetime.datetime] = None) -> datetime.datetime:
-    cur = dt or _hub().utc_now()
-    if cur.tzinfo is not None:
-        return cur.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return cur
+    return naive_utc(dt if dt is not None else _hub().utc_now())
 
 
 def _get_recent_context(

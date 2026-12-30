@@ -306,6 +306,13 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
   - `services/ea_agent_service.py` (`1 534 → 1 057`) → `ea_agent_schemas.py` (564; + `_record_ea_action` / `_mark_action_executed`).
 - **Shutdown (`main.py`):** per-step тайминги, ограниченный `shutdown_asyncgens(timeout=2.0)` и безусловный `os._exit(0)` после flush/shutdown логов при `exit_on_lingering=True` (устраняет зависание `stop-sigterm` после `HiDL shutdown complete.`).
 
+## Гигиена ошибок, границы SQL и консолидация утилит (Спринт 34)
+
+- **Raw SQL → `db/repos/*`:** добавлены `db/repos/desk_repo.py` (32 функции ← `services/desk_service.py`, 41 `.execute(`), `db/repos/analytics_repo.py` (4 функции ← `services/analytics_service.py`, 4 `.execute(`) и расширен `db/repos/mcp_auth_repo.py` (+8 функций ← `mcp_server/oauth.py`, 10 `.execute(`). В сервисах/OAuth осталось `0` `.execute(`, паритет `db/repositories.py` = 100%.
+- **Чистые исключения и декомпозиция `settings_select`:** удалён `debug_aiogram.py` и мёртвый toggle `legacy_pings_enabled` в `handlers/pulse.py`; в `handlers/settings.py` (0 bare `except:`, 0 raw `.edit_text()`) `settings_select` разбит на 5 `_handle_settings_*` хелперов; очищены широкие/немые `except:` в `handlers/custom_reminders.py`, `utils/today.py`, `services/inbox_meal_stt.py` и `llm_client.py`.
+- **Канонические утилиты и `llm_client.py`:** `utils/time.py` (`naive_utc`, `hhmm_to_min`, `min_to_hhmm`), `utils/texts.py` (`ru_stem`, `safe_json_dict`); `llm_client.py` (`1 105 → 983L`) использует единый `_post_chat_completion_with_retry`. В `tests/test_sprint33_monolith_decomposition.py` 90 холодных сабпроцессов забатчены в 11.
+
+
 ## Полная декомпозиция оставшихся 11 монолитов (Спринт 33)
 
 Все 11 оставшихся крупных файлов разложены за один проход в 55 новых cohesive sibling-модулей со 100% реэкспортом публичных и `_`-приватных символов через исходные фасады (0 удалённых `.py`, 0 `.utcnow()`, динамический `_hub()` lookup для сохранения совместимости с `unittest.mock.patch`):

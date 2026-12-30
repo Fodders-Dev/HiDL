@@ -14,6 +14,7 @@ from services.calendar_gcal import (
     _OAUTH_EXCHANGER,
 )
 from services.calendar_ics import _naive_utc
+from utils.texts import ru_stem
 from utils.time import local_date_str, parse_hhmm, tzinfo_from_string
 
 
@@ -192,7 +193,7 @@ def _matches_event_query(row: Dict[str, Any], query: str) -> bool:
     tokens = [t for t in tokens if len(t) >= 2]
     if not tokens:
         return True
-    return all((hub.repo._ru_stem(t) or t) in hay for t in tokens)  # noqa: SLF001
+    return all((ru_stem(t) or t) in hay for t in tokens)
 
 
 async def search_events(

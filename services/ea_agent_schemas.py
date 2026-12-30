@@ -10,6 +10,7 @@ import json
 import re
 from typing import Any, Optional, Sequence
 
+from utils.texts import safe_json_dict
 from utils.time import format_date_display, tzinfo_from_string
 from utils.tone import tone_label
 
@@ -458,17 +459,7 @@ def _parse_bounded_int(
     return val
 
 
-def _load_json_dict(raw_payload: Any) -> dict[str, Any]:
-    if isinstance(raw_payload, dict):
-        return raw_payload
-    if isinstance(raw_payload, str) and raw_payload.strip():
-        try:
-            loaded = json.loads(raw_payload)
-            if isinstance(loaded, dict):
-                return loaded
-        except Exception:
-            return {}
-    return {}
+_load_json_dict = safe_json_dict
 
 
 def _validate_pref_proposal(

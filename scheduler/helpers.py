@@ -7,7 +7,7 @@ import json
 import os
 from typing import Dict, Optional, Tuple
 
-from utils.time import tzinfo_from_string
+from utils.time import hhmm_to_min, min_to_hhmm, tzinfo_from_string
 
 CARE_ITEMS_SPEC: Tuple[Tuple[str, int, str], ...] = (
     ("last_care_dentist", 180, "🦷 Давно не было стоматолога? Запишись на осмотр/чистку."),
@@ -27,16 +27,10 @@ VAULT_KIND_ICONS: Dict[str, str] = {
 
 
 def _hhmm_to_min(hhmm: str) -> Optional[int]:
-    try:
-        dt = datetime.datetime.strptime(hhmm, "%H:%M")
-    except Exception:
-        return None
-    return dt.hour * 60 + dt.minute
+    return hhmm_to_min(hhmm, fallback=None)
 
 
-def _min_to_hhmm(minutes: int) -> str:
-    m = int(minutes) % (24 * 60)
-    return f"{m // 60:02d}:{m % 60:02d}"
+_min_to_hhmm = min_to_hhmm
 
 
 def _delta_minutes(current: int, target: int) -> int:
