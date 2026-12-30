@@ -1,6 +1,6 @@
 # HiDL Status
 
-- **Релиз / Спринт:** Sprint 32 (`Структурный рефакторинг монолитов и фикс stop-sigterm`), финализация и деплой на `rodnya`.
+- **Релиз / Спринт:** Sprint 32 (`Структурный рефакторинг монолитов и фикс stop-sigterm`), выкачен на `rodnya` (`5fe066b`).
 - **Инварианты:** 0 `utcnow(`, 100% паритет `db/repositories.py`, 0 циклических импортов, 0 `aiogram` в `pulse_service`/`pulse_copy` при импорте, 0 изменений поведения и схемы БД.
 
 ## Что сделано в Sprint 32
@@ -14,5 +14,5 @@
    - Per-step тайминги shutdown, `shutdown_asyncgens(timeout=2.0)` и безусловный `os._exit(0)` после flush/shutdown логов при `exit_on_lingering=True` (тестовый режим `False` без изменений).
 
 ## Проверки
-- Локально: полный сьют → **Ran 400 tests in 160.590s -> OK**; `tests.smoke` → **`[SMOKE] OK`**.
-- На `rodnya`: бэкап `hidl_pre_sprint32.db`, `RESTART_MS`, целевые тесты Python 3.12, `tests.smoke`, `PROD_DB_QUICK_CHECK: ok` и сохранность `u1`/`u7` — ожидает деплоя.
+- Локально (`5fe066b`): полный сьют → **Ran 400 tests in 160.590s -> OK**; `tests.smoke` → **`[SMOKE] OK`**.
+- На `rodnya` (`5fe066b`, Python 3.12): бэкап `/var/lib/hidl/backups/hidl_pre_sprint32.db` (`BACKUP_QUICK_CHECK: ok`); `RESTART_MS: 40124` (уходил процесс Sprint 31 `pid 236401`; новый безусловный `os._exit(0)` в `pid 237901` сработает со следующего рестарта); 5 целевых сьютов → **Ran 40 tests in 92.438s -> OK**; `tests.smoke` → **`[SMOKE] OK`**; `PROD_DB_QUICK_CHECK: ok`; профили `u1`/`u7` сохранены (`soft`, `omnivore`, `karma_enabled=0`, `affirm_enabled=0`, `anchors`, `u7.lunch`); `SERVICES_FINAL: active / active` (`Run polling for bot @HiDL_bot`, 0 tracebacks).
