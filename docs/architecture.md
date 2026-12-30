@@ -98,12 +98,12 @@
 - `utils/mom_tips.py`: поиск карточек по тегам и категории.
 
 ## БД и репозитории
-- Файл схемы и PRAGMA: `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, индексы в `init_db`).
+- Файл схемы и PRAGMA: фасад `db/database.py` (WAL, `temp_store=MEMORY`, `cache_size=-16000`, `init_db` поверх `db/schema_core.py`, `db/schema_life_os.py`, `db/migrations.py`, `db/seeds.py`).
 - Доменные репозитории: `db/repos/*` (`common.py`, `users_repo.py`, `routines_repo.py`, `planning_repo.py`, `karma_pulse_repo.py`, `day_plan_repo.py`, `day_agent_repo.py`, `pantry_repo.py`, `recipes_repo.py`, `calendar_repo.py`, `weights_repo.py`, `wellness_repo.py`, `nutrition_repo.py`, `inbox_repo.py`, `household_repo.py`, `mcp_auth_repo.py`, `wardrobe_repo.py`, `life_vault_repo.py`) с чистым фасадом реэкспортов `db/repositories.py` (`< 600` строк).
 - Ключевые таблицы: `users`, `households`, `regular_tasks`, `routines`/`user_routines`/`user_tasks`, `day_plans`/`day_plan_items`, `agent_profiles`/`agent_day_blocks`, `custom_reminders`, `expenses`/`budgets`/`bills`, `wellness_settings`, `meds`/`med_logs`, `pantry_items`, `shopping_list`, `user_recipes`, `meal_plans`, `meal_logs`, `user_food_products`, `calendar_events`, `focus_sessions`, `inbox_messages`/`inbox_actions`/`journal_entries`, `wardrobe_items`, `life_vault_items`.
 
 ## Планировщик
-- APScheduler в `scheduler/reminder.py`, джобы:
+- APScheduler в фасаде `scheduler/reminder.py` (`ReminderScheduler`, миксины `scheduler/jobs_core.py`, `scheduler/jobs_routines.py`, `scheduler/jobs_wellness.py`, `scheduler/jobs_proactive.py` + `scheduler/helpers.py`), джобы:
   - _tick (рутины + напоминания)
   - _tick_wellness (вода/еда/фокус)
   - _tick_bills (счета)
@@ -305,6 +305,27 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
   - `scheduler/reminder.py` (`2 211 → 2 151`) → `scheduler/helpers.py` (84; без изменений джобов).
   - `services/ea_agent_service.py` (`1 534 → 1 057`) → `ea_agent_schemas.py` (564; + `_record_ea_action` / `_mark_action_executed`).
 - **Shutdown (`main.py`):** per-step тайминги, ограниченный `shutdown_asyncgens(timeout=2.0)` и безусловный `os._exit(0)` после flush/shutdown логов при `exit_on_lingering=True` (устраняет зависание `stop-sigterm` после `HiDL shutdown complete.`).
+
+## Полная декомпозиция оставшихся 11 монолитов (Спринт 33)
+
+Все 11 оставшихся крупных файлов разложены за один проход в 55 новых cohesive sibling-модулей со 100% реэкспортом публичных и `_`-приватных символов через исходные фасады (0 удалённых `.py`, 0 `.utcnow()`, динамический `_hub()` lookup для сохранения совместимости с `unittest.mock.patch`):
+
+- **DB, планировщик и MCP (M1):**
+  - `db/database.py` (`1 762 → 146`) → `db/schema_core.py` (520), `db/schema_life_os.py` (498), `db/migrations.py` (283), `db/seeds.py` (353).
+  - `scheduler/reminder.py` (`2 151 → 139`) → `scheduler/jobs_core.py` (434), `scheduler/jobs_routines.py` (487), `scheduler/jobs_wellness.py` (646), `scheduler/jobs_proactive.py` (623); `ReminderScheduler` сохраняет все 42 метода, `_tick_desk_outbox` держит ленивый импорт `independent_connection`.
+  - `mcp_server/tools.py` (`2 552 → 95`) → `mcp_server/tools_common.py` (131), `mcp_server/tools_read.py` (685), `mcp_server/tools_write.py` (336), `mcp_server/tools_life.py` (748), `mcp_server/tools_registry.py` (793); полностью `aiogram`-free при импорте, `user_id == owner_id` и `student` изоляция сохранены.
+- **Пульс, календарь и Агент дня (M2):**
+  - `services/pulse_service.py` (`1 851 → 92`) → `pulse_slots.py` (217), `pulse_cards.py` (336), `pulse_checkins.py` (894), `pulse_engine.py` (490); `pulse_service` и все `pulse_*.py` без `aiogram` при импорте.
+  - `services/calendar_service.py` (`2 029 → 82`) → `calendar_ics.py` (544), `calendar_gcal.py` (473), `calendar_events.py` (764), `calendar_alerts.py` (323).
+  - `services/day_agent_service.py` (`2 352 → 86`) → `day_agent_windows.py` (507), `day_agent_planner.py` (929), `day_agent_playbooks.py` (577), `day_agent_actions.py` (439).
+- **Кухня и КБЖУ/фитнес (M3):**
+  - `services/kitchen_ai.py` (`3 206 → 208`) → `kitchen_recipes.py` (773), `kitchen_meal_plan.py` (861), `kitchen_adapt_chef.py` (408), `kitchen_cart.py` (402), `kitchen_recipe_import.py` (811).
+  - `services/fitness_nutrition.py` (`3 071 → 199`) → `nutrition_catalog.py` (797), `nutrition_labels.py` (563), `nutrition_meal_parser.py` (973), `fitness_scale.py` (433), `fitness_workouts.py` (388).
+- **Хендлеры кухни (M4):**
+  - `handlers/kitchen.py` (`4 114 → 373`) → `kitchen_common.py` (472), `kitchen_shop.py` (308), `kitchen_recipes.py` (943), `kitchen_cooking.py` (652), `kitchen_mealplan.py` (386), `kitchen_fridge.py` (690), `kitchen_import_chef.py` (758); сохранены порядок регистрации 80 биндингов `router` и алиасы идентичности из `kitchen_ai`.
+- **Инбокс и NL-парсер (M5):**
+  - `services/inbox_parser.py` (`3 344 → 264`) → `inbox_temporal.py` (455), `inbox_signals.py` (744), `inbox_cleaners.py` (504), `inbox_guardrails.py` (600), `inbox_offline_llm.py` (1 200).
+  - `services/inbox_service.py` (`4 670 → 256`) → `inbox_meal_stt.py` (462), `inbox_persist_core.py` (765), `inbox_persist_life.py` (601), `inbox_dialog.py` (209), `inbox_queries_food.py` (617), `inbox_queries.py` (541), `inbox_actions.py` (546), `inbox_pipeline.py` (1 075).
 
 
 
