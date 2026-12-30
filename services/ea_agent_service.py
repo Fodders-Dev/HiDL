@@ -18,426 +18,85 @@ from typing import Any, Optional
 from db import repositories as repo
 from llm_client import LLMClient, ToolCall, client as default_llm_client
 from services import calendar_service, context_builder, kitchen_ai
+from services.ea_agent_schemas import (  # noqa: F401
+    EA_CONFIRM_KINDS,
+    MAX_STEPS,
+    TOTAL_TIMEOUT_SEC,
+    _EA_FOOD_SLOTS,
+    _EA_PREF_FIELDS,
+    _EA_SIGNAL_PATTERNS,
+    _EA_SYSTEM_PROMPT,
+    _FAST_SIMPLE_LOG_RE,
+    _MEAL_PROFILE_LABELS,
+    _MULTISTEP_SPLIT_RE,
+    _assistant_tool_message,
+    _build_tool_schemas,
+    _format_utc_in_tz,
+    _load_json_dict,
+    _parse_bounded_int,
+    _parse_iso_to_utc,
+    _valid_iso_date,
+    _validate_pref_proposal,
+    should_use_ea_agent,
+)
 from services.inbox_parser import compute_one_time_last_sent
 from utils.profile import TOGGLEABLE_PULSE_SLOTS, is_module_enabled, is_student_mode
-from utils.rows import row_to_dict, rows_to_dicts
+from utils.rows import rows_to_dicts
 from utils.time import format_date_display, local_date_str, parse_hhmm, tzinfo_from_string, utc_now
 from utils.tone import tone_label
 
-MAX_STEPS = 5
-TOTAL_TIMEOUT_SEC = 25.0
 
-EA_CONFIRM_KINDS = frozenset(
-    {"ea_reschedule_event", "ea_delete_event", "ea_replan_week", "ea_update_pref"}
-)
-
-_EA_FOOD_SLOTS = frozenset({"breakfast", "lunch", "dinner"})
-_EA_PREF_FIELDS = frozenset({"tone", "meal_profile", "disabled_pulse_slots", "pause_days", "goal"})
-
-_FAST_SIMPLE_LOG_RE = re.compile(
-    r"(?iu)^(?:"
-    r"(?:привет|ку|хай|здарова|прив|спасибо|спс|ок|окей|да|нет|доброе\s+утро|добрый\s+вечер|спокойной\s+ночи)|"
-    r"(?:я\s+|уже\s+)?(?:встал[аи]?|проснул(?:ся|ась|ись)|ложусь(?:\s+спать)?|поел[аи]?|позавтракал[аи]?|пообедал[аи]?|поужинал[аи]?|выпил[аи]?\s+воды|почистил[аи]?\s+зубы)|"
-    r"(?:съел[аи]?|выпил[аи]?)\s+[^,.!?]{1,45}|"
-    r"(?:купить|докупить|добавь\s+в\s+покупки)\s+[^,.!?]{1,45}|"
-    r"(?:потратил[аи]?|ушло|отдал[аи]?)\s+\d+(?:[.,]\d+)?(?:\s*(?:руб\w*|₽))?(?:\s+на\s+[^,.!?]{1,35})?|"
-    r"(?:взвесил(?:ся|ась))\s+\d+(?:[.,]\d+)?(?:\s*кг)?"
-    r")[\s!.]*$"
-)
-
-_EA_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Календарь: перенос / изменение / удаление / поиск / свободные слоты
-    re.compile(
-        r"(?iu)\b(?:перенес[ти]|сдвин[ьи]|сдвинуть|отмен[иь]|отменить|переста[вь]|переставить|"
-        r"удал[иь]|удалить|найди|найти|поищи|проверь|когда\s+у\s+меня)\b.{0,45}"
-        r"\b(?:встреч\w*|созвон\w*|событ\w*|календар\w*|приём\w*|прием\w*|запис\w*|стоматолог\w*|слот\w*)"
-    ),
-    re.compile(
-        r"(?iu)\b(?:встреч\w*|созвон\w*|событ\w*|календар\w*)\b.{0,45}"
-        r"\b(?:перенес\w*|сдвин\w*|отмен\w*|удал\w*|на\s+четверг|на\s+пятниц|на\s+понедель|на\s+вторник|на\s+сред|на\s+завтра|свобод\w*)"
-    ),
-    re.compile(r"(?iu)\b(?:свобод(?:ен|на|ное\s+время|ные\s+окна)|окна\s+в\s+календар\w*|что\s+в\s+календар\w*|есть\s+ли\s+окн\w*)\b"),
-    # Перекройка недели / балансировка нагрузки / дедлайны
-    re.compile(
-        r"(?iu)\b(?:перекрой\w*|перекроить|перепланир\w*|разгруз\w*|перераспредел\w*|раздвин\w*|раскида\w*)\b.{0,40}"
-        r"\b(?:недел\w*|дедлайн\w*|задач\w*|дел[а]?|график\w*|нагрузк\w*|расписан\w*)"
-    ),
-    re.compile(r"(?iu)\b(?:три|несколько|много)\s+дедлайн\w*|\bна\s+следующей\s+неделе.{0,35}(?:выгора|не\s+успева|завал|дедлайн)"),
-    # Черновик / сообщение другому человеку
-    re.compile(
-        r"(?iu)\b(?:напиши|отправь|составь|набросай|придумай)\s+"
-        r"(?:ему|ей|им|письм\w*|сообщен\w*|смс|черновик\w*|ответ\w*|"
-        r"(?:маме|папе|жене|мужу|другу|коллеге|начальник\w*|васе|саше|диме|ане|маше|наташе|арт[её]му))\b"
-    ),
-    re.compile(r"(?iu)\bчерновик\s+(?:сообщен\w*|письм\w*|ответ\w*)"),
-    # Внешний веб-поиск / сравнение цен / доставка продуктов
-    re.compile(
-        r"(?iu)\b(?:найди\s+в\s+(?:сети|интернете|гугле)|погугл\w*|поищи\s+в\s+(?:сети|интернете)|"
-        r"сравни\s+цен\w*|где\s+дешевле|сколько\s+стоит|актуальн\w*\s+цен\w*|"
-        r"закажи\s+доставк\w*|доставк\w*\s+продукт\w*|поищи\s+в\s+веб\w*)"
-    ),
-    # Запоминание людей / контактов / долговечных фактов
-    re.compile(
-        r"(?iu)\b(?:запомни|запиши\s+про|добавь\s+контакт|сохрани\s+контакт)\b.{0,80}"
-        r"|\bу\s+(?:мамы|папы|жены|мужа|васи|саши|димы|ани|маши|наташи|друга|коллеги)\s+"
-    ),
-    # Явные изменения настроек / предпочтений через EA
-    re.compile(
-        r"(?iu)\b(?:поменяй|смени|измени|переключи)\s+(?:тон|стиль\s+общения|профиль\s+питания|питание|цель)\b"
-        r"|\b(?:выключи|отключи|убери)\s+(?:слот\s+)?(?:обед|ужин|завтрак|утренний\s+пульс)\b"
-        r"|\bпоставь\s+(?:меня\s+)?на\s+паузу\b|\bпоставь\s+паузу\s+(?:на|до)\b"
-    ),
-    # Глубокий поиск по дневнику/прошлым мыслям/сомнениям
-    re.compile(
-        r"(?iu)\b(?:вчера|позавчера|раньше|на\s+прошлой\s+неделе|в\s+прошлый\s+раз)\s+(?:я\s+)?(?:тебе\s+)?"
-        r"(?:говорил[аи]?|писал[аи]?|жаловал(?:ся|ась)|рассказывал[аи]?|упоминал[аи]?)"
-    ),
-    re.compile(
-        r"(?iu)\b(?:почему\s+я\s+(?:снова|опять|вечно)\s+откладыва\w*|найди\s+в\s+(?:дневнике|истории|заметках)|"
-        r"что\s+я\s+(?:писал[аи]?|говорил[аи]?)\s+(?:про|о|об)\s+.{2,})"
-    ),
-)
-
-_MULTISTEP_SPLIT_RE = re.compile(r"(?iu)\b(?:и\s+напиши|и\s+напомни|и\s+перенеси|и\s+сравни|и\s+создай|а\s+потом)\b")
+async def _record_ea_action(
+    db,
+    *,
+    uid: int,
+    inbox_id: int,
+    item_kind: str,
+    target_table: str,
+    target_id: Optional[int],
+    title: str,
+    source_quote: str,
+    payload: dict[str, Any],
+    status: str,
+    actions_created: list[dict[str, Any]],
+) -> int:
+    aid = await repo.create_inbox_action(
+        db,
+        user_id=uid,
+        inbox_message_id=inbox_id,
+        item_kind=item_kind,
+        target_table=target_table,
+        target_id=target_id,
+        title=title,
+        source_quote=source_quote,
+        payload=payload,
+        status=status,
+    )
+    row = await repo.get_inbox_action(db, uid, aid)
+    if row:
+        actions_created.append(row)
+    return aid
 
 
-def should_use_ea_agent(text: str) -> bool:
-    """Решить, направлять ли сообщение в многошаговый EA-цикл (а не в быстрый парсер)."""
-    clean = (text or "").strip()
-    if not clean or len(clean) < 12:
-        return False
-    if _FAST_SIMPLE_LOG_RE.match(clean):
-        return False
-    if any(pat.search(clean) for pat in _EA_SIGNAL_PATTERNS):
-        return True
-    if _MULTISTEP_SPLIT_RE.search(clean) and len(clean) >= 28:
-        return True
-    return False
-
-
-_EA_SYSTEM_PROMPT = """Ты — HiDL, живая, тёплая и толковая личная помощница-секретарь (как заботливая мамочка и умный executive assistant в одном лице).
-У тебя есть реальные инструменты для чтения данных пользователя, создания задач/напоминаний/событий, поиска в вебе, подготовки черновиков сообщений и ПРЕДЛОЖЕНИЙ (с подтверждением кнопкой) для переноса/удаления встреч и перекройки недели.
-
-Строгие правила честности и заботы:
-1. Сначала проверяй реальные факты инструментами (например, найди встречу через `search_calendar_events` и свободные окна через `find_free_slots`, прежде чем предлагать перенос или бронь; посмотри `list_tasks` перед перекройкой недели; проверь `search_journal`, если человек ссылается на прошлые мысли/сомнения).
-2. НИКОГДА не ври, что отправила сообщение/письмо другому человеку, заказала доставку или оплатила счёт! Для сообщений людям вызывай `draft_message` и честно отдай готовый черновик со словами, что отправить его нужно самому (при наличии контакта из памяти — подставь его). Для сравнения цен и доставки используй `compare_shopping_prices` (только сравнение цен и ссылок, заказ руками!).
-3. Перенос встречи (`propose_reschedule_event`), удаление встречи (`propose_delete_event`), перекройка недели (`propose_replan_week`) и изменение настроек (`propose_update_preference`) НЕ применяются молча — они создают предложение с кнопкой «Подтвердить». Всегда честно говори: «Я подготовила предложение — нажми кнопку подтверждения ниже, если всё ок».
-4. Когда пользователь сообщает полезный контакт или долговечный факт о человеке/себе (например, «Вася — @vasya_dev, клиент» или «мама любит орхидеи»), сохраняй через `remember_contact_or_fact`.
-5. Если нашлось несколько похожих встреч или время двусмысленно — задай 1 короткий конкретный вопрос вместо угадывания.
-6. Отвечай по-русски в женском роде, тепло, кратко и по делу (без канцелярита, КАПСА, нотаций и врачебных отписок на обычную усталость).
-7. Используй только данные из инструментов и контекста пользователя. Ничего не выдумывай."""
-
-
-def _build_tool_schemas(*, student: bool) -> list[dict[str, Any]]:
-    schemas: list[dict[str, Any]] = [
-        {
-            "type": "function",
-            "function": {
-                "name": "get_today_snapshot",
-                "description": "Получить снимок дня пользователя: локальное время, задачи, события, напоминания, открытую нить из памяти.",
-                "parameters": {"type": "object", "properties": {}, "required": []},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "search_calendar_events",
-                "description": "Найти события пользователя в календаре (Google + локальные) по ключевому слову и диапазону дней от сегодня.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Поиск по названию/месту/описанию (можно пусто)."},
-                        "days_from": {"type": "integer", "description": "Начало диапазона (дней от сегодня, по умолчанию 0)."},
-                        "days_to": {"type": "integer", "description": "Конец диапазона (дней от сегодня, по умолчанию 14)."},
-                    },
-                    "required": [],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_tasks",
-                "description": "Получить задачи пользователя из плана дня (на ближайшие 14 дней) и регулярные домашние дела.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "scope": {"type": "string", "enum": ["open", "all"], "description": "open или all"},
-                        "query": {"type": "string", "description": "Фильтр по тексту (опционально)."},
-                    },
-                    "required": [],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "search_journal",
-                "description": "Найти записи в личном дневнике/идеях/выполненном пользователя за последние N дней.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Ключевая тема или слово (можно пусто для последних записей)."},
-                        "days": {"type": "integer", "description": "Глубина поиска в днях (по умолчанию 30)."},
-                        "limit": {"type": "integer", "description": "Максимум записей (до 15)."},
-                    },
-                    "required": [],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "web_search",
-                "description": "Поиск актуальных фактов, цен, мест или информации в интернете.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"query": {"type": "string", "description": "Поисковый запрос."}},
-                    "required": ["query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "create_reminder",
-                "description": "Создать одноразовое или простое напоминание для пользователя.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "date": {"type": "string", "description": "YYYY-MM-DD (локальная дата пользователя)."},
-                        "time": {"type": "string", "description": "HH:MM (24ч формат)."},
-                    },
-                    "required": ["title", "date", "time"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "create_task",
-                "description": "Добавить задачу в план дня пользователя.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "plan_date": {"type": "string", "description": "YYYY-MM-DD (пусто = сегодня)."},
-                    },
-                    "required": ["title"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "create_calendar_event",
-                "description": "Создать новое событие в календаре пользователя (Google Calendar или локально).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "start_iso": {"type": "string", "description": "ISO дата-время начала, например 2026-12-31T15:00:00."},
-                        "duration_min": {"type": "integer", "description": "Длительность в минутах (по умолчанию 60)."},
-                        "location": {"type": "string"},
-                    },
-                    "required": ["title", "start_iso"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "draft_message",
-                "description": "Подготовить честный черновик сообщения для другого человека (НЕ отправляет сам!).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "recipient_name": {"type": "string"},
-                        "draft_text": {"type": "string"},
-                        "channel": {"type": "string", "description": "telegram / sms / email / other"},
-                    },
-                    "required": ["recipient_name", "draft_text"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "propose_reschedule_event",
-                "description": "Предложить перенос существующей встречи (требует подтверждения кнопкой). Сначала найди event_id через search_calendar_events!",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "event_id": {"type": "integer"},
-                        "new_start_iso": {"type": "string", "description": "Новое начало ISO, например 2026-12-31T15:00:00."},
-                        "new_end_iso": {"type": "string", "description": "Новое окончание ISO (опционально — сохранится старая длительность)."},
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["event_id", "new_start_iso"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "propose_delete_event",
-                "description": "Предложить удаление существующей встречи (требует подтверждения кнопкой).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "event_id": {"type": "integer"},
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["event_id"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "propose_replan_week",
-                "description": "Предложить перенос нескольких задач/регулярок на новые даты (требует подтверждения кнопкой).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "summary": {"type": "string", "description": "Короткое описание плана перекройки."},
-                        "shifts": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "task_kind": {"type": "string", "enum": ["day_plan_item", "regular_task"]},
-                                    "task_id": {"type": "integer"},
-                                    "new_date": {"type": "string", "description": "YYYY-MM-DD"},
-                                },
-                                "required": ["task_kind", "task_id", "new_date"],
-                            },
-                        },
-                    },
-                    "required": ["summary", "shifts"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "find_free_slots",
-                "description": "Найти свободные окна в календаре пользователя на выбранную дату с учётом его подъёма/отбоя и занятых событий.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "date": {"type": "string", "description": "YYYY-MM-DD (локальная дата пользователя)."},
-                        "duration_min": {"type": "integer", "description": "Минимальная длина окна в минутах (по умолчанию 60)."},
-                        "after_time": {"type": "string", "description": "HH:MM (не раньше этого времени, опционально)."},
-                        "before_time": {"type": "string", "description": "HH:MM (не позже этого времени, опционально)."},
-                    },
-                    "required": ["date"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "remember_contact_or_fact",
-                "description": "Запомнить контакт человека (например, Вася -> @vasya_dev) или долговечный факт (например, мама -> любит орхидеи).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "kind": {"type": "string", "enum": ["contact", "fact"]},
-                        "key": {"type": "string", "description": "Имя человека или тема."},
-                        "value": {"type": "string", "description": "Контакт/деталь/факт."},
-                    },
-                    "required": ["kind", "key", "value"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "propose_update_preference",
-                "description": "Предложить изменение настройки пользователя (тон, питание, отключённые слоты, пауза, цель). Требует подтверждения кнопкой!",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "field": {
-                            "type": "string",
-                            "enum": ["tone", "meal_profile", "disabled_pulse_slots", "pause_days", "goal"],
-                        },
-                        "value": {
-                            "description": "Новое значение: tone (soft/neutral/pushy), meal_profile (omnivore/vegetarian/vegan), disabled_pulse_slots (массив слотов), pause_days (0..14), goal (строка).",
-                        },
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["field", "value"],
-                },
-            },
-        },
-    ]
-    if not student:
-        schemas.insert(
-            4,
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_pantry_and_recipes",
-                    "description": "Найти продукты в холодильнике и сохранённые рецепты пользователя.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"query": {"type": "string"}},
-                        "required": [],
-                    },
-                },
-            },
-        )
-        schemas.insert(
-            5,
-            {
-                "type": "function",
-                "function": {
-                    "name": "compare_shopping_prices",
-                    "description": "Сравнить примерные цены и варианты доставки продуктов через веб-поиск (НЕ оформляет заказ!).",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Список продуктов/товаров (пусто = из меню на дни)."},
-                            "use_meal_plan": {"type": "boolean", "description": "Если true — взять недостающие ингредиенты из плана питания."},
-                            "city": {"type": "string", "description": "Город (пусто = из профиля или Москва)."},
-                        },
-                        "required": [],
-                    },
-                },
-            },
-        )
-    return schemas
-
-
-def _parse_iso_to_utc(raw_iso: str, tz_str: str) -> Optional[datetime.datetime]:
-    clean = str(raw_iso or "").strip()
-    if not clean:
-        return None
-    if clean.endswith("Z"):
-        clean = clean[:-1] + "+00:00"
-    try:
-        dt = datetime.datetime.fromisoformat(clean)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tzinfo_from_string(tz_str))
-    return dt.astimezone(datetime.timezone.utc)
-
-
-def _format_utc_in_tz(dt_utc: datetime.datetime, tz_str: str) -> str:
-    local_dt = dt_utc.astimezone(tzinfo_from_string(tz_str))
-    return f"{format_date_display(local_dt.date().isoformat())} {local_dt.strftime('%H:%M')}"
-
-
-def _valid_iso_date(raw_date: str) -> Optional[str]:
-    clean = str(raw_date or "").strip()[:10]
-    try:
-        return datetime.date.fromisoformat(clean).isoformat()
-    except ValueError:
-        return None
+async def _mark_action_executed(
+    db,
+    *,
+    uid: int,
+    inbox_id: int,
+    action_id: int,
+    title: str,
+    payload: dict[str, Any],
+) -> None:
+    payload["executed"] = True
+    await repo.update_inbox_action(
+        db,
+        uid,
+        action_id,
+        status="active",
+        title=title,
+        payload_json=json.dumps(payload, ensure_ascii=False),
+    )
+    await _sync_parent_inbox_status_safe(db, uid, inbox_id)
 
 
 async def _find_owned_event(
@@ -586,14 +245,8 @@ async def _execute_tool(
 
     if name == "search_calendar_events":
         query = str(args.get("query") or "").strip()
-        try:
-            d_from = max(-30, min(90, int(args.get("days_from", 0))))
-        except (TypeError, ValueError):
-            d_from = 0
-        try:
-            d_to = max(d_from, min(120, int(args.get("days_to", 14))))
-        except (TypeError, ValueError):
-            d_to = 14
+        d_from = _parse_bounded_int(args.get("days_from"), 0, min_val=-30, max_val=90)
+        d_to = _parse_bounded_int(args.get("days_to"), 14, min_val=d_from, max_val=120)
         base_d = datetime.date.fromisoformat(today)
         tzinfo = tzinfo_from_string(tz)
         st_utc = datetime.datetime.combine(
@@ -617,14 +270,8 @@ async def _execute_tool(
         return {"ok": True, **data}
 
     if name == "search_journal":
-        try:
-            days = int(args.get("days", 30))
-        except (TypeError, ValueError):
-            days = 30
-        try:
-            limit = int(args.get("limit", 8))
-        except (TypeError, ValueError):
-            limit = 8
+        days = _parse_bounded_int(args.get("days"), 30)
+        limit = _parse_bounded_int(args.get("limit"), 8)
         entries = await _search_owner_journal(
             db, uid, query=str(args.get("query") or ""), days=days, limit=limit, local_today=today
         )
@@ -679,22 +326,19 @@ async def _execute_tool(
         shift_ls = compute_one_time_last_sent(d_str, today, freq=9999)
         if shift_ls:
             await repo.set_custom_reminder_sent(db, rem_id, shift_ls)
-        payload = {"resolved_date": d_str, "resolved_time": t_str}
-        aid = await repo.create_inbox_action(
+        await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="reminder",
             target_table="custom_reminders",
             target_id=rem_id,
             title=title,
             source_quote=title,
-            payload=payload,
+            payload={"resolved_date": d_str, "resolved_time": t_str},
             status="active",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {"ok": True, "reminder_id": rem_id, "title": title, "date": d_str, "time": t_str}
 
     if name == "create_task":
@@ -703,22 +347,19 @@ async def _execute_tool(
             return {"ok": False, "error": "Пустое название задачи."}
         p_date = _valid_iso_date(str(args.get("plan_date") or "")) or today
         task_id = await repo.add_day_plan_item(db, uid, p_date, title)
-        payload = {"plan_date": p_date, "created_date": today}
-        aid = await repo.create_inbox_action(
+        await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="task",
             target_table="day_plan_items",
             target_id=task_id,
             title=title,
             source_quote=title,
-            payload=payload,
+            payload={"plan_date": p_date, "created_date": today},
             status="active",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {"ok": True, "task_id": task_id, "title": title, "plan_date": p_date}
 
     if name == "create_calendar_event":
@@ -726,10 +367,7 @@ async def _execute_tool(
         st_utc = _parse_iso_to_utc(str(args.get("start_iso") or ""), tz)
         if not title or st_utc is None:
             return {"ok": False, "error": "Нужны title и валидный start_iso."}
-        try:
-            dur_min = max(15, min(720, int(args.get("duration_min", 60))))
-        except (TypeError, ValueError):
-            dur_min = 60
+        dur_min = _parse_bounded_int(args.get("duration_min"), 60, min_val=15, max_val=720)
         tzinfo = tzinfo_from_string(tz)
         st_loc = st_utc.astimezone(tzinfo)
         en_loc = (st_utc + datetime.timedelta(minutes=dur_min)).astimezone(tzinfo)
@@ -757,10 +395,10 @@ async def _execute_tool(
             "google_event_id": str(ev_res.get("google_event_id") or ""),
             "location": loc,
         }
-        aid = await repo.create_inbox_action(
+        await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="calendar_event",
             target_table=target_table,
             target_id=ev_id,
@@ -768,10 +406,8 @@ async def _execute_tool(
             source_quote=title,
             payload=payload,
             status="active",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {"ok": True, "event": ev, "google_synced": bool(ev_res.get("google_synced"))}
 
     if name == "draft_message":
@@ -807,10 +443,7 @@ async def _execute_tool(
 
     if name == "find_free_slots":
         d_str = _valid_iso_date(str(args.get("date") or "")) or today
-        try:
-            dur = max(15, min(480, int(args.get("duration_min", 60))))
-        except (TypeError, ValueError):
-            dur = 60
+        dur = _parse_bounded_int(args.get("duration_min"), 60, min_val=15, max_val=480)
         after_t = str(args.get("after_time") or args.get("after_hhmm") or "").strip()
         before_t = str(args.get("before_time") or args.get("before_hhmm") or "").strip()
         slots = await calendar_service.find_free_slots(
@@ -892,64 +525,12 @@ async def _execute_tool(
 
     if name == "propose_update_preference":
         field = str(args.get("field") or "").strip().lower()
-        raw_val = args.get("value")
         reason = str(args.get("reason") or "").strip()
-        if field not in _EA_PREF_FIELDS:
-            return {"ok": False, "error": f"Недопустимое поле: {field}"}
-
-        normalized_val: Any = None
-        display_label = ""
-        if field == "tone":
-            cand = str(raw_val or "").strip().lower()
-            if cand not in {"soft", "neutral", "pushy"}:
-                return {"ok": False, "error": "tone должен быть soft, neutral или pushy."}
-            normalized_val = cand
-            display_label = f"Тон общения → {tone_label(cand)}"
-        elif field == "meal_profile":
-            if student:
-                return {"ok": False, "error": "Недоступно в режиме ученика."}
-            cand = str(raw_val or "").strip().lower()
-            if cand == "normal":
-                cand = "omnivore"
-            if cand not in {"omnivore", "vegetarian", "vegan"}:
-                return {"ok": False, "error": "meal_profile должен быть omnivore, vegetarian или vegan."}
-            normalized_val = cand
-            mp_labels = {"omnivore": "обычное", "vegetarian": "вегетарианство", "vegan": "веган"}
-            display_label = f"Питание → {mp_labels[cand]}"
-        elif field == "disabled_pulse_slots":
-            if isinstance(raw_val, str):
-                items_raw = [p.strip().lower() for p in re.split(r"[,;\s]+", raw_val) if p.strip()]
-            elif isinstance(raw_val, list):
-                items_raw = [str(p or "").strip().lower() for p in raw_val if str(p or "").strip()]
-            else:
-                return {"ok": False, "error": "disabled_pulse_slots должен быть списком слотов."}
-            cleaned_slots = sorted({s for s in items_raw if s in TOGGLEABLE_PULSE_SLOTS})
-            if any(s not in TOGGLEABLE_PULSE_SLOTS for s in items_raw):
-                return {"ok": False, "error": "Указан неизвестный слот Пульса."}
-            if student and any(s in _EA_FOOD_SLOTS for s in cleaned_slots):
-                return {"ok": False, "error": "Пищевые слоты недоступны в режиме ученика."}
-            normalized_val = cleaned_slots
-            display_label = (
-                f"Отключить слоты Пульса: {', '.join(cleaned_slots)}"
-                if cleaned_slots
-                else "Включить все слоты Пульса"
-            )
-        elif field == "pause_days":
-            try:
-                days_n = int(raw_val)
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "pause_days должен быть целым числом 0..14."}
-            if days_n < 0 or days_n > 14:
-                return {"ok": False, "error": "pause_days должен быть в диапазоне 0..14."}
-            normalized_val = days_n
-            display_label = "Снять паузу (вернуться в ритм)" if days_n == 0 else f"Пауза на {days_n} дн."
-        elif field == "goal":
-            g_str = re.sub(r"\s+", " ", str(raw_val or "").strip())[:200]
-            if not g_str:
-                return {"ok": False, "error": "Пустая цель."}
-            normalized_val = g_str
-            display_label = f"Цель → «{g_str[:60]}»"
-
+        ok, normalized_val, display_label, err = _validate_pref_proposal(
+            field, args.get("value"), student=student, toggleable_slots=TOGGLEABLE_PULSE_SLOTS
+        )
+        if not ok:
+            return {"ok": False, "error": err}
         payload = {
             "kind": "ea_update_pref",
             "field": field,
@@ -957,10 +538,10 @@ async def _execute_tool(
             "reason": reason,
             "short_label": display_label[:24],
         }
-        aid = await repo.create_inbox_action(
+        aid = await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="ea_update_pref",
             target_table="users" if field in {"disabled_pulse_slots", "pause_days", "goal"} else "wellness_settings",
             target_id=uid,
@@ -968,10 +549,8 @@ async def _execute_tool(
             source_quote=display_label,
             payload=payload,
             status="awaiting_confirm",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {
             "ok": True,
             "status": "awaiting_confirm",
@@ -982,10 +561,7 @@ async def _execute_tool(
         }
 
     if name == "propose_reschedule_event":
-        try:
-            event_id = int(args.get("event_id") or 0)
-        except (TypeError, ValueError):
-            event_id = 0
+        event_id = _parse_bounded_int(args.get("event_id"), 0)
         if event_id <= 0:
             return {"ok": False, "error": "Нужен корректный event_id."}
         ev, storage = await _find_owned_event(db, uid, event_id)
@@ -998,7 +574,6 @@ async def _execute_tool(
         new_en_utc = _parse_iso_to_utc(raw_end, tz) if raw_end else None
         ev_title = str(ev.get("title") or "Событие")
         new_when = _format_utc_in_tz(new_st_utc, tz)
-        reason = str(args.get("reason") or "").strip()
         payload = {
             "kind": "ea_reschedule_event",
             "event_id": event_id,
@@ -1007,13 +582,13 @@ async def _execute_tool(
             "new_start_iso": new_st_utc.isoformat(),
             "new_end_iso": new_en_utc.isoformat() if new_en_utc else "",
             "new_when_display": new_when,
-            "reason": reason,
+            "reason": str(args.get("reason") or "").strip(),
             "short_label": f"Перенос: {ev_title[:16]}",
         }
-        aid = await repo.create_inbox_action(
+        aid = await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="ea_reschedule_event",
             target_table="calendar_events" if storage != "local" else "schedule_events",
             target_id=event_id,
@@ -1021,10 +596,8 @@ async def _execute_tool(
             source_quote=ev_title,
             payload=payload,
             status="awaiting_confirm",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {
             "ok": True,
             "status": "awaiting_confirm",
@@ -1035,17 +608,13 @@ async def _execute_tool(
         }
 
     if name == "propose_delete_event":
-        try:
-            event_id = int(args.get("event_id") or 0)
-        except (TypeError, ValueError):
-            event_id = 0
+        event_id = _parse_bounded_int(args.get("event_id"), 0)
         if event_id <= 0:
             return {"ok": False, "error": "Нужен корректный event_id."}
         ev, storage = await _find_owned_event(db, uid, event_id)
         if ev is None:
             return {"ok": False, "error": "Событие не найдено или не принадлежит пользователю."}
         ev_title = str(ev.get("title") or "Событие")
-        reason = str(args.get("reason") or "").strip()
         payload = {
             "kind": "ea_delete_event",
             "event_id": event_id,
@@ -1055,13 +624,13 @@ async def _execute_tool(
             "event_date": str(ev.get("event_date") or ""),
             "start_time": str(ev.get("start_time") or ""),
             "title": ev_title,
-            "reason": reason,
+            "reason": str(args.get("reason") or "").strip(),
             "short_label": f"Удалить: {ev_title[:16]}",
         }
-        aid = await repo.create_inbox_action(
+        aid = await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="ea_delete_event",
             target_table="calendar_events" if storage != "local" else "schedule_events",
             target_id=event_id,
@@ -1069,10 +638,8 @@ async def _execute_tool(
             source_quote=ev_title,
             payload=payload,
             status="awaiting_confirm",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {"ok": True, "status": "awaiting_confirm", "action_id": aid, "title": ev_title}
 
     if name == "propose_replan_week":
@@ -1087,10 +654,7 @@ async def _execute_tool(
             t_kind = str(s.get("task_kind") or "").strip()
             if t_kind not in {"day_plan_item", "regular_task"}:
                 continue
-            try:
-                t_id = int(s.get("task_id") or 0)
-            except (TypeError, ValueError):
-                continue
+            t_id = _parse_bounded_int(s.get("task_id"), 0)
             new_date = _valid_iso_date(str(s.get("new_date") or ""))
             if t_id <= 0 or not new_date:
                 continue
@@ -1121,10 +685,10 @@ async def _execute_tool(
             "shifts": valid_shifts,
             "short_label": f"План ({len(valid_shifts)} дел)",
         }
-        aid = await repo.create_inbox_action(
+        aid = await _record_ea_action(
             db,
-            user_id=uid,
-            inbox_message_id=inbox_id,
+            uid=uid,
+            inbox_id=inbox_id,
             item_kind="ea_replan_week",
             target_table="day_plan_items",
             target_id=None,
@@ -1132,10 +696,8 @@ async def _execute_tool(
             source_quote=summary,
             payload=payload,
             status="awaiting_confirm",
+            actions_created=actions_created,
         )
-        row = await repo.get_inbox_action(db, uid, aid)
-        if row:
-            actions_created.append(row)
         return {
             "ok": True,
             "status": "awaiting_confirm",
@@ -1160,17 +722,7 @@ async def execute_confirmed_ea_action(
     tz = str(user.get("timezone") or "UTC")
     action_id = int(action_row["id"])
     inbox_id = int(action_row["inbox_message_id"])
-
-    raw_payload = action_row.get("payload_json")
-    payload = raw_payload if isinstance(raw_payload, dict) else {}
-    if isinstance(raw_payload, str) and raw_payload.strip():
-        try:
-            loaded = json.loads(raw_payload)
-            if isinstance(loaded, dict):
-                payload = loaded
-        except Exception:
-            payload = {}
-
+    payload = _load_json_dict(action_row.get("payload_json"))
     kind = str(payload.get("kind") or action_row.get("item_kind") or "")
 
     if kind == "ea_reschedule_event":
@@ -1204,17 +756,15 @@ async def execute_confirmed_ea_action(
                 else ""
             )
         )
-        payload["executed"] = True
         payload["gcal_synced"] = bool(res.get("gcal_synced"))
-        await repo.update_inbox_action(
+        await _mark_action_executed(
             db,
-            uid,
-            action_id,
-            status="active",
+            uid=uid,
+            inbox_id=inbox_id,
+            action_id=action_id,
             title=f"Перенесена «{ev.get('title') or payload.get('title') or 'Событие'}» → {when_disp}",
-            payload_json=json.dumps(payload, ensure_ascii=False),
+            payload=payload,
         )
-        await _sync_parent_inbox_status_safe(db, uid, inbox_id)
         return True, f"📅 Перенесла <b>«{title}»</b> на <b>{when_disp}</b>{g_note}."
 
     if kind == "ea_delete_event":
@@ -1235,16 +785,14 @@ async def execute_confirmed_ea_action(
             now_utc=now,
         )
         title = html.escape(str(payload.get("title") or ev.get("title") or "Событие"))
-        payload["executed"] = True
-        await repo.update_inbox_action(
+        await _mark_action_executed(
             db,
-            uid,
-            action_id,
-            status="active",
+            uid=uid,
+            inbox_id=inbox_id,
+            action_id=action_id,
             title=f"Удалена встреча «{payload.get('title') or ev.get('title') or 'Событие'}»",
-            payload_json=json.dumps(payload, ensure_ascii=False),
+            payload=payload,
         )
-        await _sync_parent_inbox_status_safe(db, uid, inbox_id)
         return True, f"🗑 Удалила встречу <b>«{title}»</b>."
 
     if kind == "ea_replan_week":
@@ -1299,17 +847,15 @@ async def execute_confirmed_ea_action(
                         f"• {html.escape(str(s.get('title') or 'Регулярка'))} → {format_date_display(new_date)}"
                     )
         await db.commit()
-        payload["executed"] = True
         payload["moved"] = moved
-        await repo.update_inbox_action(
+        await _mark_action_executed(
             db,
-            uid,
-            action_id,
-            status="active",
+            uid=uid,
+            inbox_id=inbox_id,
+            action_id=action_id,
             title=f"Неделя перекроена ({moved} перен.)",
-            payload_json=json.dumps(payload, ensure_ascii=False),
+            payload=payload,
         )
-        await _sync_parent_inbox_status_safe(db, uid, inbox_id)
         if moved == 0:
             return True, "Переносить было нечего — выбранные задачи не найдены или уже закрыты."
         return True, f"🗓 Перенесла дел: <b>{moved}</b>\n" + "\n".join(moved_lines[:10])
@@ -1330,11 +876,10 @@ async def execute_confirmed_ea_action(
         elif field == "meal_profile":
             if student:
                 return False, "Недоступно в режиме ученика."
-            if val not in {"omnivore", "vegetarian", "vegan"}:
+            if val not in _MEAL_PROFILE_LABELS:
                 return False, "Некорректный профиль питания."
             await repo.upsert_wellness(db, uid, meal_profile=val)
-            mp_labels = {"omnivore": "обычное", "vegetarian": "вегетарианство", "vegan": "веган"}
-            reply_msg = f"🍽 Профиль питания изменён на <b>{mp_labels[val]}</b>."
+            reply_msg = f"🍽 Профиль питания изменён на <b>{_MEAL_PROFILE_LABELS[val]}</b>."
         elif field == "disabled_pulse_slots":
             if not isinstance(val, list):
                 return False, "Некорректный список слотов."
@@ -1370,16 +915,14 @@ async def execute_confirmed_ea_action(
         else:
             return False, "Неизвестная настройка."
 
-        payload["executed"] = True
-        await repo.update_inbox_action(
+        await _mark_action_executed(
             db,
-            uid,
-            action_id,
-            status="active",
+            uid=uid,
+            inbox_id=inbox_id,
+            action_id=action_id,
             title=str(action_row.get("title") or field),
-            payload_json=json.dumps(payload, ensure_ascii=False),
+            payload=payload,
         )
-        await _sync_parent_inbox_status_safe(db, uid, inbox_id)
         return True, reply_msg
 
     return False, "Неизвестное EA-действие."
@@ -1406,30 +949,6 @@ async def _sync_parent_inbox_status_safe(db, user_id: int, inbox_id: int) -> Non
         await repo.update_inbox_message(db, inbox_id, status="processed")
 
 
-def _assistant_tool_message(result_raw_msg: Optional[dict[str, Any]], tool_calls: list[ToolCall], text: str) -> dict[str, Any]:
-    if isinstance(result_raw_msg, dict) and result_raw_msg.get("tool_calls"):
-        return {
-            "role": "assistant",
-            "content": result_raw_msg.get("content"),
-            "tool_calls": result_raw_msg["tool_calls"],
-        }
-    return {
-        "role": "assistant",
-        "content": text or None,
-        "tool_calls": [
-            {
-                "id": tc.id,
-                "type": "function",
-                "function": {
-                    "name": tc.name,
-                    "arguments": tc.raw_arguments or json.dumps(tc.arguments, ensure_ascii=False),
-                },
-            }
-            for tc in tool_calls
-        ],
-    }
-
-
 async def run_ea_agent(
     db,
     user: dict[str, Any],
@@ -1450,7 +969,11 @@ async def run_ea_agent(
 
     now = now_utc or utc_now()
     tz = str(user.get("timezone") or "UTC")
-    local_dt = now.astimezone(tzinfo_from_string(tz)) if now.tzinfo else now.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo_from_string(tz))
+    local_dt = (
+        now.astimezone(tzinfo_from_string(tz))
+        if now.tzinfo
+        else now.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo_from_string(tz))
+    )
     student = is_student_mode(user)
 
     snapshot = await context_builder.build_user_day_snapshot(db, user, now_utc=now)

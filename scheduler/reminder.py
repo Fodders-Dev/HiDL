@@ -13,60 +13,21 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from db import repositories as repo
+from scheduler.helpers import (  # noqa: F401
+    CARE_ITEMS_SPEC,
+    VAULT_KIND_ICONS,
+    _delta_minutes,
+    _hhmm_to_min,
+    _min_to_hhmm,
+    _sleep_window_active,
+    _write_heartbeat_file,
+    in_evening_window,
+)
 from services import calendar_service, coach_knowledge, day_agent_service, fitness_nutrition, inbox_service, karma_service, pulse_service
 from utils.time import format_date_display, format_time_local, local_date_str, parse_hhmm, should_trigger, tzinfo_from_string, utc_now
 from utils.gender import done_button_label, button_label, g
 from utils.logger import log_debug
 from utils.profile import is_karma_enabled, is_module_enabled, is_student_mode
-
-
-def _hhmm_to_min(hhmm: str) -> Optional[int]:
-    try:
-        dt = datetime.datetime.strptime(hhmm, "%H:%M")
-    except Exception:
-        return None
-    return dt.hour * 60 + dt.minute
-
-
-def _min_to_hhmm(minutes: int) -> str:
-    m = int(minutes) % (24 * 60)
-    return f"{m // 60:02d}:{m % 60:02d}"
-
-
-def _delta_minutes(current: int, target: int) -> int:
-    diff = target - current
-    if diff > 720:
-        diff -= 1440
-    if diff < -720:
-        diff += 1440
-    return diff
-
-
-def _sleep_window_active(user: dict, now_utc: datetime.datetime) -> bool:
-    if not user.get("sleep_mode_enabled"):
-        return False
-    sleep_start = user.get("sleep_target_sleep") or user.get("sleep_time") or "23:00"
-    sleep_end = user.get("sleep_target_wake") or user.get("wake_up_time") or "08:00"
-    start_min = _hhmm_to_min(sleep_start)
-    end_min = _hhmm_to_min(sleep_end)
-    if start_min is None or end_min is None:
-        return False
-    tzinfo = tzinfo_from_string(user.get("timezone", "UTC"))
-    local_dt = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo)
-    local_min = local_dt.hour * 60 + local_dt.minute
-    if start_min == end_min:
-        return True
-    if start_min < end_min:
-        return start_min <= local_min < end_min
-    return local_min >= start_min or local_min < end_min
-
-
-def _write_heartbeat_file(hb_dir: str, payload: dict) -> None:
-    hb_path = os.path.join(hb_dir, "bot_heartbeat.json")
-    tmp_path = f"{hb_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-    os.replace(tmp_path, hb_path)
 
 
 class ReminderScheduler:
@@ -1205,13 +1166,7 @@ class ReminderScheduler:
             tzinfo = tzinfo_from_string(user["timezone"])
             if now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(tzinfo).weekday() != 0:
                 continue
-            care_items = [
-                ("last_care_dentist", 180, "🦷 Давно не было стоматолога? Запишись на осмотр/чистку."),
-                ("last_care_vision", 365, "👓 Проверь зрение, если давно не проверял(а)."),
-                ("last_care_firstaid", 180, "🩹 Загляни в аптечку: сроки годности, что нужно докупить."),
-                ("last_care_brush", 90, "🪥 Пора сменить щётку/насадку?"),
-            ]
-            for col, days, text in care_items:
+            for col, days, text in CARE_ITEMS_SPEC:
                 last = user.get(col) or ""
                 due = True
                 if last:
@@ -2012,15 +1967,7 @@ class ReminderScheduler:
                 continue
 
             kind = str(row.get("kind") or "place")
-            kind_icons = {
-                "medkit": "💊 Срок годности в аптечке",
-                "warranty_sub": "🧾 Гарантия / подписка",
-                "person_gift": "🎁 Важная дата / подарок",
-                "health_doc": "🩺 Мед-документ / визит",
-                "place": "🏠 Напоминание из Памяти дома",
-                "couple_wish": "💑 Идея досуга",
-            }
-            head = kind_icons.get(kind, "🧠 Память жизни")
+            head = VAULT_KIND_ICONS.get(kind, "🧠 Память жизни")
             sub = f" ({_html_mod.escape(str(row['subject']))})" if row.get("subject") else ""
             msg = (
                 f"{head}: <b>{_html_mod.escape(str(row.get('title') or ''))}</b>{sub}\n"
@@ -2103,14 +2050,7 @@ class ReminderScheduler:
 
             # 1b. Вечернее закрытие дня (за 45–15 мин до отбоя, 1 раз за день)
             sleep_m = day_agent_service.hhmm_to_minutes(sleep_str, 23 * 60)
-            ev_start = (sleep_m - 45) % 1440
-            ev_end = (sleep_m - 15) % 1440
-            in_evening_win = (
-                (ev_start <= now_m <= ev_end)
-                if ev_start <= ev_end
-                else (now_m >= ev_start or now_m <= ev_end)
-            )
-            if in_evening_win and str(profile.get("last_evening_review_date") or "") != local_today:
+            if in_evening_window(now_m, sleep_m) and str(profile.get("last_evening_review_date") or "") != local_today:
                 from handlers.day_agent import render_evening_review_view
 
                 ev_txt, ev_kb = await render_evening_review_view(self.conn, user, now_utc=now)

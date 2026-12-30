@@ -190,8 +190,11 @@ async def main(*, exit_on_lingering: bool = True) -> None:
             close_bot_session=False,
         )
     finally:
+        t_stop = time.monotonic()
         logger.info("HiDL shutting down...")
         await scheduler.stop()
+        logger.info("Shutdown step scheduler.stop: %.3fs", time.monotonic() - t_stop)
+        loop = asyncio.get_running_loop()
         current = asyncio.current_task()
         pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
         for t in pending:
@@ -201,6 +204,7 @@ async def main(*, exit_on_lingering: bool = True) -> None:
                 await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
             except Exception as exc:
                 logger.warning("Pending task cancellation failed: %s", exc)
+        logger.info("Shutdown step pending_tasks(%d): %.3fs", len(pending), time.monotonic() - t_stop)
         try:
             await asyncio.wait_for(ctx.bot.session.close(), timeout=4.0)
         except Exception as exc:
@@ -209,6 +213,7 @@ async def main(*, exit_on_lingering: bool = True) -> None:
             await asyncio.wait_for(close_shared_sessions(), timeout=3.0)
         except Exception as exc:
             logger.warning("Shared session close failed: %s", exc)
+        logger.info("Shutdown step http_sessions: %.3fs", time.monotonic() - t_stop)
         try:
             await asyncio.wait_for(ctx.db_conn.close(), timeout=4.0)
         except Exception as exc:
@@ -223,15 +228,23 @@ async def main(*, exit_on_lingering: bool = True) -> None:
         db_thread = getattr(ctx.db_conn, "_thread", None)
         if db_thread is not None and db_thread.is_alive():
             db_thread.join(timeout=2.0)
-        await _shutdown_default_executor_async(asyncio.get_running_loop(), timeout=3.0)
+        logger.info("Shutdown step db_conn: %.3fs", time.monotonic() - t_stop)
+        try:
+            await asyncio.wait_for(loop.shutdown_asyncgens(), timeout=2.0)
+        except Exception as exc:
+            logger.warning("shutdown_asyncgens failed: %s", exc)
+        await _shutdown_default_executor_async(loop, timeout=3.0)
         lingering = _find_lingering_threads()
         if lingering:
             logger.warning("Threads still alive on shutdown: %s", lingering)
-        logger.info("HiDL shutdown complete.")
+        logger.info("HiDL shutdown complete in %.3fs.", time.monotonic() - t_stop)
         logging.shutdown()
         sys.stdout.flush()
         sys.stderr.flush()
-        if exit_on_lingering and lingering:
+        if exit_on_lingering:
+            # В проде все ресурсы (scheduler, HTTP-сессии, SQLite WAL, asyncgens, pool)
+            # уже закрыты с явными таймаутами — гарантированно выходим без зависания в
+            # asyncio.run/atexit/C-финализаторах (что вызывало stop-sigterm -> SIGKILL).
             os._exit(0)
 
 

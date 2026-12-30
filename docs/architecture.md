@@ -296,6 +296,17 @@ Desk передаёт `X-Desk-Timestamp` в секундах Unix и `X-Desk-Sig
 - **Память людей и фактов (`services/context_builder.py`):** `save_user_contact_or_fact` и `list_user_contacts_and_facts` хранят секцию `Люди и факты:` (макс. 20 записей, `owner_id`) в `user_profile_memory.portrait_text` (0 новых таблиц, сохраняется при LLM-свёртке и в офлайн-фолбэке).
 - **Новые EA-инструменты (`services/ea_agent_service.py`, `services/inbox_service.py`):** 17 adult / 15 `student` инструментов — добавлены `find_free_slots`, `compare_shopping_prices` (`ordered: False`, блок для `student`), `remember_contact_or_fact` (обогащает `draft_message`) и `propose_update_preference` (`ea_update_pref`, через `awaiting_confirm`: `tone`, `meal_profile`, `disabled_pulse_slots`, `pause_days`, `goal`, с проверками `owner_id` и `student`).
 
+## Структурный рефакторинг монолитов и shutdown (Спринт 32)
+
+- **Чистые sibling-модули со 100% реэкспортом (без изменения поведения):**
+  - `services/inbox_service.py` (`5 620 → 4 670`) → `inbox_formatting.py` (612), `inbox_pantry_helpers.py` (184), `inbox_rollback.py` (269).
+  - `services/kitchen_ai.py` (`4 553 → 3 206`) → `kitchen_matching.py` (1 443; 81/81 символов, 0 DB/IO/`aiogram`).
+  - `services/pulse_service.py` (`2 255 → 1 851`) → `pulse_copy.py` (436; оба без `aiogram` при импорте).
+  - `scheduler/reminder.py` (`2 211 → 2 151`) → `scheduler/helpers.py` (84; без изменений джобов).
+  - `services/ea_agent_service.py` (`1 534 → 1 057`) → `ea_agent_schemas.py` (564; + `_record_ea_action` / `_mark_action_executed`).
+- **Shutdown (`main.py`):** per-step тайминги, ограниченный `shutdown_asyncgens(timeout=2.0)` и безусловный `os._exit(0)` после flush/shutdown логов при `exit_on_lingering=True` (устраняет зависание `stop-sigterm` после `HiDL shutdown complete.`).
+
+
 
 
 
